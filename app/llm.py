@@ -34,6 +34,7 @@ class GeminiProvider:
     def __init__(self, model: str, api_key: str, timeout_seconds: float):
         from google import genai
         self.client = genai.Client(api_key=api_key, http_options={"timeout": int(timeout_seconds * 1000)})
+        self.api_key = api_key
         self.model = model
 
     @staticmethod
@@ -57,8 +58,15 @@ class GeminiProvider:
                 sources.append({"title": str(title or uri), "url": str(uri)})
         return sources
 
+    def _client(self, timeout_seconds: float | None = None):
+        if timeout_seconds is None:
+            return self.client
+        from google import genai
+        return genai.Client(api_key=self.api_key, http_options={"timeout": int(timeout_seconds * 1000)})
+
     def generate(self, prompt: str, *, grounded: bool = False, json_mode: bool = False,
-                 max_output_tokens: int | None = None, thinking_budget: int | None = None) -> dict[str, Any]:
+                 max_output_tokens: int | None = None, thinking_budget: int | None = None,
+                 timeout_seconds: float | None = None) -> dict[str, Any]:
         from google.genai import types
         kwargs: dict[str, Any] = {}
         if grounded:
@@ -72,7 +80,7 @@ class GeminiProvider:
                 kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
             except AttributeError:
                 pass
-        response = self.client.models.generate_content(
+        response = self._client(timeout_seconds).models.generate_content(
             model=self.model, contents=prompt, config=types.GenerateContentConfig(**kwargs)
         )
         input_tokens, output_tokens, thoughts_tokens = self._usage(response)
@@ -128,8 +136,10 @@ class LLM:
 
     def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False,
                  json_mode: bool = False, max_output_tokens: int | None = None,
-                 thinking_budget: int | None = None, retry_empty: bool = False) -> LLMResult:
+                 thinking_budget: int | None = None, retry_empty: bool = False,
+                 timeout_seconds: float | None = None) -> LLMResult:
         retry = self.config.get("retry", {})
+        budget = max_output_tokens
         max_attempts = min(2 if retry_empty else int(retry.get("max_attempts", 3)), 2 if retry_empty else 99)
         started = time.monotonic()
         last_error: Exception | None = None
@@ -137,11 +147,19 @@ class LLM:
             try:
                 if hasattr(self.provider, "generate"):
                     payload = self.provider.generate(prompt, grounded=grounded, json_mode=json_mode,
-                                                     max_output_tokens=max_output_tokens,
-                                                     thinking_budget=thinking_budget)
+                                                     max_output_tokens=budget,
+                                                     thinking_budget=thinking_budget,
+                                                     timeout_seconds=timeout_seconds)
                 else:
                     payload = {"text": ""}
                 text = payload.get("text", "")
+                finish_reason = str(payload.get("finish_reason") or "")
+                if "MAX_TOKENS" in finish_reason:
+                    if attempt < max_attempts:
+                        budget = (budget or 8192) * 2
+                        time.sleep(float(retry.get("backoff_seconds", 0.5)))
+                        continue
+                    raise RuntimeError("IncompleteResponse: MAX_TOKENS after doubled output budget")
                 error_type = payload.get("error_type")
                 if not text:
                     error_type = error_type or "EmptyResponse"
@@ -165,5 +183,8 @@ class LLM:
                     [], False, None, None, 0, None, type(exc).__name__)
                 self._log(job_id, stage, failed, started)
                 if attempt < max_attempts:
+                    budget = (budget or 8192) * 2
+                    if timeout_seconds:
+                        timeout_seconds = timeout_seconds * 2
                     time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
         raise RuntimeError(f"LLM provider failed after {max_attempts} attempts") from last_error

@@ -132,7 +132,10 @@ class JobStore:
                 markdown += f"## {key.replace('_', ' ').title()}\n\n{value}\n\n"
         atomic_write(folder / f"{stage}.md", markdown)
 
-    def request_cancel(self, job_id: str) -> dict[str, Any]:
+    def save_partial_research(self, job_id: str, index: int, result: dict[str, Any]) -> None:
+        folder = self.path(job_id)
+        write_json(folder / f"research_scout_{index + 1}.json", result)
+
         state = self.load(job_id)
         state["cancel_requested"] = True
         state["progress"] = {**state.get("progress", {}), "message": "cancel requested"}

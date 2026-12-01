@@ -4,13 +4,17 @@ stub_mode: false
 retry:
   max_attempts: 3
   backoff_seconds: 0.5
-timeout_seconds: 90
-stage_timeout_seconds: 600
+timeout_seconds: 240
+stage_timeout_seconds: 900
 words_per_minute: 145
 seconds_per_image: 6
-max_scouts: 8
+max_scouts: 3
 research:
-  concurrency: 3
+  concurrency: 2
+  grounded_timeout_seconds: 240
+  conversion_timeout_seconds: 120
+  grounded_max_output_tokens: 8192
+  conversion_max_output_tokens: 8192
   max_candidates: 3
   max_key_facts: 3
   summary_max_chars: 400
