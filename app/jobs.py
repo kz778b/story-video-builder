@@ -86,8 +86,38 @@ class JobStore:
         folder = self.path(state["id"])
         write_json(folder / f"{stage}.json", result)
         markdown = f"# {stage.replace('_', ' ').title()}\n\n{result.get('summary', '')}\n\n"
-        for key, value in result.get("data", {}).items():
-            markdown += f"## {key.replace('_', ' ').title()}\n\n{value}\n\n"
+        if stage == "research":
+            data = result.get("data", {})
+            markdown += f"**Grounding used:** {data.get('grounding_used', False)}  \n"
+            markdown += f"**Source count:** {data.get('source_count', 0)}  \n\n"
+            for key, value in data.items():
+                if key not in {"scouts", "grounding_used", "source_count"}:
+                    markdown += f"## {key.replace('_', ' ').title()}\n\n{value}\n\n"
+            for index, scout in enumerate(data.get("scouts", []), 1):
+                markdown += f"## Scout {index}: {scout.get('angle', '')}\n\n"
+                markdown += f"- Grounding used: `{scout.get('grounding_used', False)}`\n"
+                markdown += f"- Source count: `{scout.get('source_count', 0)}`\n"
+                markdown += f"- Unverified: `{scout.get('unverified', False)}`\n\n"
+                for source in scout.get("source_details", []):
+                    flags = f"; flags: {', '.join(source.get('flags', []))}" if source.get("flags") else ""
+                    markdown += f"- Source: [{source.get('title', source.get('domain', 'source'))}]({source.get('url', '')}) — `{source.get('domain', '')}` ({source.get('quality', 'standard')}{flags})\n"
+                markdown += "\n"
+                for candidate in scout.get("candidates", []):
+                    markdown += f"### {candidate.get('title', '')}\n\n"
+                    markdown += f"{candidate.get('burmese_summary', '')}\n\n"
+                    markdown += f"- Label: `{candidate.get('label', 'uncertain')}`\n"
+                    markdown += f"- Unexplained or contradictory: {candidate.get('unexplained_or_contradictory', '')}\n"
+                    markdown += f"- Documented vs legend: {candidate.get('documented_vs_legend', '')}\n"
+                    markdown += f"- Narrative hook: {candidate.get('narrative_hook', '')}\n"
+                    for fact in candidate.get('key_facts', []):
+                        markdown += f"- Claim ({fact.get('evidence_status', 'memory_only')}): {fact.get('claim', '')}"
+                        if fact.get('verification_note'):
+                            markdown += f" — **{fact['verification_note']}**"
+                        markdown += "\n"
+                    markdown += "\n"
+        else:
+            for key, value in result.get("data", {}).items():
+                markdown += f"## {key.replace('_', ' ').title()}\n\n{value}\n\n"
         atomic_write(folder / f"{stage}.md", markdown)
 
     def log_usage(self, job_id: str, record: dict[str, Any]) -> None:

@@ -70,11 +70,11 @@ class GeminiProvider:
                     tools=[types.Tool(google_search=types.GoogleSearch())]
                 ),
             )
-            input_tokens, output_tokens = self._usage(response)
+            sources = self._sources(response)
             return {"text": getattr(response, "text", "") or "",
                     "input_tokens": input_tokens, "output_tokens": output_tokens,
-                    "sources": self._sources(response), "grounding_available": True,
-                    "grounding_error": None}
+                    "sources": sources, "grounding_available": bool(sources),
+                    "grounding_error": None if sources else "no_grounding_chunks"}
         except Exception as grounding_error:
             # Some keys/models do not support the Google Search tool. Retry the
             # same prompt without grounding rather than failing the whole job.
