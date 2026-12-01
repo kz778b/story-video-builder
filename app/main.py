@@ -31,7 +31,19 @@ def create_job(request: CreateJobRequest) -> dict:
 
 @app.get("/api/jobs")
 def list_jobs() -> list[dict]:
-    return store.list()
+    jobs = store.list()
+    for job in jobs:
+        try:
+            research = store.stage_result(job["id"], "research")
+            job["research_summary"] = research.get("summary", "")
+            job["research_scouts"] = [
+                {"title": scout.get("title", ""), "label": scout.get("label", "uncertain")}
+                for scout in research.get("data", {}).get("scouts", [])
+            ]
+        except FileNotFoundError:
+            job["research_summary"] = None
+            job["research_scouts"] = []
+    return jobs
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict:

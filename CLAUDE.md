@@ -2,9 +2,11 @@
 
 ## Purpose
 
-Generate Burmese (Myanmar Unicode) narrated story videos for YouTube. This first version is narrator-mode only and uses deterministic stage stubs by default.
+Generate Burmese (Myanmar Unicode) narrated story videos for YouTube. This version has a real Gemini-grounded research stage and deterministic stubs for offline tests; later stages remain stubs by default.
 
-## Pipeline
+## Research scouts
+
+The research stage runs up to eight angle-specific scouts, with `max_scouts` and `research.concurrency` configured in `config.yaml`. Real mode requests Gemini Google Search grounding and records only grounding metadata URLs. If grounding is unavailable, the research artifact says so and keeps source URLs empty; it never invents citations. Stub mode returns eight offline uncertain results.
 
 The stages are separate modules and run in this order:
 

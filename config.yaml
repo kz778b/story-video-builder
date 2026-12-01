@@ -7,6 +7,9 @@ retry:
 timeout_seconds: 60
 words_per_minute: 145
 seconds_per_image: 6
+max_scouts: 8
+research:
+  concurrency: 3
 paths:
   jobs: jobs
 cost_per_million_input_tokens: 0.30
