@@ -1,0 +1,23 @@
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+
+def test_health():
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+def test_create_job_and_get_status():
+    response = client.post("/api/jobs", json={"genres": ["Folklore", "Adventure"], "duration_minutes": 4, "topic": "မင်္ဂလာပါ"})
+    assert response.status_code == 201
+    job = response.json()
+    assert job["status"] == "waiting_for_approval"
+    assert job["approval"]["stage"] == "ideas"
+    detail = client.get(f"/api/jobs/{job['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["input"]["topic"] == "မင်္ဂလာပါ"
+
+def test_invalid_job():
+    response = client.post("/api/jobs", json={"genres": [], "duration_minutes": 0})
+    assert response.status_code == 422

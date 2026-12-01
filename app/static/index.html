@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="my">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Story Video Builder</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header><p class="eyebrow">BURMESE NARRATED STORIES</p><h1>Story Video Builder</h1><p class="intro">Create a story job and guide it through each production stage.</p></header>
+    <section class="card">
+      <h2>New story</h2>
+      <form id="job-form">
+        <label>Genres <select id="genres" name="genres" multiple required size="5"><option>Folklore</option><option>Adventure</option><option>History</option><option>Mystery</option><option>Life lesson</option><option>Romance</option></select></label>
+        <label>Duration (minutes) <input id="duration" type="number" min="1" max="180" value="5" required></label>
+        <label>Optional topic <input id="topic" maxlength="500" placeholder="ဥပမာ - ရွာလေးတစ်ရွာရဲ့ မျှော်လင့်ချက်"></label>
+        <button type="submit">Create job</button><span id="form-message" class="message"></span>
+      </form>
+    </section>
+    <section><div class="section-heading"><h2>Jobs</h2><button id="refresh" class="secondary">Refresh</button></div><div id="jobs" class="jobs"></div></section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+provider: gemini
+model: gemini-2.5-flash
+stub_mode: true
+retry:
+  max_attempts: 3
+  backoff_seconds: 0.5
+timeout_seconds: 60
+words_per_minute: 145
+seconds_per_image: 6
+paths:
+  jobs: jobs
+cost_per_million_input_tokens: 0.30
+cost_per_million_output_tokens: 2.50

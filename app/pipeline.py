@@ -1,0 +1,113 @@
+import hashlib
+from typing import Any, Callable
+
+from .jobs import JobStore, lock_for, now
+from .models import GATES, STAGES, JobStatus, StageStatus
+from .stages import assemble, ideas, image_prompts, research, script, voice
+
+RUNNERS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
+    "research": research.run, "ideas": ideas.run, "script": script.run,
+    "image_prompts": image_prompts.run, "voice": voice.run, "assemble": assemble.run,
+}
+
+class PipelineError(Exception):
+    pass
+
+class Pipeline:
+    def __init__(self, store: JobStore):
+        self.store = store
+
+    def _previous(self, job_id: str, stage: str) -> dict[str, Any]:
+        index = STAGES.index(stage)
+        result: dict[str, Any] = {}
+        for earlier in STAGES[:index]:
+            try:
+                result[earlier] = self.store.stage_result(job_id, earlier)
+            except FileNotFoundError as exc:
+                raise PipelineError(f"Missing prerequisite artifact: {earlier}") from exc
+        return result
+
+    def _next_pending(self, state: dict[str, Any]) -> str | None:
+        for stage in STAGES:
+            if state["stages"][stage]["status"] != StageStatus.COMPLETED.value:
+                return stage
+        return None
+
+    def run_until_gate(self, job_id: str, start_stage: str | None = None) -> dict[str, Any]:
+        with lock_for(job_id):
+            state = self.store.load(job_id)
+            stage = start_stage or self._next_pending(state)
+            while stage:
+                self._run_one(state, stage)
+                state = self.store.load(job_id)
+                if stage in GATES:
+                    state["status"] = JobStatus.WAITING.value
+                    state["current_stage"] = stage
+                    state["approval"] = {"stage": stage, "approved": False,
+                                          "artifact_version": state["stages"][stage]["artifact_version"]}
+                    state["stages"][stage]["approved"] = False
+                    self.store.save(state)
+                    return state
+                stage = self._next_pending(state)
+            state["status"] = JobStatus.COMPLETED.value
+            state["current_stage"] = None
+            self.store.save(state)
+            return state
+
+    def _run_one(self, state: dict[str, Any], stage: str) -> None:
+        if stage not in STAGES:
+            raise PipelineError(f"Unknown stage: {stage}")
+        index = STAGES.index(stage)
+        if any(state["stages"][prior]["status"] != StageStatus.COMPLETED.value for prior in STAGES[:index]):
+            raise PipelineError("Prerequisite stages are not complete")
+        if any(prior in GATES and not state["stages"][prior].get("approved", False) for prior in STAGES[:index]):
+            raise PipelineError("Approval is required before continuing")
+        state["status"] = JobStatus.RUNNING.value
+        state["current_stage"] = stage
+        state["error"] = None
+        state["stages"][stage] = {"status": StageStatus.RUNNING.value, "error": None}
+        self.store.save(state)
+        try:
+            previous = self._previous(state["id"], stage)
+            result = RUNNERS[stage](state, previous)
+            self.store.save_stage(state, stage, result)
+            digest = hashlib.sha256(str(result).encode("utf-8")).hexdigest()[:16]
+            state["stages"][stage] = {"status": StageStatus.COMPLETED.value,
+                                       "artifact_version": digest, "error": None}
+            self.store.save(state)
+        except Exception as exc:
+            state["status"] = JobStatus.FAILED.value
+            state["error"] = f"{stage}: {type(exc).__name__}"
+            state["stages"][stage] = {"status": StageStatus.FAILED.value, "error": str(exc)}
+            self.store.save(state)
+            raise
+
+    def approve(self, job_id: str, stage: str) -> dict[str, Any]:
+        if stage not in GATES:
+            raise PipelineError("Only ideas and script are approval gates")
+        with lock_for(job_id):
+            state = self.store.load(job_id)
+            approval = state.get("approval") or {}
+            if approval.get("stage") != stage or not approval.get("artifact_version"):
+                raise PipelineError("This stage is not waiting for approval")
+            if approval["artifact_version"] != state["stages"][stage].get("artifact_version"):
+                raise PipelineError("Approval is stale for the current artifact")
+            state["approval"]["approved"] = True
+            state["stages"][stage]["approved"] = True
+            self.store.save(state)
+            next_index = STAGES.index(stage) + 1
+            if next_index >= len(STAGES):
+                return state
+            state["approval"] = None
+            self.store.save(state)
+        return self.run_until_gate(job_id, STAGES[next_index])
+
+    def resume(self, job_id: str, stage: str) -> dict[str, Any]:
+        if stage not in STAGES:
+            raise PipelineError(f"Unknown stage: {stage}")
+        with lock_for(job_id):
+            state = self.store.load(job_id)
+            if state["stages"][stage]["status"] not in {StageStatus.FAILED.value, StageStatus.RUNNING.value}:
+                raise PipelineError("Only failed or interrupted stages can be resumed")
+            self._run_one(state, stage)
+            return self.store.load(job_id)
