@@ -1,5 +1,5 @@
 provider: gemini
-model: gemini-2.5-flash
+model: gemini-3.8-flash
 stub_mode: true
 retry:
   max_attempts: 3
