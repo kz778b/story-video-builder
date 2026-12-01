@@ -1,9 +1,16 @@
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+import re
 import time
 
 from .jobs import JobStore
 from .settings import settings
+
+def sanitize_error(message: str) -> str:
+    message = re.sub(r"(?i)(api[_ -]?key|token|authorization|bearer)\s*[:=]\s*[^\s,;}]+", r"\1=[REDACTED]", str(message))
+    message = re.sub(r"AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}", "[REDACTED]", message)
+    return message[:300]
+
 
 @dataclass
 class LLMResult:
@@ -20,6 +27,8 @@ class LLMResult:
     thoughts_tokens: int = 0
     prompt_feedback: Any = None
     error_type: str | None = None
+    error_message: str | None = None
+
 
 class Provider(Protocol):
     def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]: ...
@@ -130,9 +139,10 @@ class LLM:
             "thoughts_tokens": result.thoughts_tokens, "finish_reason": result.finish_reason,
             "prompt_feedback": result.prompt_feedback, "grounding_used": result.grounding_available,
             "source_count": len(result.sources), "error_type": result.error_type,
+            "error_message": result.error_message,
             "estimated_cost": result.input_tokens / 1_000_000 * input_rate + result.output_tokens / 1_000_000 * output_rate}
         self.store.log_usage(job_id, record)
-        print(f"LLM call stage={stage} model={result.model} finish={result.finish_reason} input={result.input_tokens} output={result.output_tokens} thoughts={result.thoughts_tokens} sources={len(result.sources)} error={result.error_type}", flush=True)
+        print(f"LLM call stage={stage} model={result.model} finish={result.finish_reason} input={result.input_tokens} output={result.output_tokens} thoughts={result.thoughts_tokens} sources={len(result.sources)} error={result.error_type}: {result.error_message or ''}".rstrip(), flush=True)
 
     def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False,
                  json_mode: bool = False, max_output_tokens: int | None = None,
@@ -161,9 +171,10 @@ class LLM:
                         continue
                     raise RuntimeError("IncompleteResponse: MAX_TOKENS after doubled output budget")
                 error_type = payload.get("error_type")
+                error_message = sanitize_error(payload.get("error_message", "")) if payload.get("error_message") else None
                 if not text:
                     error_type = error_type or "EmptyResponse"
-                    error_message = payload.get("error_message", "Provider returned no text")
+                    error_message = error_message or "Provider returned no text"
                     if attempt < max_attempts:
                         time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
                         continue
@@ -173,14 +184,14 @@ class LLM:
                 result = LLMResult(text, payload.get("input_tokens", 0), payload.get("output_tokens", 0),
                     attempt, provider_name, model, payload.get("sources", []), bool(payload.get("grounding_used")),
                     payload.get("grounding_error"), payload.get("finish_reason"), payload.get("thoughts_tokens", 0),
-                    payload.get("prompt_feedback"), error_type)
+                    payload.get("prompt_feedback"), error_type, error_message)
                 self._log(job_id, stage, result, started)
                 return result
             except Exception as exc:
                 last_error = exc
                 failed = LLMResult("", 0, 0, attempt,
                     self.config.get("provider", "stub"), self.config.get("model", "stub"),
-                    [], False, None, None, 0, None, type(exc).__name__)
+                    [], False, None, None, 0, None, type(exc).__name__, sanitize_error(str(exc)))
                 self._log(job_id, stage, failed, started)
                 if attempt < max_attempts:
                     budget = (budget or 8192) * 2

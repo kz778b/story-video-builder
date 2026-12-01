@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .jobs import JobStore
+from .llm import sanitize_error
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
 
@@ -34,7 +35,7 @@ def run_job(job_id: str) -> None:
     except Exception as exc:
         state = store.load(job_id)
         state["status"] = "failed"
-        state["error"] = state.get("error") or f"{type(exc).__name__}: {exc}"
+        state["error"] = state.get("error") or f"{type(exc).__name__}: {sanitize_error(str(exc))}"
         store.save(state)
 
 @app.get("/", include_in_schema=False)

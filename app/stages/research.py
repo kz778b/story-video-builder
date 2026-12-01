@@ -7,6 +7,7 @@ from urllib.request import Request, urlopen
 
 from ..jobs import JobStore
 from ..llm import LLM
+from ..llm import sanitize_error
 from ..settings import settings
 
 SCOUT_ANGLES = ["folklore and local beliefs", "haunted or strange places", "unsolved historical mysteries", "medical oddities", "old news and public records", "regional and ethnic traditions", "pagoda and temple legends", "what really happened behind a belief"]
@@ -114,32 +115,35 @@ Schema: {{\"candidates\":[{{\"title\":\"\",\"burmese_summary\":\"\",\"key_facts\
 NOTES:\n{notes}"""
 
 
+def run_scout(job: dict[str, Any], index: int, angle: str, config: dict[str, Any], store: JobStore, llm: LLM) -> dict[str, Any]:
+    try:
+        scout_started = time.monotonic()
+        first = llm.generate(job["id"], f"research_scout_{index + 1}_search", _search_prompt(angle, job), grounded=True, max_output_tokens=int(config.get("research", {}).get("grounded_max_output_tokens", 8192)), thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("grounded_timeout_seconds", 240)), retry_empty=True)
+        if not first.text or not first.sources:
+            first = llm.generate(job["id"], f"research_scout_{index + 1}_search_strict", _search_prompt(angle, job, True), grounded=True, max_output_tokens=int(config.get("research", {}).get("grounded_max_output_tokens", 8192)) * 2, thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("grounded_timeout_seconds", 240)), retry_empty=True)
+        sources = _normalize_sources(first.sources); unverified = not sources
+        converted = llm.generate(job["id"], f"research_scout_{index + 1}_convert", _convert_prompt(first.text, angle, config), grounded=False, json_mode=True, max_output_tokens=int(config.get("research", {}).get("conversion_max_output_tokens", 8192)), thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("conversion_timeout_seconds", 120)), retry_empty=True)
+        parsed = _parse_response(converted.text, angle, sources, bool(sources), len(sources), unverified, config); parsed.update(grounding_status="used" if sources else "unavailable_or_no_citations", notes=first.text, elapsed_seconds=round(time.monotonic() - scout_started, 3))
+        store.save_partial_research(job["id"], index, parsed)
+        return parsed
+    except Exception as exc:
+        error_message = getattr(exc, "safe_message", None) or sanitize_error(str(exc))
+        return {"angle": angle, "candidates": [], "source_urls": [], "source_details": [], "grounding_used": False, "source_count": 0, "unverified": True, "grounding_status": f"scout failed: {type(exc).__name__}", "error_type": type(exc).__name__, "error_message": error_message, "elapsed_seconds": round(time.monotonic() - scout_started, 3)}
+
 def run(job: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
     config = settings(); max_scouts = max(1, min(len(SCOUT_ANGLES), int(config.get("max_scouts", 8)))); angles = SCOUT_ANGLES[:max_scouts]; topic = job["input"].get("topic")
     if config.get("stub_mode", True):
         scouts = [_stub_scout(angle, topic) for angle in angles]
         return {"stage": "research", "status": "completed", "stub": True, "summary": f"Offline stub research completed with {len(scouts)} scouts; no web search was used.", "data": {"topic": topic or "", "excluded_famous_stories": EXCLUDED_STORIES, "scouts": scouts, "grounding_used": False, "source_count": 0}}
-    store = JobStore(); llm = LLM(store, config=config); concurrency = max(1, int(config.get("research", {}).get("concurrency", 3)))
-    store_state = store.load(job["id"])
-    store_state["progress"] = {"current": 0, "total": len(angles), "message": "research scouts starting"}
-    store.save(store_state)
+    store = JobStore(); llm = LLM(store, config=config); concurrency = max(1, int(config.get("research", {}).get("concurrency", 2)))
+    store_state = store.load(job["id"]); store_state["progress"] = {"current": 0, "total": len(angles), "message": "research scouts starting"}; store.save(store_state)
     def scout(index: int, angle: str) -> tuple[int, dict[str, Any]]:
         current = store.load(job["id"])
         if current.get("cancel_requested"):
             return index, {"angle": angle, "candidates": [], "source_urls": [], "source_details": [], "grounding_used": False, "source_count": 0, "unverified": True, "grounding_status": "cancelled"}
-        try:
-            scout_started = time.monotonic()
-            first = llm.generate(job["id"], f"research_scout_{index + 1}_search", _search_prompt(angle, job), grounded=True, max_output_tokens=int(config.get("research", {}).get("grounded_max_output_tokens", 8192)), thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("grounded_timeout_seconds", 240)), retry_empty=True)
-            if not first.text or not first.sources:
-                first = llm.generate(job["id"], f"research_scout_{index + 1}_search_strict", _search_prompt(angle, job, True), grounded=True, max_output_tokens=int(config.get("research", {}).get("grounded_max_output_tokens", 8192)) * 2, thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("grounded_timeout_seconds", 240)), retry_empty=True)
-            sources = _normalize_sources(first.sources); unverified = not sources
-            converted = llm.generate(job["id"], f"research_scout_{index + 1}_convert", _convert_prompt(first.text, angle, config), grounded=False, json_mode=True, max_output_tokens=int(config.get("research", {}).get("conversion_max_output_tokens", 8192)), thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("conversion_timeout_seconds", 120)), retry_empty=True)
-            parsed = _parse_response(converted.text, angle, sources, bool(sources), len(sources), unverified, config); parsed.update(grounding_status="used" if sources else "unavailable_or_no_citations", notes=first.text)
-            store.save_partial_research(job["id"], index, parsed)
-            state = store.load(job["id"]); state["progress"] = {"current": state.get("progress", {}).get("current", 0) + 1, "total": len(angles), "message": f"scout {state.get('progress', {}).get('current', 0) + 1}/{len(angles)} finished", "last_elapsed_seconds": round(time.monotonic() - scout_started, 3)}; store.save(state)
-            return index, parsed
-        except Exception as exc:
-            return index, {"angle": angle, "candidates": [], "source_urls": [], "source_details": [], "grounding_used": False, "source_count": 0, "unverified": True, "grounding_status": f"scout failed: {type(exc).__name__}", "error": str(exc)}
+        parsed = run_scout(job, index, angle, config, store, llm)
+        state = store.load(job["id"]); progress = state.get("progress", {}); progress.update({"current": progress.get("current", 0) + 1, "total": len(angles), "message": f"scout {progress.get('current', 0) + 1}/{len(angles)} finished"}); state["progress"] = progress; store.save(state)
+        return index, parsed
     results: list[dict[str, Any] | None] = [None] * len(angles)
     with ThreadPoolExecutor(max_workers=min(concurrency, len(angles))) as executor:
         for future in as_completed([executor.submit(scout, i, angle) for i, angle in enumerate(angles)]):
