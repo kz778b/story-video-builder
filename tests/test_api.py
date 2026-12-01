@@ -10,8 +10,14 @@ def test_health():
 
 def test_create_job_and_get_status():
     response = client.post("/api/jobs", json={"genres": ["Folklore", "Adventure"], "duration_minutes": 4, "topic": "မင်္ဂလာပါ"})
-    assert response.status_code == 201
+    assert response.status_code == 202
     job = response.json()
+    import time
+    for _ in range(100):
+        job = client.get(f"/api/jobs/{job['id']}").json()
+        if job["status"] not in {"queued", "running"}:
+            break
+        time.sleep(0.02)
     assert job["status"] == "waiting_for_approval"
     assert job["approval"]["stage"] == "ideas"
     detail = client.get(f"/api/jobs/{job['id']}")

@@ -13,7 +13,7 @@ def test_stub_research_returns_eight_offline_scouts(tmp_path: Path, monkeypatch)
     scouts = result["data"]["scouts"]
     assert result["stub"] is True
     assert len(scouts) == 8
-    assert all(len(scout["candidates"]) == 5 for scout in scouts)
+    assert all(len(scout["candidates"]) == 3 for scout in scouts)
     assert all(scout["source_urls"] == [] for scout in scouts)
     assert all(scout["grounding_used"] is False for scout in scouts)
     assert all(scout["unverified"] is True for scout in scouts)
@@ -48,16 +48,20 @@ def test_real_research_retries_without_sources_and_marks_unverified(tmp_path: Pa
         calls = []
         def __init__(self, store, config):
             pass
-        def generate(self, job_id, stage, prompt, grounded=False):
+        def generate(self, job_id, stage, prompt, grounded=False, **kwargs):
             self.calls.append(prompt)
             if len(self.calls) == 1:
                 return FakeResult([])
-            return FakeResult([{"title": "Archive", "url": "https://museum.org/item"}])
+            if len(self.calls) == 2:
+                return FakeResult([{"title": "Archive", "url": "https://museum.org/item"}])
+            class Converted:
+                text = '{"candidates":[{"title":"ရှားပါးဖြစ်ရပ်","burmese_summary":"အကျဉ်းချုပ်","key_facts":[{"claim":"၁၉၂၀ ခုနှစ်တွင် ဖြစ်သည်","evidence_status":"supported"}],"label":"documented_fact"}]}'
+            return Converted()
 
     monkeypatch.setattr(research, "LLM", FakeLLM)
     result = research.run(state, {})
     scout = result["data"]["scouts"][0]
-    assert len(FakeLLM.calls) == 2
+    assert len(FakeLLM.calls) == 3
     assert scout["grounding_used"] is True
     assert scout["source_count"] == 1
     assert scout["source_details"][0]["domain"] == "museum.org"

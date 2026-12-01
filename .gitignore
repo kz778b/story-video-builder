@@ -10,7 +10,7 @@ __pycache__/
 jobs/
 nara-mini-v1/
 output/
-outputs/
+diagnostic_reports/
 *.wav
 *.mp3
 *.mp4

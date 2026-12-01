@@ -11,6 +11,7 @@ from .settings import jobs_path
 
 _LOCKS: dict[str, Lock] = {}
 _LOCKS_GUARD = Lock()
+_SAVE_GUARD = Lock()
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -20,17 +21,26 @@ def lock_for(job_id: str) -> Lock:
         return _LOCKS.setdefault(job_id, Lock())
 
 def atomic_write(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_name, path)
-    finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
+    with _SAVE_GUARD:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            for attempt in range(5):
+                try:
+                    os.replace(temp_name, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    import time
+                    time.sleep(0.05 * (attempt + 1))
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
 
 def write_json(path: Path, value: Any) -> None:
     atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
@@ -52,6 +62,8 @@ class JobStore:
             "id": job_id, "created_at": timestamp, "updated_at": timestamp,
             "input": inputs, "status": JobStatus.QUEUED.value, "current_stage": None,
             "approval": None, "error": None,
+            "progress": {"current": 0, "total": 0, "message": "queued"},
+            "cancel_requested": False,
             "stages": {stage: {"status": StageStatus.PENDING.value, "error": None} for stage in STAGES},
         }
         path = self.base / job_id
@@ -119,6 +131,13 @@ class JobStore:
             for key, value in result.get("data", {}).items():
                 markdown += f"## {key.replace('_', ' ').title()}\n\n{value}\n\n"
         atomic_write(folder / f"{stage}.md", markdown)
+
+    def request_cancel(self, job_id: str) -> dict[str, Any]:
+        state = self.load(job_id)
+        state["cancel_requested"] = True
+        state["progress"] = {**state.get("progress", {}), "message": "cancel requested"}
+        self.save(state)
+        return state
 
     def log_usage(self, job_id: str, record: dict[str, Any]) -> None:
         folder = self.path(job_id)

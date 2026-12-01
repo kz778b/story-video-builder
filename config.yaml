@@ -1,15 +1,19 @@
 provider: gemini
 model: gemini-3.8-flash
-stub_mode: true
+stub_mode: false
 retry:
   max_attempts: 3
   backoff_seconds: 0.5
-timeout_seconds: 60
+timeout_seconds: 90
+stage_timeout_seconds: 600
 words_per_minute: 145
 seconds_per_image: 6
 max_scouts: 8
 research:
   concurrency: 3
+  max_candidates: 3
+  max_key_facts: 3
+  summary_max_chars: 400
 paths:
   jobs: jobs
 cost_per_million_input_tokens: 0.30

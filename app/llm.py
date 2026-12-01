@@ -16,18 +16,19 @@ class LLMResult:
     sources: list[dict[str, str]] = field(default_factory=list)
     grounding_available: bool = False
     grounding_error: str | None = None
+    finish_reason: str | None = None
+    thoughts_tokens: int = 0
+    prompt_feedback: Any = None
+    error_type: str | None = None
 
 class Provider(Protocol):
-    def generate(self, prompt: str) -> tuple[str, int, int]: ...
+    def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]: ...
 
 class StubProvider:
-    def generate(self, prompt: str) -> tuple[str, int, int]:
-        return "Stub response; no external model call was made.", 0, 0
-
-    def generate_with_grounding(self, prompt: str) -> dict[str, Any]:
-        return {"text": self.generate(prompt)[0], "input_tokens": 0, "output_tokens": 0,
-                "sources": [], "grounding_available": False,
-                "grounding_error": "stub_mode is enabled; Google Search grounding was not used."}
+    def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        return {"text": "Stub response; no external model call was made.", "input_tokens": 0,
+                "output_tokens": 0, "finish_reason": "STOP", "thoughts_tokens": 0,
+                "sources": [], "grounding_used": False}
 
 class GeminiProvider:
     def __init__(self, model: str, api_key: str, timeout_seconds: float):
@@ -36,10 +37,11 @@ class GeminiProvider:
         self.model = model
 
     @staticmethod
-    def _usage(response: Any) -> tuple[int, int]:
+    def _usage(response: Any) -> tuple[int, int, int]:
         usage = getattr(response, "usage_metadata", None)
         return (int(getattr(usage, "prompt_token_count", 0) or 0),
-                int(getattr(usage, "candidates_token_count", 0) or 0))
+                int(getattr(usage, "candidates_token_count", 0) or 0),
+                int(getattr(usage, "thoughts_token_count", 0) or 0))
 
     @staticmethod
     def _sources(response: Any) -> list[dict[str, str]]:
@@ -55,33 +57,46 @@ class GeminiProvider:
                 sources.append({"title": str(title or uri), "url": str(uri)})
         return sources
 
-    def generate(self, prompt: str) -> tuple[str, int, int]:
-        response = self.client.models.generate_content(model=self.model, contents=prompt)
-        input_tokens, output_tokens = self._usage(response)
-        return getattr(response, "text", "") or "", input_tokens, output_tokens
-
-    def generate_with_grounding(self, prompt: str) -> dict[str, Any]:
+    def generate(self, prompt: str, *, grounded: bool = False, json_mode: bool = False,
+                 max_output_tokens: int | None = None, thinking_budget: int | None = None) -> dict[str, Any]:
         from google.genai import types
+        kwargs: dict[str, Any] = {}
+        if grounded:
+            kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
+        if json_mode:
+            kwargs["response_mime_type"] = "application/json"
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
+        if thinking_budget is not None:
+            try:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
+            except AttributeError:
+                pass
+        response = self.client.models.generate_content(
+            model=self.model, contents=prompt, config=types.GenerateContentConfig(**kwargs)
+        )
+        input_tokens, output_tokens, thoughts_tokens = self._usage(response)
+        candidates = getattr(response, "candidates", None) or []
+        finish = getattr(candidates[0], "finish_reason", None) if candidates else None
+        feedback = getattr(response, "prompt_feedback", None)
+        sources = self._sources(response)
+        return {"text": getattr(response, "text", "") or "", "input_tokens": input_tokens,
+                "output_tokens": output_tokens, "thoughts_tokens": thoughts_tokens,
+                "finish_reason": str(finish) if finish is not None else None,
+                "prompt_feedback": str(feedback) if feedback else None, "sources": sources,
+                "grounding_used": bool(sources)}
+
+    def generate_with_grounding(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
         try:
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    tools=[types.Tool(google_search=types.GoogleSearch())]
-                ),
-            )
-            sources = self._sources(response)
-            return {"text": getattr(response, "text", "") or "",
-                    "input_tokens": input_tokens, "output_tokens": output_tokens,
-                    "sources": sources, "grounding_available": bool(sources),
-                    "grounding_error": None if sources else "no_grounding_chunks"}
-        except Exception as grounding_error:
-            # Some keys/models do not support the Google Search tool. Retry the
-            # same prompt without grounding rather than failing the whole job.
-            text, input_tokens, output_tokens = self.generate(prompt)
-            return {"text": text, "input_tokens": input_tokens, "output_tokens": output_tokens,
-                    "sources": [], "grounding_available": False,
-                    "grounding_error": type(grounding_error).__name__}
+            result = self.generate(prompt, grounded=True, **kwargs)
+            if not result["text"]:
+                result["error_type"] = "EmptyResponse"
+                result["error_message"] = "Gemini returned no text"
+            return result
+        except Exception as exc:
+            return {"text": "", "input_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
+                    "sources": [], "grounding_used": False, "error_type": type(exc).__name__,
+                    "error_message": str(exc)}
 
 def provider_from_config(config: dict[str, Any]) -> Provider:
     if config.get("stub_mode", True):
@@ -90,7 +105,7 @@ def provider_from_config(config: dict[str, Any]) -> Provider:
         key = config.get("gemini_api_key")
         if not key:
             raise RuntimeError("GEMINI_API_KEY is required when stub_mode is false")
-        return GeminiProvider(config["model"], key, float(config.get("timeout_seconds", 60)))
+        return GeminiProvider(config["model"], key, float(config.get("timeout_seconds", 90)))
     raise RuntimeError(f"Unsupported LLM provider: {config.get('provider')}")
 
 class LLM:
@@ -101,37 +116,54 @@ class LLM:
     def _log(self, job_id: str, stage: str, result: LLMResult, started: float) -> None:
         input_rate = float(self.config.get("cost_per_million_input_tokens", 0))
         output_rate = float(self.config.get("cost_per_million_output_tokens", 0))
-        self.store.log_usage(job_id, {"stage": stage, "provider": result.provider, "model": result.model,
+        record = {"stage": stage, "provider": result.provider, "model": result.model,
             "attempts": result.attempts, "elapsed_seconds": round(time.monotonic() - started, 3),
             "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
-            "grounding_available": result.grounding_available,
-            "source_count": len(result.sources),
-            "estimated_cost": result.input_tokens / 1_000_000 * input_rate + result.output_tokens / 1_000_000 * output_rate})
+            "thoughts_tokens": result.thoughts_tokens, "finish_reason": result.finish_reason,
+            "prompt_feedback": result.prompt_feedback, "grounding_used": result.grounding_available,
+            "source_count": len(result.sources), "error_type": result.error_type,
+            "estimated_cost": result.input_tokens / 1_000_000 * input_rate + result.output_tokens / 1_000_000 * output_rate}
+        self.store.log_usage(job_id, record)
+        print(f"LLM call stage={stage} model={result.model} finish={result.finish_reason} input={result.input_tokens} output={result.output_tokens} thoughts={result.thoughts_tokens} sources={len(result.sources)} error={result.error_type}", flush=True)
 
-    def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False) -> LLMResult:
+    def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False,
+                 json_mode: bool = False, max_output_tokens: int | None = None,
+                 thinking_budget: int | None = None, retry_empty: bool = False) -> LLMResult:
         retry = self.config.get("retry", {})
-        max_attempts = int(retry.get("max_attempts", 3))
+        max_attempts = min(2 if retry_empty else int(retry.get("max_attempts", 3)), 2 if retry_empty else 99)
         started = time.monotonic()
         last_error: Exception | None = None
         for attempt in range(1, max_attempts + 1):
             try:
-                if grounded and hasattr(self.provider, "generate_with_grounding"):
-                    payload = self.provider.generate_with_grounding(prompt)  # type: ignore[attr-defined]
-                    text, input_tokens, output_tokens = payload["text"], payload["input_tokens"], payload["output_tokens"]
-                    sources = payload.get("sources", [])
-                    grounding_available = bool(payload.get("grounding_available", False))
-                    grounding_error = payload.get("grounding_error")
+                if hasattr(self.provider, "generate"):
+                    payload = self.provider.generate(prompt, grounded=grounded, json_mode=json_mode,
+                                                     max_output_tokens=max_output_tokens,
+                                                     thinking_budget=thinking_budget)
                 else:
-                    text, input_tokens, output_tokens = self.provider.generate(prompt)
-                    sources, grounding_available, grounding_error = [], False, None
+                    payload = {"text": ""}
+                text = payload.get("text", "")
+                error_type = payload.get("error_type")
+                if not text:
+                    error_type = error_type or "EmptyResponse"
+                    error_message = payload.get("error_message", "Provider returned no text")
+                    if attempt < max_attempts:
+                        time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
+                        continue
+                    raise RuntimeError(f"{error_type}: {error_message}")
                 provider_name = self.config.get("provider", "stub") if not isinstance(self.provider, StubProvider) else "stub"
                 model = self.config.get("model", "stub") if provider_name != "stub" else "stub"
-                result = LLMResult(text, input_tokens, output_tokens, attempt, provider_name, model,
-                                   sources, grounding_available, grounding_error)
+                result = LLMResult(text, payload.get("input_tokens", 0), payload.get("output_tokens", 0),
+                    attempt, provider_name, model, payload.get("sources", []), bool(payload.get("grounding_used")),
+                    payload.get("grounding_error"), payload.get("finish_reason"), payload.get("thoughts_tokens", 0),
+                    payload.get("prompt_feedback"), error_type)
                 self._log(job_id, stage, result, started)
                 return result
             except Exception as exc:
                 last_error = exc
+                failed = LLMResult("", 0, 0, attempt,
+                    self.config.get("provider", "stub"), self.config.get("model", "stub"),
+                    [], False, None, None, 0, None, type(exc).__name__)
+                self._log(job_id, stage, failed, started)
                 if attempt < max_attempts:
                     time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
         raise RuntimeError(f"LLM provider failed after {max_attempts} attempts") from last_error

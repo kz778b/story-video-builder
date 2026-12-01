@@ -38,6 +38,12 @@ class Pipeline:
             state = self.store.load(job_id)
             stage = start_stage or self._next_pending(state)
             while stage:
+                if self.store.load(job_id).get("cancel_requested"):
+                    state = self.store.load(job_id)
+                    state["status"] = "failed"
+                    state["error"] = "cancelled by user"
+                    self.store.save(state)
+                    return state
                 self._run_one(state, stage)
                 state = self.store.load(job_id)
                 if stage in GATES:

@@ -21,6 +21,9 @@ Every run is a job under `jobs/<id>/`. Each completed stage saves both `<stage>.
 - Never put keys in source code, job artifacts, logs, prompts saved to disk, or error responses.
 - The default provider is Gemini through the official `google-genai` SDK. `app/llm.py` remains provider-agnostic so a local OpenAI-compatible adapter can be added later.
 - Stub mode is enabled by default, so tests and local development do not need a key or network access.
+- The research stage uses a plain-text grounded search call followed by an ungrounded JSON conversion call. Empty model responses are errors, and every call logs finish reason, thought tokens, source count, and error type.
+- Job creation is asynchronous; the API returns immediately, progress is persisted in `job.json`, and `/api/jobs/{id}/cancel` requests cancellation.
+- Do not start the web server automatically; the user runs Uvicorn manually.
 
 ## Unicode
 
