@@ -41,10 +41,15 @@ class StubProvider:
 
 class GeminiProvider:
     def __init__(self, model: str, api_key: str, timeout_seconds: float):
-        from google import genai
-        self.client = genai.Client(api_key=api_key, http_options={"timeout": int(timeout_seconds * 1000)})
         self.api_key = api_key
         self.model = model
+        self.timeout_seconds = timeout_seconds
+
+    def _client(self, timeout_seconds: float | None = None):
+        from google import genai
+        seconds = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        # A fresh client per request avoids sharing SDK transports across worker threads.
+        return genai.Client(api_key=self.api_key, http_options={"timeout": int(seconds * 1000)})
 
     @staticmethod
     def _usage(response: Any) -> tuple[int, int, int]:
@@ -67,12 +72,6 @@ class GeminiProvider:
                 sources.append({"title": str(title or uri), "url": str(uri)})
         return sources
 
-    def _client(self, timeout_seconds: float | None = None):
-        if timeout_seconds is None:
-            return self.client
-        from google import genai
-        return genai.Client(api_key=self.api_key, http_options={"timeout": int(timeout_seconds * 1000)})
-
     def generate(self, prompt: str, *, grounded: bool = False, json_mode: bool = False,
                  max_output_tokens: int | None = None, thinking_budget: int | None = None,
                  timeout_seconds: float | None = None) -> dict[str, Any]:
@@ -89,9 +88,15 @@ class GeminiProvider:
                 kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
             except AttributeError:
                 pass
-        response = self._client(timeout_seconds).models.generate_content(
-            model=self.model, contents=prompt, config=types.GenerateContentConfig(**kwargs)
-        )
+        client = self._client(timeout_seconds)
+        try:
+            response = client.models.generate_content(
+                model=self.model, contents=prompt, config=types.GenerateContentConfig(**kwargs)
+            )
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
         input_tokens, output_tokens, thoughts_tokens = self._usage(response)
         candidates = getattr(response, "candidates", None) or []
         finish = getattr(candidates[0], "finish_reason", None) if candidates else None

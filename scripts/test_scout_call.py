@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -17,8 +18,11 @@ from app.stages.research import SCOUT_ANGLES, run_scout
 
 def main() -> int:
     config = dict(settings())
-    config["stub_mode"] = False
-    if not config.get("gemini_api_key"):
+    if os.getenv("STORY_VIDEO_BUILDER_MOCK", "").lower() in {"1", "true", "yes"}:
+        config["stub_mode"] = True
+    else:
+        config["stub_mode"] = False
+    if not config.get("gemini_api_key") and not config.get("stub_mode"):
         report = {"error_type": "ConfigurationError", "error_message": "GEMINI_API_KEY is not configured"}
     else:
         store = JobStore()
