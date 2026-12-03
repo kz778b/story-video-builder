@@ -12,6 +12,7 @@ import re
 import shutil
 import sys
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from statistics import median
@@ -35,6 +36,15 @@ FACT_SCHEMA = {"type": "OBJECT", "properties": {"facts": {"type": "ARRAY", "item
 SCRIPT_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}, "kind": {"type": "STRING", "enum": ["FACT", "TOLD", "FRAME", "LIMIT", "OPEN"]}, "fact_ids": {"type": "ARRAY", "items": {"type": "STRING"}}}}}
 JUDGE_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"index": {"type": "INTEGER"}, "status": {"type": "STRING"}, "replacement": {"type": "STRING"}}}}
 FACT_VERIFY_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "status": {"type": "STRING"}, "replacement": {"type": "STRING"}}}}
+
+
+LAST_ENGINE_ROOT: Path | None = None
+
+
+@dataclass
+class ScriptStageResult:
+    text: str
+    dropped: dict[str, int]
 
 
 def load_config() -> dict[str, Any]:
@@ -224,8 +234,10 @@ def _job_store(cfg: dict[str, Any]) -> JobStore:
     return store if store is not None else JobStore()
 
 
-def llm_call(llm: LLM, job_id: str, stage: str, prompt: str, *, json_mode: bool = False, response_schema: Any = None, max_output_tokens: int = 16000, thinking_budget: int | None = None, retry_empty: bool = True) -> tuple[str, dict[str, Any]]:
+def llm_call(llm: LLM, job_id: str, stage: str, prompt: str, *, json_mode: bool = False, response_schema: Any = None, max_output_tokens: int = 16000, thinking_budget: int | None = None, retry_empty: bool = True, raw_path: Path | None = None) -> tuple[str, dict[str, Any]]:
     result = llm.generate(job_id, stage, prompt, json_mode=json_mode, response_schema=response_schema, thinking_budget=thinking_budget, retry_empty=retry_empty, max_output_tokens=max_output_tokens)
+    if raw_path is not None:
+        raw_path.write_text(result.text, encoding="utf-8")
     return result.text, {"stage": stage, "input_tokens": result.input_tokens, "output_tokens": result.output_tokens, "thoughts_tokens": result.thoughts_tokens, "provider": result.provider, "model": result.model}
 
 
@@ -385,6 +397,8 @@ def deepen_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
             continue
         prompt = "Search only this specific subject and return concise sourced facts. Search Burmese and English name variants. For every fact give claim, source id, domain, evidence snippet, and status SUPPORTED, PARTIAL, or TOLD. Do not invent. Subject: " + json.dumps(english, ensure_ascii=False)
         result = llm.generate(job_id, f"deepen_{index+1}", prompt, grounded=True, json_mode=True, response_schema=FACT_SCHEMA, max_output_tokens=2500, thinking_budget=int(cfg.get("ideas_thinking_budget", 256)), retry_empty=True)
+        if LAST_ENGINE_ROOT is not None:
+            (LAST_ENGINE_ROOT / "deepen_raw.txt").write_text(result.text, encoding="utf-8")
         usage.append({"stage": f"deepen_{index+1}", "input_tokens": result.input_tokens, "output_tokens": result.output_tokens, "thoughts_tokens": result.thoughts_tokens, "finish_reason": result.finish_reason})
         payload = parse_json(result.text)
         for fact in (payload.get("facts", []) if isinstance(payload, dict) else payload if isinstance(payload, list) else []):
@@ -392,7 +406,7 @@ def deepen_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
                 fact["id"] = fact.get("id", f"F{len(facts)+1:03d}"); facts.append(fact)
     prompt = "Verify each fact claim against ONLY its evidence snippet. Return JSON [{id,status,replacement}] where status is SUPPORTED, OVERSTATED, or UNSUPPORTED. A claim may not add causes, purpose, scale, duration, universality, or interpretation. For OVERSTATED, replacement must restate only the snippet.\n" + json.dumps(facts, ensure_ascii=False)
     if not cfg.get("stub_mode", True):
-        verified_text, record = llm_call(llm, job_id, "fact_verify", prompt, json_mode=True, response_schema=FACT_VERIFY_SCHEMA, max_output_tokens=1800, thinking_budget=int(cfg.get("ideas_thinking_budget", 256)))
+        verified_text, record = llm_call(llm, job_id, "fact_verify", prompt, json_mode=True, response_schema=FACT_VERIFY_SCHEMA, max_output_tokens=1800, thinking_budget=int(cfg.get("ideas_thinking_budget", 256)), raw_path=LAST_ENGINE_ROOT / "verifier_raw.txt" if LAST_ENGINE_ROOT else None)
         usage.append(record)
         verdicts = {str(x.get("id")): x for x in (_idea_list(parse_json(verified_text)) or []) if isinstance(x, dict)}
         for fact in facts:
@@ -462,7 +476,7 @@ def script_claims(text: str, facts: dict[str, Any], path: Path) -> int:
     return unsupported
 
 
-def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, minutes: float, usage: list[dict[str, Any]]) -> str:
+def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, minutes: float, usage: list[dict[str, Any]]) -> ScriptStageResult:
     style_path = ROOT / "style" / "style_guide.md"
     if not style_path.exists() and not cfg.get("no_style", False):
         print("STYLE: style guide မတွေ့ပါ။ --no-style ဖြင့်သာ ဆက်နိုင်ပါသည်။", flush=True)
@@ -477,7 +491,7 @@ def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
     script_schema_prompt = "Return ONLY a flat JSON array of {text, kind, fact_ids}. Each object has kind FACT|TOLD|FRAME|LIMIT|OPEN. FACT and TOLD require existing fact ids; TOLD must use hedging such as ဆိုကြတယ်. FRAME adds no facts, has no digits, dates, named objects, or quantities, and is at most 25 percent. Include at least one LIMIT. The final paragraph must restate what is documented, what is told, and what is unknown, with no lesson; the last sentence is exactly one OPEN question. Use spoken Burmese endings တယ်, ပါတယ်, ဘူး, ပေါ့, နော် with varied endings. Put the hook in the first two sentences.\n"
     prompt = script_schema_prompt + f"Target about {target_minutes} minutes. IDEA: {json.dumps(idea, ensure_ascii=False)} FACTS: {json.dumps(supported, ensure_ascii=False)} STYLE GUIDE: {guide}"
     llm = LLM(_job_store(cfg), config=cfg)
-    text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt, json_mode=True, response_schema=SCRIPT_SCHEMA, max_output_tokens=12000, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
+    text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt, json_mode=True, response_schema=SCRIPT_SCHEMA, max_output_tokens=12000, thinking_budget=int(cfg.get("script_thinking_budget", 512)), raw_path=LAST_ENGINE_ROOT / "script_raw.txt" if LAST_ENGINE_ROOT else None); usage.append(record)
     payload = parse_json(text)
     sentences = payload if isinstance(payload, list) else []
     fact_ids = {str(fact.get("id")) for fact in supported}
@@ -497,7 +511,7 @@ def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
     if not kept or kept[-1].get("kind") != "OPEN": kept.append({"text": "ဒီအကြောင်းအရာရဲ့ အဖြေကို နောက်ထပ် ဘယ်လိုရှာဖွေသင့်မလဲ။", "kind": "OPEN", "fact_ids": []})
     cfg["_script_dropped"] = dropped
     cleaned = re.sub(r"\([^()]*[A-Za-z][^()]*\)", "", " ".join(str(item["text"]).strip() for item in kept))
-    return cleaned
+    return ScriptStageResult(cleaned, dropped)
 
 
 def checks(text: str, cfg: dict[str, Any], minutes: float, idea: dict[str, Any]) -> dict[str, Any]:
@@ -525,7 +539,7 @@ def judge_script(text: str, facts: dict[str, Any], llm: LLM, job_id: str, usage:
     sentences = [x.strip() for x in re.split(r"(?<=[။])\s*", text) if x.strip()]
     evidence = [{"index": i, "text": sentence, "evidence": [fact.get("snippet", "") for fact in facts.get("facts", [])]} for i, sentence in enumerate(sentences)]
     prompt = "Judge each sentence using only the supplied evidence. Return JSON [{index,status,replacement}], status SUPPORTED, OVERSTATED, or UNSUPPORTED.\n" + json.dumps(evidence, ensure_ascii=False)
-    result, record = llm_call(llm, job_id, "script_judge", prompt, json_mode=True, response_schema=JUDGE_SCHEMA, max_output_tokens=3000, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
+    result, record = llm_call(llm, job_id, "script_judge", prompt, json_mode=True, response_schema=JUDGE_SCHEMA, max_output_tokens=3000, thinking_budget=int(cfg.get("script_thinking_budget", 512)), raw_path=LAST_ENGINE_ROOT / "judge_raw.txt" if LAST_ENGINE_ROOT else None); usage.append(record)
     verdicts = parse_json(result) or []
     bad = {int(x.get("index")) for x in verdicts if isinstance(x, dict) and x.get("status") in {"OVERSTATED", "UNSUPPORTED"}}
     results = [x for x in verdicts if isinstance(x, dict)]
@@ -576,11 +590,25 @@ def main() -> int:
         job_id = job_state["id"]
     root = ROOT / "out" / job_id / "engine"
     root.mkdir(parents=True, exist_ok=True)
+    global LAST_ENGINE_ROOT
+    LAST_ENGINE_ROOT = root
+    report_path = root.parent / "engine_report.md"
+    if report_path.exists():
+        report_path.unlink()
     usage=[]
     topic = None if args.topic.lower() == "auto" else args.topic
     cfg["_job_id"] = job_id
     cfg["_job_store"] = job_store
-    print("1/6 research")
+    print("1/7 research")
+    try:
+        return _run_pipeline(args, cfg, job_store, job_id, root, usage, topic)
+    except Exception as error:
+        report_path.write_text(f"# Engine Report\n\n## ERROR\n\n- Stage: {cfg.get('_current_stage', 'unknown')}\n- Error: {error}\n", encoding="utf-8")
+        raise
+
+
+def _run_pipeline(args, cfg, job_store, job_id, root, usage, topic):
+    cfg["_current_stage"] = "research"
     if args.resume and (root / "research.json").exists():
         data = json.loads((root / "research.json").read_text(encoding="utf-8"))
     else:
@@ -589,6 +617,7 @@ def main() -> int:
         malformed = any("JSON မမှန်ကန်" in str(scout.get("error_message", "")) for scout in data.get("scouts", []))
         if malformed:
             raise RuntimeError("research: Gemini JSON မမှန်ကန်ပါ။ partial research ကို သိမ်းပြီး ရပ်လိုက်ပါသည်။")
+    cfg["_current_stage"] = "ideas"
     print("2/6 ideas")
     if args.resume and (root / "ideas.json").exists():
         top = json.loads((root / "ideas.json").read_text(encoding="utf-8")).get("ideas", [])
@@ -606,6 +635,7 @@ def main() -> int:
     if args.pick is None: print("Top 5 သိမ်းပြီးပါပြီ။ --resume out/<id> --pick N ဖြင့် ဆက်ပါ"); return 0
     if not 1 <= args.pick <= len(top): print("ရွေးချယ်မှု မမှန်ပါ"); return 2
     idea = top[args.pick - 1]; jdump(root / "chosen_idea.json", idea)
+    cfg["_current_stage"] = "deepen"
     print("3/7 deepen")
     if args.resume and (root / "facts.json").exists():
         facts = json.loads((root / "facts.json").read_text(encoding="utf-8"))
@@ -614,9 +644,10 @@ def main() -> int:
     supported_minutes = float(facts.get("estimated_minutes", 0)); effective_target = float(facts.get("effective_target_minutes", args.minutes))
     target_message = f"TARGET LOWERED TO {effective_target:.1f} MINUTES: material is limited" if facts.get("target_lowered") else ""
     print(target_message or f"TARGET: {effective_target:.1f} MINUTES", flush=True)
+    cfg["_current_stage"] = "script"
     print("4/7 script")
-    script, dropped = script_stage(root, cfg, idea, root.parent.name, args.minutes, usage)
-    script = sanitize_narration(script, root)
+    script_result = script_stage(root, cfg, idea, root.parent.name, args.minutes, usage)
+    script = sanitize_narration(script_result.text, root)
     script, judged, judge_results = judge_script(script, facts, LLM(_job_store(cfg), config=cfg), root.parent.name, usage, cfg)
     checks_result = checks(script, cfg, effective_target, idea)
     unsupported = script_claims(script, facts, root / "script_claims.md")
@@ -639,7 +670,8 @@ def main() -> int:
         print("SCRIPT GATE: FAIL — voice_job နှင့် image prompts မထုတ်ပါ။", flush=True)
         return 2
     (root / "script.txt").write_text(script + "\n", encoding="utf-8"); jdump(root / "script.json", {"narration": script, "target_minutes": args.minutes, "idea": idea}); md(root / "script.md", "Script", script)
-    print("5/7 checks"); jdump(root / "checks.json", checks_result); md(root / "checks.md", "Checks", checks_result)
+    cfg["_current_stage"] = "checks"
+    print("5/7 checks")
     print("6/7 outputs"); counts = outputs(root, script, args.minutes, cfg); jdump(root / "outputs.json", counts); md(root / "outputs.md", "Outputs", counts); jdump(root / "usage.json", usage)
     report = "# Engine Report\n\n## PASS\n\n" + f"- Target: {effective_target:.1f} minutes{(' — ' + target_message) if target_message else ''}\n- Fact counts: {facts.get('fact_count_before_dedupe', 0)} before dedupe, {facts.get('fact_count_after_dedupe', 0)} after dedupe\n- Dropped sentences: {json.dumps(cfg.get('_script_dropped', {}), ensure_ascii=False)}\n- Judge results: {json.dumps(judge_results, ensure_ascii=False)}\n- Judge removed: {', '.join(judged) or 'none'}\n- Material supports: {supported_minutes:.1f} minutes\n- Ending variety: open question\n"
     (root.parent / "engine_report.md").write_text(report, encoding="utf-8"); print("7/7 report"); return 0

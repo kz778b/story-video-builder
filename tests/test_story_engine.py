@@ -46,10 +46,55 @@ def test_live_engine_stages_do_not_use_demo_text(tmp_path: Path, monkeypatch):
     ideas = story_engine.ideas_stage(engine, cfg, research_data, state["id"], [])
     assert len(ideas) == 5
     script = story_engine.script_stage(engine, cfg, ideas[0], state["id"], 1, [])
-    assert "Stub response" not in script
-    check = story_engine.checks(script, cfg, 1, ideas[0])
-    counts = story_engine.outputs(engine, script, 1, cfg)
+    assert "Stub response" not in script.text
+    check = story_engine.checks(script.text, cfg, 1, ideas[0])
+    counts = story_engine.outputs(engine, script.text, 1, cfg)
     assert isinstance(check, dict) and counts["chunk_count"] > 0
+
+
+class ResumeLiveLLM(FakeLiveLLM):
+    def generate(self, job_id, stage, prompt, **kwargs):
+        if stage.startswith("deepen_"):
+            text = json.dumps({"facts": [{"id": "F001", "claim": "မှတ်တမ်းတစ်ခု ရှိသည်", "source_id": "S001", "domain": "archive", "snippet": "မှတ်တမ်းတစ်ခု ရှိသည်", "status": "SUPPORTED"}]}, ensure_ascii=False)
+        elif stage == "fact_verify":
+            text = json.dumps([{"id": "F001", "status": "SUPPORTED"}], ensure_ascii=False)
+        elif stage == "script":
+            text = json.dumps([
+                {"text": "မှတ်တမ်းတစ်ခု ရှိတယ်။", "kind": "FACT", "fact_ids": ["F001"]},
+                {"text": "ဒီအကြောင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး။", "kind": "LIMIT", "fact_ids": []},
+                {"text": "ဒီမှတ်တမ်းရဲ့ အဖြေကို ဘယ်လိုရှာဖွေသင့်မလဲ။", "kind": "OPEN", "fact_ids": []},
+            ], ensure_ascii=False)
+        elif stage == "script_judge":
+            text = json.dumps([{"index": 0, "status": "SUPPORTED"}, {"index": 1, "status": "SUPPORTED"}, {"index": 2, "status": "SUPPORTED"}], ensure_ascii=False)
+        else:
+            return super().generate(job_id, stage, prompt, **kwargs)
+        self.store.path(job_id)
+        self.calls.append(stage)
+        return SimpleNamespace(text=text, input_tokens=10, output_tokens=20, thoughts_tokens=0, finish_reason="STOP", provider="gemini", model="test", attempts=1)
+
+
+def test_main_resume_pick_runs_live_pipeline_and_writes_raw_replies(tmp_path, monkeypatch, capsys):
+    store = story_engine.JobStore(tmp_path / "jobs")
+    monkeypatch.setattr(story_engine, "ROOT", tmp_path)
+    monkeypatch.setattr(story_engine, "JobStore", lambda _=None: store)
+    monkeypatch.setattr(story_engine, "load_config", lambda: {"stub_mode": False, "provider": "gemini", "model": "test", "words_per_minute": 1, "seconds_per_image": 6, "deepening_searches": 1})
+    monkeypatch.setattr(story_engine, "research_stage", lambda *args: {"scouts": [{"source_details": [{"url": "https://example.test/a", "domain": "example.test"}], "candidates": []}]})
+    llm = ResumeLiveLLM(store, {"stub_mode": False})
+    monkeypatch.setattr(story_engine, "LLM", lambda *args, **kwargs: llm)
+    monkeypatch.setattr(story_engine, "_style_issues", lambda *args: [])
+    checked_minutes = []
+    monkeypatch.setattr(story_engine, "checks", lambda *args: (checked_minutes.append(args[2]) or {"pass": True, "stats_pass": True, "estimated_duration_minutes": 5, "latin_count": 0}))
+    monkeypatch.setattr(story_engine.sys, "argv", ["story_engine.py", "--genres", "folklore,mystery", "--minutes", "5", "--no-style"])
+    assert story_engine.main() == 0
+    job_id = next((tmp_path / "out").iterdir()).name
+    monkeypatch.setattr(story_engine.sys, "argv", ["story_engine.py", "--genres", "folklore,mystery", "--minutes", "5", "--resume", f"out/{job_id}", "--pick", "1", "--no-style", "--force"])
+    assert story_engine.main() == 0
+    engine = tmp_path / "out" / job_id / "engine"
+    assert (tmp_path / "out" / job_id / "engine_report.md").read_text(encoding="utf-8").startswith("# Engine Report")
+    assert (engine / "script.txt").exists() and (engine / "voice_job").exists()
+    assert all((engine / name).exists() for name in ("script_raw.txt", "verifier_raw.txt", "judge_raw.txt"))
+    assert 0.25 in checked_minutes
+    assert "TARGET LOWERED TO 0.2 MINUTES" in capsys.readouterr().out
 
 
 def test_live_malformed_json_retries_once_and_fails_in_burmese(tmp_path: Path):
