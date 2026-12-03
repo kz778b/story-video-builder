@@ -28,8 +28,9 @@ from style_tools import load_style, style_stats
 BLACKLIST = ["elevator", "whisper behind you", "haunted doll", "mirror ghost", *research.EXCLUDED_STORIES]
 LABELS = {"documented_fact", "folklore", "invented"}
 LAST_SALVAGED_COUNT = 0
-IDEA_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"title": {"type": "STRING"}, "hook": {"type": "STRING"}, "concrete_specifics": {"type": "OBJECT", "properties": {"place": {"type": "STRING"}, "period": {"type": "STRING"}, "objects": {"type": "ARRAY", "items": {"type": "STRING"}}, "people_roles": {"type": "ARRAY", "items": {"type": "STRING"}}}}, "label": {"type": "STRING"}, "risk_note": {"type": "STRING"}, "source_ids": {"type": "ARRAY", "items": {"type": "STRING"}}}}}
-CRITIC_SCHEMA = {"type": "OBJECT", "properties": {"scores": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"index": {"type": "INTEGER"}, "total": {"type": "NUMBER"}}}}}}
+IDEA_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "english_title": {"type": "STRING"}, "hook": {"type": "STRING"}, "concrete_specifics": {"type": "OBJECT", "properties": {"place": {"type": "STRING"}, "period": {"type": "STRING"}, "objects": {"type": "ARRAY", "items": {"type": "STRING"}}, "people_roles": {"type": "ARRAY", "items": {"type": "STRING"}}}}, "unexplained_element": {"type": "STRING"}, "label": {"type": "STRING"}, "source_ids": {"type": "ARRAY", "items": {"type": "STRING"}}, "risk": {"type": "STRING"}}}}
+CRITIC_SCHEMA = {"type": "OBJECT", "properties": {"scores": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "total": {"type": "NUMBER"}, "reject_reason": {"type": "STRING"}}}}}}
+TRANSLATION_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "title_my": {"type": "STRING"}, "hook_my": {"type": "STRING"}, "specifics_my": {"type": "STRING"}, "unexplained_my": {"type": "STRING"}, "risk_my": {"type": "STRING"}}}}
 
 
 def load_config() -> dict[str, Any]:
@@ -141,7 +142,7 @@ def _normalize_idea(raw: Any) -> dict[str, Any]:
         specifics = {"details": specifics}
     return {
         **raw,
-        "title": str(alias("title", "name")),
+        "title": str(alias("title", "name", "english_title")),
         "hook": alias("hook", "summary", default=[]),
         "concrete_specifics": specifics,
         "source_ids": alias("source_ids", "sources", default=[]),
@@ -219,16 +220,16 @@ def _job_store(cfg: dict[str, Any]) -> JobStore:
     return store if store is not None else JobStore()
 
 
-def llm_call(llm: LLM, job_id: str, stage: str, prompt: str, *, json_mode: bool = False, response_schema: Any = None, max_output_tokens: int = 16000) -> tuple[str, dict[str, Any]]:
-    result = llm.generate(job_id, stage, prompt, json_mode=json_mode, response_schema=response_schema, retry_empty=True, max_output_tokens=max_output_tokens)
+def llm_call(llm: LLM, job_id: str, stage: str, prompt: str, *, json_mode: bool = False, response_schema: Any = None, max_output_tokens: int = 16000, thinking_budget: int | None = None, retry_empty: bool = True) -> tuple[str, dict[str, Any]]:
+    result = llm.generate(job_id, stage, prompt, json_mode=json_mode, response_schema=response_schema, thinking_budget=thinking_budget, retry_empty=retry_empty, max_output_tokens=max_output_tokens)
     return result.text, {"stage": stage, "input_tokens": result.input_tokens, "output_tokens": result.output_tokens, "thoughts_tokens": result.thoughts_tokens, "provider": result.provider, "model": result.model}
 
 
-def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[dict[str, Any]], raw_path: Path | None = None, response_schema: Any = None, max_output_tokens: int = 8192) -> Any:
+def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[dict[str, Any]], raw_path: Path | None = None, response_schema: Any = None, max_output_tokens: int = 8192, thinking_budget: int | None = None) -> Any:
     """Request structured output and retry once when the response is malformed."""
     last_text = ""
     for attempt in range(2):
-        last_text, record = llm_call(llm, job_id, stage, prompt, json_mode=True, response_schema=response_schema, max_output_tokens=max_output_tokens)
+        last_text, record = llm_call(llm, job_id, stage, prompt, json_mode=True, response_schema=response_schema, max_output_tokens=max_output_tokens, thinking_budget=thinking_budget)
         usage.append(record)
         if raw_path is not None:
             raw_path.write_text(last_text, encoding="utf-8")
@@ -266,18 +267,36 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
     for scout in research_data.get("scouts", []):
         for source in scout.get("source_details", []):
             n += 1; sid = f"S{n:03d}"; source_map[source.get("url", "")] = sid; source_domains[sid] = source.get("domain", "")
-    prompt_base = "Generate exactly 10 JSON story ideas from ONLY this research. All human-readable fields (title, hook, specifics, unexplained element, risk note, label explanation) MUST be Burmese Myanmar Unicode. Keep proper nouns in Burmese transliteration with the English name in brackets once. Machine fields label, ids, source_ids stay English. Do not use straight double quotes inside Burmese values or line breaks inside strings. Never invent sources.\n"
+    prompt_base = "Generate exactly {count} compact JSON story ideas in ENGLISH. Keep every field short: english_title, hook (max 2 short sentences), concrete_specifics (place, period, exactly 2 objects or roles), unexplained_element (1 sentence), label, source_ids, risk (max 8 words). Machine fields stay English. No markdown, no line breaks inside strings.\n"
     llm = LLM(_job_store(cfg), config=cfg)
     raw_items: list[Any] = []
     for batch in range(1, 4):
+        batch_raw = root / f"ideas_raw_{batch}.txt"
+        if batch_raw.exists():
+            cached = _idea_list(parse_json(batch_raw.read_text(encoding="utf-8")))
+            if cached:
+                raw_items.extend(cached)
+                print(f"ideas: batch {batch}/3 ကို သိမ်းထားသော raw reply မှ ပြန်သုံးပါသည်။", flush=True)
+                continue
+        batch_size = 6
         existing = [str(_normalize_idea(item).get("title", "")) for item in raw_items[-20:]]
-        prompt = prompt_base + f"Batch {batch}/3. Existing titles to avoid: {json.dumps(existing, ensure_ascii=False)}\n" + json.dumps(research_data, ensure_ascii=False)
-        print(f"ideas: Gemini batch {batch}/3 starting", flush=True)
-        try:
-            payload = json_llm_call(llm, cfg.get("_job_id", job_id), f"ideas_{batch}", prompt, usage, root / f"ideas_raw_{batch}.txt", IDEA_SCHEMA, 8192)
-            (root / "ideas_raw.txt").write_text((root / f"ideas_raw_{batch}.txt").read_text(encoding="utf-8"), encoding="utf-8")
-        finally:
-            print(f"ideas: Gemini batch {batch}/3 finished", flush=True)
+        for attempt in range(2):
+            prompt = prompt_base.format(count=batch_size) + f"Batch {batch}/3. Existing titles to avoid: {json.dumps(existing, ensure_ascii=False)}\n" + json.dumps(research_data, ensure_ascii=False)
+            print(f"ideas: Gemini batch {batch}/3 ({batch_size}) starting", flush=True)
+            try:
+                payload = json_llm_call(llm, cfg.get("_job_id", job_id), f"ideas_{batch}", prompt, usage, root / f"ideas_raw_{batch}.txt", IDEA_SCHEMA, 6000 if attempt == 0 else 3500, int(cfg.get("ideas_thinking_budget", 256)))
+                break
+            except RuntimeError as error:
+                partial = getattr(error, "partial_text", "")
+                if partial:
+                    (root / f"ideas_raw_{batch}.txt").write_text(partial, encoding="utf-8")
+                if attempt == 1:
+                    raise
+                batch_size = max(3, batch_size // 2)
+                print(f"ideas: batch {batch} MAX_TOKENS ဖြစ်သဖြင့် အကြံအရေအတွက်ကို လျှော့ပြီး ပြန်ကြိုးစားပါမည်။", flush=True)
+            finally:
+                print(f"ideas: Gemini batch {batch}/3 finished", flush=True)
+        (root / "ideas_raw.txt").write_text((root / f"ideas_raw_{batch}.txt").read_text(encoding="utf-8"), encoding="utf-8")
         raw_items.extend(_idea_list(payload))
     if len(raw_items) < 5 and not cfg.get("stub_mode", True):
         missing = 5 - len(raw_items)
@@ -292,15 +311,6 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
     if cfg.get("stub_mode", True) and len(raw_items) < 5:
         raw_items = fallback_ideas(research_data)
     clean, diagnostics = _idea_diagnostics(raw_items, source_domains)
-    repair_ids = [str(item.get("title")) for item in clean if _needs_burmese(item)]
-    if repair_ids and not cfg.get("stub_mode", True):
-        print(f"WARNING: Burmese repair requested for idea ids: {', '.join(repair_ids)}", flush=True)
-        repair_prompt = "Translate all human-readable fields of these ideas into Burmese Myanmar Unicode. Keep facts and proper nouns accurate; machine labels and ids stay unchanged. Return JSON array only. No straight double quotes inside Burmese values and no line breaks inside strings.\n" + json.dumps(clean, ensure_ascii=False)
-        repaired_text, record = llm_call(llm, cfg.get("_job_id", job_id), "ideas_burmese_repair", repair_prompt, json_mode=True, response_schema=IDEA_SCHEMA, max_output_tokens=8192)
-        usage.append(record)
-        repaired = _idea_list(parse_json(repaired_text))
-        if repaired:
-            clean = [_normalize_idea(item) for item in repaired]
     # Filters are advisory: relax the weakest rules in the requested order.
     relaxed: dict[str, str] = {}
     if len(clean) < 5:
@@ -336,16 +346,27 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
     clean = (clean + fallback_ideas(research_data))[:30] if cfg.get("stub_mode", True) else clean[:30]
     taste = (ROOT / "taste.md")
     if not taste.exists(): taste.write_text("# Taste\n\n## Stories I loved and why\n\n## Clichés I hate\n\n## Tone\n\n## Things to avoid\n", encoding="utf-8")
-    critic_prompt = "Score these ideas 1-10 for depth, strangeness, believability, freshness. Use taste.md and reject blacklist hits. Return JSON {scores:[{index,depth,strangeness,believability,freshness,total}]} only.\n" + json.dumps(clean, ensure_ascii=False)
-    scored = json_llm_call(llm, cfg.get("_job_id", job_id), "ideas_critic", critic_prompt, usage, response_schema=CRITIC_SCHEMA, max_output_tokens=4096)
+    for index, item in enumerate(clean):
+        item.setdefault("id", f"idea-{index + 1}")
+    critic_prompt = "Score these 18 compact English ideas using taste.md and blacklist. Return only JSON {scores:[{id,total,reject_reason}]}. Input fields only id,title,hook,specifics.\n" + json.dumps([{"id": x["id"], "title": x.get("title", ""), "hook": x.get("hook", ""), "specifics": x.get("concrete_specifics", {})} for x in clean], ensure_ascii=False)
+    scored = json_llm_call(llm, cfg.get("_job_id", job_id), "ideas_critic", critic_prompt, usage, root / "ideas_critic_raw.txt", CRITIC_SCHEMA, 3000, int(cfg.get("ideas_thinking_budget", 256)))
     scores = scored.get("scores", []) if isinstance(scored, dict) else []
-    score_map = {int(x.get("index", 0)): x for x in scores if isinstance(x, dict) and str(x.get("index", "")).isdigit()}
+    score_map = {str(x.get("id")): x for x in scores if isinstance(x, dict)}
     for i, item in enumerate(clean):
-        item["critic"] = score_map.get(i, {"depth": 5, "strangeness": 5, "believability": 5, "freshness": 5, "total": 20})
+        item["critic"] = score_map.get(str(item["id"]), {"total": 20, "reject_reason": ""})
         blob = json.dumps(item, ensure_ascii=False).lower()
         item["blacklist_hits"] = [x for x in BLACKLIST if x.lower() in blob]
         if item["blacklist_hits"]: item["critic"]["total"] = 0
-    return sorted(clean, key=lambda x: x["critic"].get("total", 0), reverse=True)[:5]
+    top = sorted(clean, key=lambda x: x["critic"].get("total", 0), reverse=True)[:5]
+    translation_prompt = "Translate the five English ideas below into Burmese Myanmar Unicode. Return only JSON array with id,title_my,hook_my (exactly 2 sentences),specifics_my,unexplained_my,risk_my. Keep facts and proper nouns accurate; no English human-readable fields.\n" + json.dumps(top, ensure_ascii=False)
+    translated_text, record = llm_call(llm, cfg.get("_job_id", job_id), "ideas_burmese_translation", translation_prompt, json_mode=True, response_schema=TRANSLATION_SCHEMA, max_output_tokens=3500, thinking_budget=int(cfg.get("ideas_thinking_budget", 256)))
+    usage.append(record)
+    translations = {str(x.get("id")): x for x in (_idea_list(parse_json(translated_text)) or []) if isinstance(x, dict)}
+    for item in top:
+        item["english"] = dict(item)
+        item["burmese"] = translations.get(str(item["id"]), {})
+        item.update({k: item["burmese"].get(k, "") for k in ("title_my", "hook_my", "specifics_my", "unexplained_my", "risk_my")})
+    return top
 
 
 def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, minutes: float, usage: list[dict[str, Any]]) -> str:

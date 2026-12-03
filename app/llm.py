@@ -83,10 +83,10 @@ class GeminiProvider:
         if response_schema is not None:
             kwargs["responseSchema"] = response_schema
         if max_output_tokens is not None:
-            kwargs["max_output_tokens"] = max_output_tokens
+            kwargs["maxOutputTokens"] = max_output_tokens
         if thinking_budget is not None:
             try:
-                kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
+                kwargs["thinkingConfig"] = types.ThinkingConfig(thinkingBudget=thinking_budget)
             except AttributeError:
                 pass
         client = self._client(timeout_seconds)
@@ -182,7 +182,9 @@ class LLM:
                         budget = (budget or 8192) * 2
                         time.sleep(float(retry.get("backoff_seconds", 0.5)))
                         continue
-                    raise RuntimeError("IncompleteResponse: MAX_TOKENS after doubled output budget")
+                    error = RuntimeError("IncompleteResponse: MAX_TOKENS after doubled output budget")
+                    error.partial_text = text
+                    raise error
                 error_type = payload.get("error_type")
                 error_message = sanitize_error(payload.get("error_message", "")) if payload.get("error_message") else None
                 if not text:
@@ -211,4 +213,6 @@ class LLM:
                     if timeout_seconds:
                         timeout_seconds = timeout_seconds * 2
                     time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
-        raise RuntimeError(f"LLM provider failed after {max_attempts} attempts") from last_error
+        failure = RuntimeError(f"LLM provider failed after {max_attempts} attempts")
+        failure.partial_text = getattr(last_error, "partial_text", "")
+        raise failure from last_error
