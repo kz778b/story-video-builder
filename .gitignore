@@ -10,6 +10,7 @@ __pycache__/
 jobs/
 nara-mini-v1/
 output/
+config.local.yaml
 out/
 diagnostic_reports/
 style/samples/

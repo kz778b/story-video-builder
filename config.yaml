@@ -1,6 +1,6 @@
 provider: gemini
 model: gemini-3.8-flash
-stub_mode: true
+stub_mode: false
 retry:
   max_attempts: 3
   backoff_seconds: 0.5

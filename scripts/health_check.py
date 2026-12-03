@@ -12,8 +12,10 @@ import sys
 from pathlib import Path
 
 import yaml
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
 
 
 def check(label: str, ok: bool, hint: str) -> bool:
@@ -54,6 +56,9 @@ def main() -> int:
 
     try:
         config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
+        local_path = ROOT / "config.local.yaml"
+        if local_path.exists():
+            config.update(yaml.safe_load(local_path.read_text(encoding="utf-8")) or {})
         stub = bool(config.get("stub_mode", True))
         model = str(config.get("model", "(မသတ်မှတ်ရသေး)"))
         results.append(check(f"config.yaml stub_mode={stub}", True, "config.yaml ကို စစ်ပါ။"))

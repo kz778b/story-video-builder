@@ -8,10 +8,17 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
+def _load_yaml(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as handle:
+        return yaml.safe_load(handle) or {}
+
 @lru_cache
 def settings() -> dict[str, Any]:
-    with (ROOT / "config.yaml").open("r", encoding="utf-8") as handle:
-        config = yaml.safe_load(handle) or {}
+    config = _load_yaml(ROOT / "config.yaml")
+    local = _load_yaml(ROOT / "config.local.yaml")
+    config.update(local)
     config["root"] = ROOT
     config["gemini_api_key"] = os.getenv("GEMINI_API_KEY")
     config["stub_mode"] = bool(config.get("stub_mode", True))
