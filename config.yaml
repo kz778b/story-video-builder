@@ -10,6 +10,9 @@ words_per_minute: 145
 seconds_per_image: 6
 max_scouts: 3
 ideas_thinking_budget: 256
+facts_per_minute: 4
+deepening_searches: 4
+script_thinking_budget: 512
 research:
   concurrency: 2
   grounded_timeout_seconds: 240

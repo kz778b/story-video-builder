@@ -31,6 +31,7 @@ LAST_SALVAGED_COUNT = 0
 IDEA_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "english_title": {"type": "STRING"}, "hook": {"type": "STRING"}, "concrete_specifics": {"type": "OBJECT", "properties": {"place": {"type": "STRING"}, "period": {"type": "STRING"}, "objects": {"type": "ARRAY", "items": {"type": "STRING"}}, "people_roles": {"type": "ARRAY", "items": {"type": "STRING"}}}}, "unexplained_element": {"type": "STRING"}, "label": {"type": "STRING"}, "source_ids": {"type": "ARRAY", "items": {"type": "STRING"}}, "risk": {"type": "STRING"}}}}
 CRITIC_SCHEMA = {"type": "OBJECT", "properties": {"scores": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "total": {"type": "NUMBER"}, "reject_reason": {"type": "STRING"}}}}}}
 TRANSLATION_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "title_my": {"type": "STRING"}, "hook_my": {"type": "STRING"}, "specifics_my": {"type": "STRING"}, "unexplained_my": {"type": "STRING"}, "risk_my": {"type": "STRING"}}}}
+FACT_SCHEMA = {"type": "OBJECT", "properties": {"facts": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"claim": {"type": "STRING"}, "source_id": {"type": "STRING"}, "domain": {"type": "STRING"}, "snippet": {"type": "STRING"}, "status": {"type": "STRING"}}}}}}
 
 
 def load_config() -> dict[str, Any]:
@@ -369,12 +370,77 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
     return top
 
 
+def deepen_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, usage: list[dict[str, Any]], minutes: float) -> dict[str, Any]:
+    facts: list[dict[str, Any]] = []
+    english = idea.get("english", idea)
+    store = _job_store(cfg)
+    llm = LLM(store, config=cfg)
+    count = int(cfg.get("deepening_searches", 4))
+    for index in range(count):
+        if cfg.get("stub_mode", True):
+            facts.append({"id": f"F{len(facts)+1:03d}", "claim": str(english.get("title", "ဖြစ်ရပ်")), "source_id": "IDEA", "domain": "idea", "snippet": "stub fact", "status": "SUPPORTED"})
+            continue
+        prompt = "Search only this specific subject and return concise sourced facts. Search Burmese and English name variants. For every fact give claim, source id, domain, evidence snippet, and status SUPPORTED, PARTIAL, or TOLD. Do not invent. Subject: " + json.dumps(english, ensure_ascii=False)
+        result = llm.generate(job_id, f"deepen_{index+1}", prompt, grounded=True, json_mode=True, response_schema=FACT_SCHEMA, max_output_tokens=2500, thinking_budget=int(cfg.get("ideas_thinking_budget", 256)), retry_empty=True)
+        usage.append({"stage": f"deepen_{index+1}", "input_tokens": result.input_tokens, "output_tokens": result.output_tokens, "thoughts_tokens": result.thoughts_tokens, "finish_reason": result.finish_reason})
+        payload = parse_json(result.text)
+        for fact in (payload.get("facts", []) if isinstance(payload, dict) else payload if isinstance(payload, list) else []):
+            if isinstance(fact, dict):
+                fact["id"] = fact.get("id", f"F{len(facts)+1:03d}"); facts.append(fact)
+    estimate = sum(fact.get("status") in {"SUPPORTED", "PARTIAL"} for fact in facts) / max(float(cfg.get("facts_per_minute", 4)), 1)
+    print(f"MATERIAL SUPPORTS ABOUT {estimate:.1f} MINUTES", flush=True)
+    data = {"facts": facts, "estimated_minutes": estimate, "target_minutes": minutes}
+    jdump(root / "facts.json", data)
+    lines = ["# Facts", "", f"Material supports about {estimate:.1f} minutes."]
+    for fact in facts:
+        lines.append(f"\n## {fact.get('id')} — {fact.get('status', 'TOLD')}\n- Claim: {fact.get('claim', '')}\n- Source: {fact.get('source_id', '')} ({fact.get('domain', '')})\n- Evidence: {fact.get('snippet', '')}")
+    (root / "facts.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return data
+
+
+def _style_issues(text: str, idea: dict[str, Any], cfg: dict[str, Any]) -> list[str]:
+    sentences = [x.strip() for x in re.split(r"(?<=[။])\s*", text) if x.strip()]
+    issues = []
+    literary = [x for x in sentences if re.search(r"(သည်|ပါသည်|၏|လေသည်|ခဲ့ပါသည်)$", x)]
+    if sentences and len(literary) / len(sentences) > .10: issues.append(f"literary endings: {len(literary)}/{len(sentences)}")
+    if any(len(x) > 350 for x in sentences): issues.append("sentence over 350 characters")
+    fields = json.dumps(idea, ensure_ascii=False)
+    if any(run in text for run in re.findall(r".{25,}", fields)): issues.append("verbatim idea reuse")
+    if len(sentences) != len(set(sentences)): issues.append("repeated sentence")
+    if re.search(r"(သင်ခန်းစာ|အကျိုးရှိ|သင်ယူရမယ်|ဒါကြောင့် လူတိုင်း)", text): issues.append("moral ending")
+    if re.search(r"(အတည်မပြုနိုင်သေးဘူး|မသိရသေးဘူး|မရှင်းသေးဘူး)", text) is None: issues.append("missing honest limit")
+    if not re.search(r"(\?|လား|ဘယ်လို|ဘာကြောင့်)$", text.strip()): issues.append("ending does not keep question open")
+    return issues
+
+
+def script_claims(text: str, facts: dict[str, Any], path: Path) -> int:
+    rows = ["# Script Claims", ""]
+    unsupported = 0
+    available = facts.get("facts", [])
+    for index, sentence in enumerate([x.strip() for x in re.split(r"(?<=[။])\s*", text) if x.strip()], 1):
+        match = next((fact for fact in available if str(fact.get("claim", ""))[:25] and str(fact.get("claim", ""))[:25] in sentence), None)
+        status = match.get("status", "TOLD") if match else "TOLD"
+        source = match.get("source_id", "none") if match else "none"
+        if not match: unsupported += 1
+        rows.append(f"{index}. {sentence}\n   - Source: {source}\n   - Status: {status}")
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return unsupported
+
+
 def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, minutes: float, usage: list[dict[str, Any]]) -> str:
-    _, guide, _ = load_style(ROOT)
+    style_path = ROOT / "style" / "style_guide.md"
+    if not style_path.exists() and not cfg.get("no_style", False):
+        print("STYLE: style guide မတွေ့ပါ။ --no-style ဖြင့်သာ ဆက်နိုင်ပါသည်။", flush=True)
+        raise RuntimeError("style guide missing")
+    guide = style_path.read_text(encoding="utf-8") if style_path.exists() else ""
+    print(f"STYLE: loaded {len(guide)} chars", flush=True)
     target = round(minutes * float(cfg.get("words_per_minute", 145)))
-    prompt = f"Write original natural spoken Burmese narration, using the chosen idea's Burmese fields as the source of truth. All narration MUST be Burmese Myanmar Unicode; preserve proper nouns accurately using Burmese transliteration and English in brackets once. Keep original English proper nouns only as reference, never as narration-only text. About {target} words, hook in first two sentences, concrete specifics, no moral lecture, no ... or !, numbers as Burmese words, no Latin words. Idea: {json.dumps(idea, ensure_ascii=False)} Style guide: {guide[:12000]} Narration only."
+    facts_path = root / "facts.json"
+    facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {"facts": []}
+    supported = [fact for fact in facts.get("facts", []) if fact.get("status") in {"SUPPORTED", "PARTIAL", "TOLD"}]
+    prompt = f"Write Burmese spoken documentary narration using ONLY the chosen idea and this fact sheet. SUPPORTED facts may be stated; PARTIAL facts must be hedged; TOLD facts must say ဆိုကြတယ်/ပြောစမှတ်ရှိတယ်. Do not invent objects, steps, quantities, causes, laws or quotations. Structure: hook, why hard to know, documented versus told-about, evidence, honest limit ဒီအပိုင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး, short listener-thinking moment, and an ending that keeps the question open. Use spoken endings တယ်/ပါတယ်/ဘူး. Never moralize or explain the mystery away. Target about {target} words. IDEA: {json.dumps(idea, ensure_ascii=False)} FACTS: {json.dumps(supported, ensure_ascii=False)} STYLE GUIDE: {guide}"
     llm = LLM(_job_store(cfg), config=cfg)
-    text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt); usage.append(record)
+    text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
     if cfg.get("stub_mode", True):
         text = f"ဒီဇာတ်လမ်းရဲ့ အစမှာ {idea.get('title', 'ဖြစ်ရပ်တစ်ခု')} ကို တွေ့ရပါတယ်။ {idea.get('concrete_specifics', {}).get('place', 'နေရာတစ်ခု')} မှာ {idea.get('unexplained_or_contradictory', 'မရှင်းလင်းသေးတဲ့ အချက်')} ပေါ်လာခဲ့ပါတယ်။ ဒီအချက်ကို မှတ်တမ်း၊ ဒဏ္ဍာရီနဲ့ စိတ်ကူးယဉ်အပိုင်းတွေ ခွဲပြီးသာ ပြောရပါမယ်။ အဖြေကတော့ ဒီနေ့ထိ မပြီးဆုံးသေးပါ။"
         if idea.get("label") == "invented": text = "ဤဇာတ်လမ်းသည် စိတ်ကူးယဉ်ဖန်တီးထားသော ဇာတ်လမ်းဖြစ်ပါသည်။\n" + text
@@ -427,10 +493,10 @@ def calibrate(status: Path, chunks: Path) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
     if args.calibrate: return calibrate(Path(args.calibrate[0]), Path(args.calibrate[1]))
     if not args.genres or not args.minutes: parser.error("--genres နှင့် --minutes လိုအပ်ပါသည်")
-    cfg = load_config(); cfg.update(_genres=[x.strip() for x in args.genres.split(",") if x.strip()], _minutes=args.minutes); print(f"MODE: {'STUB' if cfg.get('stub_mode', True) else 'LIVE'}"); print(f"MODEL: {cfg.get('model')}")
+    cfg = load_config(); cfg.update(_genres=[x.strip() for x in args.genres.split(",") if x.strip()], _minutes=args.minutes, no_style=args.no_style); print(f"MODE: {'STUB' if cfg.get('stub_mode', True) else 'LIVE'}"); print(f"MODEL: {cfg.get('model')}")
     job_store = JobStore()
     if args.resume:
         job_id = Path(args.resume).name
@@ -469,8 +535,35 @@ def main() -> int:
         (root / "ideas.md").write_text("# Ideas\n\n" + json.dumps(top, ensure_ascii=False, indent=2) + "\n\n" + "\n".join(table) + "\n", encoding="utf-8")
     if args.pick is None: print("Top 5 သိမ်းပြီးပါပြီ။ --resume out/<id> --pick N ဖြင့် ဆက်ပါ"); return 0
     if not 1 <= args.pick <= len(top): print("ရွေးချယ်မှု မမှန်ပါ"); return 2
-    idea = top[args.pick - 1]; jdump(root / "chosen_idea.json", idea); print("3/6 script"); script = script_stage(root, cfg, idea, root.parent.name, args.minutes, usage); (root / "script.txt").write_text(script + "\n", encoding="utf-8"); jdump(root / "script.json", {"narration": script, "target_minutes": args.minutes, "idea": idea}); md(root / "script.md", "Script", script); print("4/6 checks"); check = checks(script, cfg, args.minutes, idea); jdump(root / "checks.json", check); md(root / "checks.md", "Checks", check); print("5/6 outputs"); counts = outputs(root, script, args.minutes, cfg); jdump(root / "outputs.json", counts); md(root / "outputs.md", "Outputs", counts); jdump(root / "usage.json", usage)
-    report = f"# Engine Report\n\n- Topic: {topic or 'auto'}\n- Chosen idea: {idea.get('title')}\n- Scouts: {len(data.get('scouts', []))}; grounding: {sum(bool(x.get('grounding_used')) for x in data.get('scouts', []))}; source domains: {', '.join(sorted({s.get('domain','') for x in data.get('scouts',[]) for s in x.get('source_details',[])})) or 'none'}\n- Labels: {dict(Counter(x.get('label') for x in top))}\n- Topic new vs blacklist: {'PASS' if not any(x.lower() in (topic or '').lower() for x in BLACKLIST) else 'WARN'}\n- Checks: {json.dumps(check, ensure_ascii=False)}\n- Images: {counts['image_count']}\n- Chunks: {counts['chunk_count']}\n- Token usage: {json.dumps(usage, ensure_ascii=False)}\n\n## Results\n\n- {'PASS' if check['pass'] else 'WARN'} checks\n- PASS outputs\n"
-    (root.parent / "engine_report.md").write_text(report, encoding="utf-8"); print("6/6 report"); return 0
+    idea = top[args.pick - 1]; jdump(root / "chosen_idea.json", idea)
+    print("3/7 deepen")
+    facts = deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes) if not (args.resume and (root / "facts.json").exists()) else json.loads((root / "facts.json").read_text(encoding="utf-8"))
+    supported_minutes = float(facts.get("estimated_minutes", 0)); print(f"MATERIAL SUPPORTS ABOUT {supported_minutes:.1f} MINUTES", flush=True)
+    print("4/7 script")
+    script = script_stage(root, cfg, idea, root.parent.name, args.minutes, usage)
+    checks_result = checks(script, cfg, args.minutes, idea)
+    unsupported = script_claims(script, facts, root / "script_claims.md")
+    failures = _style_issues(script, idea, cfg)
+    if not checks_result.get("stats_pass", False): failures.append("sentence statistics outside tolerance")
+    if checks_result.get("latin_count", 0): failures.append(f"Latin letters: {checks_result['latin_count']}")
+    if unsupported: failures.append(f"unsupported claims: {unsupported}")
+    if checks_result.get("estimated_duration_minutes", 0) < args.minutes * .8: failures.append("duration below 80 percent of requested target")
+    if supported_minutes and checks_result["estimated_duration_minutes"] < supported_minutes * .8: failures.append("duration below 80 percent of supported material")
+    for rewrite in range(2 if failures and not args.force else 0):
+        print(f"script rewrite {rewrite + 1}/2", flush=True)
+        rewrite_prompt = "Rewrite this Burmese narration to fix ONLY these failures, using only the facts and style guide. Keep the question open and do not invent. Failures: " + json.dumps(failures, ensure_ascii=False) + "\n" + script
+        text, record = llm_call(LLM(_job_store(cfg), config=cfg), root.parent.name, "script_rewrite", rewrite_prompt, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record); script = text
+        checks_result = checks(script, cfg, args.minutes, idea); unsupported = script_claims(script, facts, root / "script_claims.md"); failures = _style_issues(script, idea, cfg);
+        if unsupported: failures.append(f"unsupported claims: {unsupported}")
+    if failures and not args.force:
+        report = "# Engine Report\n\n## FAIL\n\n" + "\n".join(f"- {failure}" for failure in failures) + f"\n\nMaterial supports about {supported_minutes:.1f} minutes; target is {args.minutes}.\n"
+        (root.parent / "engine_report.md").write_text(report, encoding="utf-8")
+        print("SCRIPT GATE: FAIL — voice_job နှင့် image prompts မထုတ်ပါ။", flush=True)
+        return 2
+    (root / "script.txt").write_text(script + "\n", encoding="utf-8"); jdump(root / "script.json", {"narration": script, "target_minutes": args.minutes, "idea": idea}); md(root / "script.md", "Script", script)
+    print("5/7 checks"); jdump(root / "checks.json", checks_result); md(root / "checks.md", "Checks", checks_result)
+    print("6/7 outputs"); counts = outputs(root, script, args.minutes, cfg); jdump(root / "outputs.json", counts); md(root / "outputs.md", "Outputs", counts); jdump(root / "usage.json", usage)
+    report = f"# Engine Report\n\n- Material supports about {supported_minutes:.1f} minutes; target: {args.minutes}\n- Checks: {json.dumps(checks_result, ensure_ascii=False)}\n- Images: {counts['image_count']}\n- Chunks: {counts['chunk_count']}\n- Unsupported statements: {unsupported}\n"
+    (root.parent / "engine_report.md").write_text(report, encoding="utf-8"); print("7/7 report"); return 0
 
 if __name__ == "__main__": raise SystemExit(main())
