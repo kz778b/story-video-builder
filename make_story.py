@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import yaml
 from dotenv import load_dotenv
+from style_tools import load_style, self_check, style_prompt
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -179,9 +180,17 @@ def main() -> int:
     try:
         print("1/5 Writing natural spoken Burmese narration…")
         target_words = round(args.minutes * float(config.get("words_per_minute", 145)))
-        script = call_gemini(f"""Write a Burmese narration for YouTube, in natural spoken Burmese (ပြောစကား), not literary written style.
-Topic: {args.topic}
-Target approximately {target_words} Burmese words for {args.minutes} minutes. Put a strong hook in the first two sentences. Use concrete specific details. End with an unresolved or surprising detail. Do not moralize and do not add a life lesson. If the topic mixes documented history and folklore, clearly say which is documented and which is folklore inside the narration. Return narration only, with no headings or notes.""", config)
+        learned_stats, guide, refs = load_style(ROOT)
+        samples = [path.read_text(encoding="utf-8") for path in (ROOT / "style" / "samples").glob("*.txt")] if (ROOT / "style" / "samples").exists() else []
+        prompt = style_prompt(learned_stats.get("stats", learned_stats), guide, refs, args.topic, "", target_words)
+        script = call_gemini(prompt, config)
+        check = self_check(script, samples, learned_stats.get("stats", learned_stats), float(config.get("style", {}).get("stats_tolerance", 0.35)))
+        rewrites = 0
+        while not check["ok"] and rewrites < 2:
+            rewrites += 1
+            script = call_gemini(prompt + "\nFix exactly these issues without borrowing any sample wording:\n" + json.dumps(check, ensure_ascii=False), config)
+            check = self_check(script, samples, learned_stats.get("stats", learned_stats), float(config.get("style", {}).get("stats_tolerance", 0.35)))
+        (output_root / "style_check.json").write_text(json.dumps({"check": check, "rewrites": rewrites}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         script_path.write_text(script + "\n", encoding="utf-8")
         print(f"  saved {script_path}")
     except Exception as exc:

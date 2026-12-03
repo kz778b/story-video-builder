@@ -11,6 +11,10 @@ jobs/
 nara-mini-v1/
 output/
 diagnostic_reports/
+style/samples/
+style/style_stats.json
+style/style_guide.md
+style/rhythm_refs.md
 *.wav
 *.mp3
 *.mp4

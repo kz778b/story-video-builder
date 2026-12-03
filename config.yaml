@@ -22,3 +22,6 @@ paths:
   jobs: jobs
 cost_per_million_input_tokens: 0.30
 cost_per_million_output_tokens: 2.50
+style:
+  stats_tolerance: 0.35
+  max_input_chars: 60000
