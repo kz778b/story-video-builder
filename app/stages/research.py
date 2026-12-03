@@ -150,7 +150,7 @@ def run(job: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
     if config.get("stub_mode", True):
         scouts = [_stub_scout(angle, topic) for angle in angles]
         return {"stage": "research", "status": "completed", "stub": True, "summary": f"Offline stub research completed with {len(scouts)} scouts; no web search was used.", "data": {"topic": topic or "", "excluded_famous_stories": EXCLUDED_STORIES, "scouts": scouts, "grounding_used": False, "source_count": 0}}
-    store = JobStore(); llm = LLM(store, config=config); concurrency = max(1, int(config.get("research", {}).get("concurrency", 2)))
+    store = config.get("_job_store") or JobStore(); llm = LLM(store, config=config); concurrency = max(1, int(config.get("research", {}).get("concurrency", 2)))
     store_state = store.load(job["id"]); store_state["progress"] = {"current": 0, "total": len(angles), "message": "research scouts starting"}; store.save(store_state)
     def scout(index: int, angle: str) -> tuple[int, dict[str, Any]]:
         current = store.load(job["id"])

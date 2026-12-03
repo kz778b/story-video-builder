@@ -149,6 +149,12 @@ class LLM:
         self.store.log_usage(job_id, record)
         print(f"LLM call stage={stage} model={result.model} finish={result.finish_reason} input={result.input_tokens} output={result.output_tokens} thoughts={result.thoughts_tokens} sources={len(result.sources)} error={result.error_type}: {result.error_message or ''}".rstrip(), flush=True)
 
+    def _safe_log(self, job_id: str, stage: str, result: LLMResult, started: float) -> None:
+        try:
+            self._log(job_id, stage, result, started)
+        except Exception as exc:
+            print(f"WARNING: usage logging failed for stage={stage}: {sanitize_error(str(exc))}", flush=True)
+
     def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False,
                  json_mode: bool = False, max_output_tokens: int | None = None,
                  thinking_budget: int | None = None, retry_empty: bool = False,
@@ -190,14 +196,14 @@ class LLM:
                     attempt, provider_name, model, payload.get("sources", []), bool(payload.get("grounding_used")),
                     payload.get("grounding_error"), payload.get("finish_reason"), payload.get("thoughts_tokens", 0),
                     payload.get("prompt_feedback"), error_type, error_message)
-                self._log(job_id, stage, result, started)
+                self._safe_log(job_id, stage, result, started)
                 return result
             except Exception as exc:
                 last_error = exc
                 failed = LLMResult("", 0, 0, attempt,
                     self.config.get("provider", "stub"), self.config.get("model", "stub"),
                     [], False, None, None, 0, None, type(exc).__name__, sanitize_error(str(exc)))
-                self._log(job_id, stage, failed, started)
+                self._safe_log(job_id, stage, failed, started)
                 if attempt < max_attempts:
                     budget = (budget or 8192) * 2
                     if timeout_seconds:

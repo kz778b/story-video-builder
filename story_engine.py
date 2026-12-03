@@ -83,12 +83,17 @@ def fallback_ideas(research_data: dict[str, Any]) -> list[dict[str, Any]]:
     return ideas[:30]
 
 
+def _job_store(cfg: dict[str, Any]) -> JobStore:
+    store = cfg.get("_job_store")
+    return store if store is not None else JobStore()
+
+
 def llm_call(llm: LLM, job_id: str, stage: str, prompt: str, *, json_mode: bool = False) -> tuple[str, dict[str, Any]]:
     result = llm.generate(job_id, stage, prompt, json_mode=json_mode, retry_empty=True, max_output_tokens=16000)
     return result.text, {"stage": stage, "input_tokens": result.input_tokens, "output_tokens": result.output_tokens, "thoughts_tokens": result.thoughts_tokens, "provider": result.provider, "model": result.model}
 
 
-def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[dict[str, Any]]) -> Any:
+def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[dict[str, Any]], raw_path: Path | None = None) -> Any:
     """Request structured output and retry once when the response is malformed."""
     last_text = ""
     for attempt in range(2):
@@ -97,8 +102,12 @@ def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[di
         payload = parse_json(last_text)
         if payload is not None:
             return payload
+        if raw_path is not None:
+            raw_path.write_text(last_text, encoding="utf-8")
         if llm.config.get("stub_mode", True):
             return None
+    if raw_path is not None:
+        raw_path.write_text(last_text, encoding="utf-8")
     raise RuntimeError(f"{stage}: Gemini JSON မမှန်ကန်ပါ။ နှစ်ကြိမ်ကြိုးစားပြီးနောက် ရပ်လိုက်ပါသည်။")
 
 
@@ -122,8 +131,12 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
         for source in scout.get("source_details", []):
             n += 1; sid = f"S{n:03d}"; source_map[source.get("url", "")] = sid; source_domains[sid] = source.get("domain", "")
     prompt = "Generate exactly 30 JSON story ideas from ONLY this research. Reject ideas without concrete place, period, objects, or roles. Fields: title, hook (3 strings), concrete_specifics, unexplained_or_contradictory, label documented_fact|folklore|invented, source_ids, risk_note. Never invent sources.\n" + json.dumps(research_data, ensure_ascii=False)
-    llm = LLM(JobStore(root / "store"), config=cfg)
-    payload = json_llm_call(llm, cfg.get("_job_id", job_id), "ideas", prompt, usage)
+    llm = LLM(_job_store(cfg), config=cfg)
+    print("ideas: Gemini call starting", flush=True)
+    try:
+        payload = json_llm_call(llm, cfg.get("_job_id", job_id), "ideas", prompt, usage, root / "ideas_raw.txt")
+    finally:
+        print("ideas: Gemini call finished", flush=True)
     ideas = payload.get("ideas", []) if isinstance(payload, dict) else []
     if len(ideas) < 30 and not cfg.get("stub_mode", True):
         raise RuntimeError("ideas: Gemini က ပြန်ပေးသော အကြံများ မလုံလောက်ပါ။ demo စာသားသို့ မပြောင်းပါ။")
@@ -155,7 +168,7 @@ def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
     _, guide, _ = load_style(ROOT)
     target = round(minutes * float(cfg.get("words_per_minute", 145)))
     prompt = f"Write original natural spoken Burmese narration, about {target} words, for this idea only: {json.dumps(idea, ensure_ascii=False)}. Hook in first two sentences, concrete specifics, preserve documented/folklore/invented distinction, no moral lecture, no ... or !, numbers as Burmese words, no Latin words. Imitate only pacing and structure from this style guide, never sentences: {guide[:12000]} Narration only."
-    llm = LLM(JobStore(root / "store"), config=cfg)
+    llm = LLM(_job_store(cfg), config=cfg)
     text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt); usage.append(record)
     if cfg.get("stub_mode", True):
         text = f"ဒီဇာတ်လမ်းရဲ့ အစမှာ {idea.get('title', 'ဖြစ်ရပ်တစ်ခု')} ကို တွေ့ရပါတယ်။ {idea.get('concrete_specifics', {}).get('place', 'နေရာတစ်ခု')} မှာ {idea.get('unexplained_or_contradictory', 'မရှင်းလင်းသေးတဲ့ အချက်')} ပေါ်လာခဲ့ပါတယ်။ ဒီအချက်ကို မှတ်တမ်း၊ ဒဏ္ဍာရီနဲ့ စိတ်ကူးယဉ်အပိုင်းတွေ ခွဲပြီးသာ ပြောရပါမယ်။ အဖြေကတော့ ဒီနေ့ထိ မပြီးဆုံးသေးပါ။"
@@ -225,6 +238,7 @@ def main() -> int:
     usage=[]
     topic = None if args.topic.lower() == "auto" else args.topic
     cfg["_job_id"] = job_id
+    cfg["_job_store"] = job_store
     print("1/6 research")
     if args.resume and (root / "research.json").exists():
         data = json.loads((root / "research.json").read_text(encoding="utf-8"))
