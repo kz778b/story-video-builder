@@ -10,6 +10,7 @@ __pycache__/
 jobs/
 nara-mini-v1/
 output/
+out/
 diagnostic_reports/
 style/samples/
 style/style_stats.json

@@ -89,17 +89,33 @@ def run_job(job_dir: str | Path, synthesize_chunk: SynthesizeChunk, *, model_dir
     voice = str(chunks_data.get("voice", "shoon"))
     chunks = [{"id": str(item.get("id") or f"{index:03d}"), "text": str(item.get("text", ""))} for index, item in enumerate(source_chunks, 1)]
     known_ids = {item["id"] for item in chunks}
-    regen = _read_json(job_dir / "regen.json")
-    requested = {str(item.get("id")): int(item.get("seed")) for item in regen.get("chunks", []) if item.get("id") in known_ids and item.get("seed") is not None}
-    target_ids = set(requested) if requested else known_ids
+    regen_path = job_dir / "regen.json"
+    regen = _read_json(regen_path)
+    regen_entries = regen.get("chunks", [])
+    if regen_path.exists() and not isinstance(regen_entries, list):
+        raise ValueError("regen.json chunks must be a list")
+    if regen_path.exists() and not regen_entries:
+        raise ValueError("regen.json chunks must not be empty")
+    requested: dict[str, int] = {}
+    if regen_path.exists():
+        for item in regen_entries:
+            chunk_id = str(item.get("id", "")) if isinstance(item, dict) else ""
+            if chunk_id not in known_ids:
+                raise ValueError(f"Unknown regen chunk id: {chunk_id}")
+            if not isinstance(item.get("seed"), int) or isinstance(item.get("seed"), bool):
+                raise ValueError(f"regen seed must be an integer for chunk {chunk_id}")
+            requested[chunk_id] = int(item["seed"])
+    target_ids = set(requested) if regen_path.exists() else known_ids
     voice_ref = job_dir / "voice_ref.wav"
     if not voice_ref.exists():
         voice_ref = job_dir.parent.parent / "voice_ref.wav"
     if not voice_ref.exists():
         raise FileNotFoundError("voice_ref.wav is missing from the job and StoryVoice root")
+    prior_status = _read_json(job_dir / "status.json")
+    prior_chunks = prior_status.get("chunks", []) if isinstance(prior_status.get("chunks", []), list) else []
     setup_seconds = 0.0
     generation_started = time.monotonic()
-    status_chunks: list[dict[str, Any]] = []
+    status_chunks: list[dict[str, Any]] = list(prior_chunks)
     _status(job_dir, "running", status_chunks, setup_seconds, 0)
     try:
         for chunk in chunks:
@@ -107,7 +123,6 @@ def run_job(job_dir: str | Path, synthesize_chunk: SynthesizeChunk, *, model_dir
             current = _read_json(job_dir / "status.json")
             old = next((item for item in current.get("chunks", []) if item.get("id") == chunk_id), {})
             if chunk_id not in target_ids and old.get("state") == "completed":
-                status_chunks.append(old)
                 continue
             seed = requested.get(chunk_id, int(time.time_ns() % 2_147_483_647))
             take = _take_number(audio_dir, chunk_id)

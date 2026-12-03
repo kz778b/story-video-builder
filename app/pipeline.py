@@ -46,6 +46,11 @@ class Pipeline:
                     return state
                 self._run_one(state, stage)
                 state = self.store.load(job_id)
+                if state.get("cancel_requested"):
+                    state["status"] = JobStatus.FAILED.value
+                    state["error"] = "cancelled by user"
+                    self.store.save(state)
+                    return state
                 if stage in GATES:
                     state["status"] = JobStatus.WAITING.value
                     state["current_stage"] = stage
@@ -71,6 +76,7 @@ class Pipeline:
         state["status"] = JobStatus.RUNNING.value
         state["current_stage"] = stage
         state["error"] = None
+        state["cancel_requested"] = self.store.load(state["id"]).get("cancel_requested", state.get("cancel_requested", False))
         state["stages"][stage] = {"status": StageStatus.RUNNING.value, "error": None}
         self.store.save(state)
         try:

@@ -94,6 +94,22 @@ class JobStore:
     def stage_result(self, job_id: str, stage: str) -> dict[str, Any]:
         return read_json(self.path(job_id) / f"{stage}.json")
 
+    def request_cancel(self, job_id: str) -> dict[str, Any]:
+        with lock_for(job_id):
+            state = self.load(job_id)
+            state["cancel_requested"] = True
+            state["progress"] = {**state.get("progress", {}), "message": "cancel requested"}
+            if state.get("status") == "waiting_for_approval":
+                state["status"] = "failed"
+                state["error"] = "cancelled by user"
+            self.save(state)
+            return state
+
+    def delete(self, job_id: str) -> None:
+        folder = self.path(job_id)
+        import shutil
+        shutil.rmtree(folder)
+
     def save_stage(self, state: dict[str, Any], stage: str, result: dict[str, Any]) -> None:
         folder = self.path(state["id"])
         write_json(folder / f"{stage}.json", result)
@@ -135,12 +151,6 @@ class JobStore:
     def save_partial_research(self, job_id: str, index: int, result: dict[str, Any]) -> None:
         folder = self.path(job_id)
         write_json(folder / f"research_scout_{index + 1}.json", result)
-
-        state = self.load(job_id)
-        state["cancel_requested"] = True
-        state["progress"] = {**state.get("progress", {}), "message": "cancel requested"}
-        self.save(state)
-        return state
 
     def log_usage(self, job_id: str, record: dict[str, Any]) -> None:
         folder = self.path(job_id)

@@ -69,6 +69,16 @@ def get_job(job_id: str) -> dict:
     try: return store.load(job_id)
     except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
 
+@app.delete("/api/jobs/{job_id}", status_code=204)
+def delete_job(job_id: str) -> None:
+    try:
+        state = store.load(job_id)
+        if state["status"] in {"queued", "running"}:
+            raise HTTPException(409, "Cannot delete a queued or running job")
+        store.delete(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job not found") from exc
+
 @app.get("/api/jobs/{job_id}/stages/{stage}")
 def get_stage(job_id: str, stage: str) -> dict:
     if stage not in STAGES: raise HTTPException(404, "Stage not found")
