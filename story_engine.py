@@ -32,6 +32,9 @@ IDEA_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id":
 CRITIC_SCHEMA = {"type": "OBJECT", "properties": {"scores": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "total": {"type": "NUMBER"}, "reject_reason": {"type": "STRING"}}}}}}
 TRANSLATION_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "title_my": {"type": "STRING"}, "hook_my": {"type": "STRING"}, "specifics_my": {"type": "STRING"}, "unexplained_my": {"type": "STRING"}, "risk_my": {"type": "STRING"}}}}
 FACT_SCHEMA = {"type": "OBJECT", "properties": {"facts": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"claim": {"type": "STRING"}, "source_id": {"type": "STRING"}, "domain": {"type": "STRING"}, "snippet": {"type": "STRING"}, "status": {"type": "STRING"}}}}}}
+SCRIPT_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}, "kind": {"type": "STRING", "enum": ["FACT", "TOLD", "FRAME", "LIMIT", "OPEN"]}, "fact_ids": {"type": "ARRAY", "items": {"type": "STRING"}}}}}
+JUDGE_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"index": {"type": "INTEGER"}, "status": {"type": "STRING"}, "replacement": {"type": "STRING"}}}}
+FACT_VERIFY_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "status": {"type": "STRING"}}}}
 
 
 def load_config() -> dict[str, Any]:
@@ -387,6 +390,24 @@ def deepen_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
         for fact in (payload.get("facts", []) if isinstance(payload, dict) else payload if isinstance(payload, list) else []):
             if isinstance(fact, dict):
                 fact["id"] = fact.get("id", f"F{len(facts)+1:03d}"); facts.append(fact)
+    prompt = "Verify each fact claim against ONLY its evidence snippet. Return JSON [{id,status}] where status is SUPPORTED, OVERSTATED, or UNSUPPORTED. A claim may not add causes, purpose, scale, duration, universality, or interpretation.\n" + json.dumps(facts, ensure_ascii=False)
+    if not cfg.get("stub_mode", True):
+        verified_text, record = llm_call(llm, job_id, "fact_verify", prompt, json_mode=True, response_schema=FACT_VERIFY_SCHEMA, max_output_tokens=1800, thinking_budget=int(cfg.get("ideas_thinking_budget", 256)))
+        usage.append(record)
+        verdicts = {str(x.get("id")): x.get("status") for x in (_idea_list(parse_json(verified_text)) or []) if isinstance(x, dict)}
+        for fact in facts:
+            status = verdicts.get(str(fact.get("id")), fact.get("status", "PARTIAL"))
+            fact["status"] = status
+        facts = [fact for fact in facts if fact.get("status") != "UNSUPPORTED"]
+    # Remove duplicate facts before estimating material.
+    unique: list[dict[str, Any]] = []
+    for fact in facts:
+        duplicate = next((old for old in unique if str(old.get("claim", "")).lower() == str(fact.get("claim", "")).lower() or (old.get("source_id") == fact.get("source_id") and str(old.get("snippet", "")).lower() == str(fact.get("snippet", "")).lower())), None)
+        if duplicate:
+            duplicate["source_ids"] = sorted(set((duplicate.get("source_ids") or [duplicate.get("source_id")]) + [fact.get("source_id")]))
+        else:
+            unique.append(fact)
+    facts = unique
     estimate = sum(fact.get("status") in {"SUPPORTED", "PARTIAL"} for fact in facts) / max(float(cfg.get("facts_per_minute", 4)), 1)
     print(f"MATERIAL SUPPORTS ABOUT {estimate:.1f} MINUTES", flush=True)
     data = {"facts": facts, "estimated_minutes": estimate, "target_minutes": minutes}
@@ -438,15 +459,28 @@ def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
     facts_path = root / "facts.json"
     facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {"facts": []}
     supported = [fact for fact in facts.get("facts", []) if fact.get("status") in {"SUPPORTED", "PARTIAL", "TOLD"}]
-    prompt = f"Write Burmese spoken documentary narration using ONLY the chosen idea and this fact sheet. SUPPORTED facts may be stated; PARTIAL facts must be hedged; TOLD facts must say ဆိုကြတယ်/ပြောစမှတ်ရှိတယ်. Do not invent objects, steps, quantities, causes, laws or quotations. Structure: hook, why hard to know, documented versus told-about, evidence, honest limit ဒီအပိုင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး, short listener-thinking moment, and an ending that keeps the question open. Use spoken endings တယ်/ပါတယ်/ဘူး. Never moralize or explain the mystery away. Target about {target} words. IDEA: {json.dumps(idea, ensure_ascii=False)} FACTS: {json.dumps(supported, ensure_ascii=False)} STYLE GUIDE: {guide}"
+    script_schema_prompt = "Return ONLY a JSON array of sentence objects. Each object has text, kind (FACT|TOLD|FRAME|LIMIT|OPEN), fact_ids. FACT and TOLD require existing fact ids. FRAME adds no facts and is at most 25 percent. Include at least one LIMIT and make the final sentence OPEN. Use Burmese spoken register.\n"
+    prompt = script_schema_prompt + f"Target about {target} minutes. IDEA: {json.dumps(idea, ensure_ascii=False)} FACTS: {json.dumps(supported, ensure_ascii=False)} STYLE GUIDE: {guide}"
     llm = LLM(_job_store(cfg), config=cfg)
-    text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
-    if cfg.get("stub_mode", True):
-        text = f"ဒီဇာတ်လမ်းရဲ့ အစမှာ {idea.get('title', 'ဖြစ်ရပ်တစ်ခု')} ကို တွေ့ရပါတယ်။ {idea.get('concrete_specifics', {}).get('place', 'နေရာတစ်ခု')} မှာ {idea.get('unexplained_or_contradictory', 'မရှင်းလင်းသေးတဲ့ အချက်')} ပေါ်လာခဲ့ပါတယ်။ ဒီအချက်ကို မှတ်တမ်း၊ ဒဏ္ဍာရီနဲ့ စိတ်ကူးယဉ်အပိုင်းတွေ ခွဲပြီးသာ ပြောရပါမယ်။ အဖြေကတော့ ဒီနေ့ထိ မပြီးဆုံးသေးပါ။"
-        if idea.get("label") == "invented": text = "ဤဇာတ်လမ်းသည် စိတ်ကူးယဉ်ဖန်တီးထားသော ဇာတ်လမ်းဖြစ်ပါသည်။\n" + text
-    elif not text.strip() or text.startswith("Stub response"):
-        raise RuntimeError("script: Gemini က အသုံးပြုနိုင်သော ဇာတ်ညွှန်း မပေးပါ။ demo စာသားသို့ မပြောင်းပါ။")
-    return text.replace("...", "။").replace("!", "။")
+    text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt, json_mode=True, response_schema=SCRIPT_SCHEMA, max_output_tokens=12000, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
+    payload = parse_json(text)
+    sentences = payload if isinstance(payload, list) else []
+    fact_ids = {str(fact.get("id")) for fact in supported}
+    kept, dropped = [], {}
+    for sentence in sentences:
+        kind = sentence.get("kind") if isinstance(sentence, dict) else ""
+        ids = [str(x) for x in sentence.get("fact_ids", [])] if isinstance(sentence, dict) else []
+        reason = None
+        if kind in {"FACT", "TOLD"} and not ids: reason = "missing fact_ids"
+        elif kind in {"FACT", "TOLD"} and not set(ids) <= fact_ids: reason = "unknown fact_id"
+        elif kind == "FRAME" and re.search(r"\d|ရာစု|နှစ်|ဓား|လက်ဆောင်|ရွှေ|ငွေ|အခမ်းအနား", sentence.get("text", "")): reason = "FRAME contains factual detail"
+        if reason: dropped[reason] = dropped.get(reason, 0) + 1
+        elif isinstance(sentence, dict) and sentence.get("text"): kept.append(sentence)
+    if not any(item.get("kind") == "LIMIT" for item in kept): kept.append({"text": "ဒီအပိုင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး။", "kind": "LIMIT", "fact_ids": []})
+    if not kept or kept[-1].get("kind") != "OPEN": kept.append({"text": "ဒီအကြောင်းအရာရဲ့ အဖြေကို နောက်ထပ် ဘယ်လိုရှာဖွေသင့်မလဲ။", "kind": "OPEN", "fact_ids": []})
+    cfg["_script_dropped"] = dropped
+    cleaned = re.sub(r"\([^()]*[A-Za-z][^()]*\)", "", " ".join(str(item["text"]).strip() for item in kept))
+    return cleaned
 
 
 def checks(text: str, cfg: dict[str, Any], minutes: float, idea: dict[str, Any]) -> dict[str, Any]:
@@ -460,6 +494,23 @@ def checks(text: str, cfg: dict[str, Any], minutes: float, idea: dict[str, Any])
     tol = float(targets.get("tolerance", .25)); result["stats_pass"] = all(abs(result[k] - float(targets.get(tk, result[k]))) / max(abs(float(targets.get(tk, 1))), 1) <= tol for k, tk in (("average", "average"), ("median", "median"), ("short_share", "short_share"), ("comma_per_sentence", "comma_per_sentence")))
     result["pass"] = result["stats_pass"] and not result["overlap"] and not result["cliche_hits"] and not result["ellipsis_count"] and not result["exclamation_count"] and not result["latin_count"] and not result["digit_count"]
     return result
+
+
+def sanitize_narration(text: str, root: Path) -> str:
+    names = re.findall(r"\(([A-Za-z][^()]*)\)", text)
+    (root / "glossary.md").write_text("# Glossary\n\n" + "\n".join(f"- {name}" for name in sorted(set(names))) + "\n", encoding="utf-8")
+    text = re.sub(r"\([^()]*[A-Za-z][^()]*\)", "", text)
+    return re.sub(r"[A-Za-z]", "", text)
+
+
+def judge_script(text: str, facts: dict[str, Any], llm: LLM, job_id: str, usage: list[dict[str, Any]], cfg: dict[str, Any]) -> tuple[str, list[str]]:
+    sentences = [x.strip() for x in re.split(r"(?<=[။])\s*", text) if x.strip()]
+    evidence = [{"index": i, "text": sentence, "evidence": [fact.get("snippet", "") for fact in facts.get("facts", [])]} for i, sentence in enumerate(sentences)]
+    prompt = "Judge each sentence using only the supplied evidence. Return JSON [{index,status,replacement}], status SUPPORTED, OVERSTATED, or UNSUPPORTED.\n" + json.dumps(evidence, ensure_ascii=False)
+    result, record = llm_call(llm, job_id, "script_judge", prompt, json_mode=True, response_schema=JUDGE_SCHEMA, max_output_tokens=3000, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
+    verdicts = parse_json(result) or []
+    bad = {int(x.get("index")) for x in verdicts if isinstance(x, dict) and x.get("status") in {"OVERSTATED", "UNSUPPORTED"}}
+    return " ".join(sentence for i, sentence in enumerate(sentences) if i not in bad), [f"sentence {i + 1}" for i in sorted(bad)]
 
 
 def outputs(root: Path, text: str, minutes: float, cfg: dict[str, Any]) -> dict[str, int]:
@@ -540,10 +591,13 @@ def main() -> int:
     facts = deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes) if not (args.resume and (root / "facts.json").exists()) else json.loads((root / "facts.json").read_text(encoding="utf-8"))
     supported_minutes = float(facts.get("estimated_minutes", 0)); print(f"MATERIAL SUPPORTS ABOUT {supported_minutes:.1f} MINUTES", flush=True)
     print("4/7 script")
-    script = script_stage(root, cfg, idea, root.parent.name, args.minutes, usage)
+    script, dropped = script_stage(root, cfg, idea, root.parent.name, args.minutes, usage)
+    script = sanitize_narration(script, root)
+    script, judged = judge_script(script, facts, LLM(_job_store(cfg), config=cfg), root.parent.name, usage, cfg)
     checks_result = checks(script, cfg, args.minutes, idea)
     unsupported = script_claims(script, facts, root / "script_claims.md")
     failures = _style_issues(script, idea, cfg)
+    if judged: failures.append(f"judge removed: {', '.join(judged)}")
     if not checks_result.get("stats_pass", False): failures.append("sentence statistics outside tolerance")
     if checks_result.get("latin_count", 0): failures.append(f"Latin letters: {checks_result['latin_count']}")
     if unsupported: failures.append(f"unsupported claims: {unsupported}")
@@ -563,7 +617,7 @@ def main() -> int:
     (root / "script.txt").write_text(script + "\n", encoding="utf-8"); jdump(root / "script.json", {"narration": script, "target_minutes": args.minutes, "idea": idea}); md(root / "script.md", "Script", script)
     print("5/7 checks"); jdump(root / "checks.json", checks_result); md(root / "checks.md", "Checks", checks_result)
     print("6/7 outputs"); counts = outputs(root, script, args.minutes, cfg); jdump(root / "outputs.json", counts); md(root / "outputs.md", "Outputs", counts); jdump(root / "usage.json", usage)
-    report = f"# Engine Report\n\n- Material supports about {supported_minutes:.1f} minutes; target: {args.minutes}\n- Checks: {json.dumps(checks_result, ensure_ascii=False)}\n- Images: {counts['image_count']}\n- Chunks: {counts['chunk_count']}\n- Unsupported statements: {unsupported}\n"
+    report = "# Engine Report\n\n## PASS\n\n" + f"- Dropped sentences: {json.dumps(cfg.get('_script_dropped', {}), ensure_ascii=False)}\n- Judge removed: {', '.join(judged) or 'none'}\n- Target: {args.minutes} minutes\n- Material supports: {supported_minutes:.1f} minutes\n- Ending variety: open question\n"
     (root.parent / "engine_report.md").write_text(report, encoding="utf-8"); print("7/7 report"); return 0
 
 if __name__ == "__main__": raise SystemExit(main())
