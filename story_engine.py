@@ -27,6 +27,9 @@ from style_tools import load_style, style_stats
 
 BLACKLIST = ["elevator", "whisper behind you", "haunted doll", "mirror ghost", *research.EXCLUDED_STORIES]
 LABELS = {"documented_fact", "folklore", "invented"}
+LAST_SALVAGED_COUNT = 0
+IDEA_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"title": {"type": "STRING"}, "hook": {"type": "STRING"}, "concrete_specifics": {"type": "OBJECT", "properties": {"place": {"type": "STRING"}, "period": {"type": "STRING"}, "objects": {"type": "ARRAY", "items": {"type": "STRING"}}, "people_roles": {"type": "ARRAY", "items": {"type": "STRING"}}}}, "label": {"type": "STRING"}, "risk_note": {"type": "STRING"}, "source_ids": {"type": "ARRAY", "items": {"type": "STRING"}}}}}
+CRITIC_SCHEMA = {"type": "OBJECT", "properties": {"scores": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"index": {"type": "INTEGER"}, "total": {"type": "NUMBER"}}}}}}
 
 
 def load_config() -> dict[str, Any]:
@@ -49,13 +52,65 @@ def md(path: Path, title: str, value: Any) -> None:
 
 
 def parse_json(text: str) -> Any:
+    global LAST_SALVAGED_COUNT
+    LAST_SALVAGED_COUNT = 0
     cleaned = text.strip()
     if cleaned.startswith("```"):
-        cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0]
-    try:
-        return json.loads(cleaned)
-    except (json.JSONDecodeError, IndexError):
-        return None
+        cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    candidates = [cleaned, re.sub(r",\s*([}\]])", r"\1", cleaned)]
+    for candidate in candidates:
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+    # Salvage a largest balanced object/array, then salvage individual objects.
+    starts = [i for i, char in enumerate(cleaned) if char in "[{]"]
+    best = None
+    for start in starts:
+        stack, quoted, escaped = [], False, False
+        for i in range(start, len(cleaned)):
+            char = cleaned[i]
+            if quoted:
+                if escaped: escaped = False
+                elif char == "\\": escaped = True
+                elif char == '"': quoted = False
+                continue
+            if char == '"': quoted = True
+            elif char in "[{": stack.append(char)
+            elif char in "]}":
+                if not stack or (char == "]" and stack[-1] != "[") or (char == "}" and stack[-1] != "{"): break
+                stack.pop()
+                if not stack:
+                    candidate = re.sub(r",\s*([}\]])", r"\1", cleaned[start:i + 1])
+                    try:
+                        value = json.loads(candidate)
+                        if best is None or len(candidate) > best[0]: best = (len(candidate), value)
+                    except json.JSONDecodeError: pass
+                    break
+    if best is not None: return best[1]
+    salvaged = []
+    for start, char in enumerate(cleaned):
+        if char != "{": continue
+        depth, quoted, escaped = 0, False, False
+        for i in range(start, len(cleaned)):
+            current = cleaned[i]
+            if quoted:
+                if escaped: escaped = False
+                elif current == "\\": escaped = True
+                elif current == '"': quoted = False
+                continue
+            if current == '"': quoted = True
+            elif current == "{": depth += 1
+            elif current == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        salvaged.append(json.loads(re.sub(r",\s*([}\]])", r"\1", cleaned[start:i + 1])))
+                    except json.JSONDecodeError: pass
+                    break
+    if salvaged:
+        LAST_SALVAGED_COUNT = len(salvaged)
+    return salvaged or None
 
 
 def concrete(item: dict[str, Any]) -> bool:
@@ -92,8 +147,16 @@ def _normalize_idea(raw: Any) -> dict[str, Any]:
         "source_ids": alias("source_ids", "sources", default=[]),
         "label": alias("label", "labels", default="folklore"),
         "risk_note": alias("risk_note", "risk"),
+        "original_english_proper_nouns": alias("original_english_proper_nouns", "english_names", default=[]),
         "unexplained_or_contradictory": alias("unexplained_or_contradictory", "contradiction"),
     }
+
+
+def _needs_burmese(item: dict[str, Any]) -> bool:
+    fields = [item.get("title", ""), item.get("hook", ""), item.get("concrete_specifics", {}), item.get("unexplained_or_contradictory", ""), item.get("risk_note", "")]
+    text = json.dumps(fields, ensure_ascii=False)
+    latin = len(re.findall(r"[A-Za-z]", text))
+    return bool(text.strip()) and latin / max(len(text), 1) > 0.20
 
 
 def _idea_diagnostics(raw_items: list[Any], source_domains: dict[str, str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -156,16 +219,16 @@ def _job_store(cfg: dict[str, Any]) -> JobStore:
     return store if store is not None else JobStore()
 
 
-def llm_call(llm: LLM, job_id: str, stage: str, prompt: str, *, json_mode: bool = False) -> tuple[str, dict[str, Any]]:
-    result = llm.generate(job_id, stage, prompt, json_mode=json_mode, retry_empty=True, max_output_tokens=16000)
+def llm_call(llm: LLM, job_id: str, stage: str, prompt: str, *, json_mode: bool = False, response_schema: Any = None, max_output_tokens: int = 16000) -> tuple[str, dict[str, Any]]:
+    result = llm.generate(job_id, stage, prompt, json_mode=json_mode, response_schema=response_schema, retry_empty=True, max_output_tokens=max_output_tokens)
     return result.text, {"stage": stage, "input_tokens": result.input_tokens, "output_tokens": result.output_tokens, "thoughts_tokens": result.thoughts_tokens, "provider": result.provider, "model": result.model}
 
 
-def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[dict[str, Any]], raw_path: Path | None = None) -> Any:
+def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[dict[str, Any]], raw_path: Path | None = None, response_schema: Any = None, max_output_tokens: int = 8192) -> Any:
     """Request structured output and retry once when the response is malformed."""
     last_text = ""
     for attempt in range(2):
-        last_text, record = llm_call(llm, job_id, stage, prompt, json_mode=True)
+        last_text, record = llm_call(llm, job_id, stage, prompt, json_mode=True, response_schema=response_schema, max_output_tokens=max_output_tokens)
         usage.append(record)
         if raw_path is not None:
             raw_path.write_text(last_text, encoding="utf-8")
@@ -176,6 +239,11 @@ def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[di
             return None
     if raw_path is not None:
         raw_path.write_text(last_text, encoding="utf-8")
+    try:
+        json.loads(last_text)
+    except json.JSONDecodeError as error:
+        position = max(0, error.pos)
+        print(f"{stage}: JSON error line={error.lineno} column={error.colno}: {last_text[max(0, position - 60):position + 60]}", flush=True)
     raise RuntimeError(f"{stage}: Gemini JSON မမှန်ကန်ပါ။ နှစ်ကြိမ်ကြိုးစားပြီးနောက် ရပ်လိုက်ပါသည်။")
 
 
@@ -198,18 +266,22 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
     for scout in research_data.get("scouts", []):
         for source in scout.get("source_details", []):
             n += 1; sid = f"S{n:03d}"; source_map[source.get("url", "")] = sid; source_domains[sid] = source.get("domain", "")
-    prompt = "Generate exactly 30 JSON story ideas from ONLY this research. Reject ideas without concrete place, period, objects, or roles. Fields: title, hook (3 strings), concrete_specifics, unexplained_or_contradictory, label documented_fact|folklore|invented, source_ids, risk_note. Never invent sources.\n" + json.dumps(research_data, ensure_ascii=False)
+    prompt_base = "Generate exactly 10 JSON story ideas from ONLY this research. All human-readable fields (title, hook, specifics, unexplained element, risk note, label explanation) MUST be Burmese Myanmar Unicode. Keep proper nouns in Burmese transliteration with the English name in brackets once. Machine fields label, ids, source_ids stay English. Do not use straight double quotes inside Burmese values or line breaks inside strings. Never invent sources.\n"
     llm = LLM(_job_store(cfg), config=cfg)
-    print("ideas: Gemini call starting", flush=True)
-    try:
-        payload = json_llm_call(llm, cfg.get("_job_id", job_id), "ideas", prompt, usage, root / "ideas_raw.txt")
-    finally:
-        print("ideas: Gemini call finished", flush=True)
-    raw_items = _idea_list(payload)
+    raw_items: list[Any] = []
+    for batch in range(1, 4):
+        existing = [str(_normalize_idea(item).get("title", "")) for item in raw_items[-20:]]
+        prompt = prompt_base + f"Batch {batch}/3. Existing titles to avoid: {json.dumps(existing, ensure_ascii=False)}\n" + json.dumps(research_data, ensure_ascii=False)
+        print(f"ideas: Gemini batch {batch}/3 starting", flush=True)
+        try:
+            payload = json_llm_call(llm, cfg.get("_job_id", job_id), f"ideas_{batch}", prompt, usage, root / f"ideas_raw_{batch}.txt", IDEA_SCHEMA, 8192)
+        finally:
+            print(f"ideas: Gemini batch {batch}/3 finished", flush=True)
+        raw_items.extend(_idea_list(payload))
     if len(raw_items) < 5 and not cfg.get("stub_mode", True):
         missing = 5 - len(raw_items)
-        regen_prompt = prompt + f"\nYour previous reply had {len(raw_items)} usable items. Return exactly {missing} additional complete items."
-        regen_text, record = llm_call(llm, cfg.get("_job_id", job_id), "ideas_regeneration", regen_prompt, json_mode=True)
+        regen_prompt = prompt_base + f"\nYour previous replies had {len(raw_items)} usable items. Return exactly {missing} additional complete items.\n" + json.dumps(research_data, ensure_ascii=False)
+        regen_text, record = llm_call(llm, cfg.get("_job_id", job_id), "ideas_regeneration", regen_prompt, json_mode=True, response_schema=IDEA_SCHEMA, max_output_tokens=8192)
         usage.append(record)
         (root / "ideas_raw.txt").write_text(regen_text, encoding="utf-8")
         regen_payload = parse_json(regen_text)
@@ -219,6 +291,15 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
     if cfg.get("stub_mode", True) and len(raw_items) < 5:
         raw_items = fallback_ideas(research_data)
     clean, diagnostics = _idea_diagnostics(raw_items, source_domains)
+    repair_ids = [str(item.get("title")) for item in clean if _needs_burmese(item)]
+    if repair_ids and not cfg.get("stub_mode", True):
+        print(f"WARNING: Burmese repair requested for idea ids: {', '.join(repair_ids)}", flush=True)
+        repair_prompt = "Translate all human-readable fields of these ideas into Burmese Myanmar Unicode. Keep facts and proper nouns accurate; machine labels and ids stay unchanged. Return JSON array only. No straight double quotes inside Burmese values and no line breaks inside strings.\n" + json.dumps(clean, ensure_ascii=False)
+        repaired_text, record = llm_call(llm, cfg.get("_job_id", job_id), "ideas_burmese_repair", repair_prompt, json_mode=True, response_schema=IDEA_SCHEMA, max_output_tokens=8192)
+        usage.append(record)
+        repaired = _idea_list(parse_json(repaired_text))
+        if repaired:
+            clean = [_normalize_idea(item) for item in repaired]
     # Filters are advisory: relax the weakest rules in the requested order.
     relaxed: dict[str, str] = {}
     if len(clean) < 5:
@@ -239,6 +320,7 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
                     clean.append(item); relaxed[title] = rule
                     if len(clean) >= 5: break
             if len(clean) >= 5: break
+    diagnostics["salvaged"] = LAST_SALVAGED_COUNT
     diagnostics["relaxed"] = relaxed
     diagnostics["first_idea_keys"] = sorted(raw_items[0].keys()) if raw_items and isinstance(raw_items[0], dict) else []
     print("ideas diagnostics: " + json.dumps(diagnostics, ensure_ascii=False), flush=True)
@@ -254,7 +336,7 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
     taste = (ROOT / "taste.md")
     if not taste.exists(): taste.write_text("# Taste\n\n## Stories I loved and why\n\n## Clichés I hate\n\n## Tone\n\n## Things to avoid\n", encoding="utf-8")
     critic_prompt = "Score these ideas 1-10 for depth, strangeness, believability, freshness. Use taste.md and reject blacklist hits. Return JSON {scores:[{index,depth,strangeness,believability,freshness,total}]} only.\n" + json.dumps(clean, ensure_ascii=False)
-    scored = json_llm_call(llm, cfg.get("_job_id", job_id), "ideas_critic", critic_prompt, usage)
+    scored = json_llm_call(llm, cfg.get("_job_id", job_id), "ideas_critic", critic_prompt, usage, response_schema=CRITIC_SCHEMA, max_output_tokens=4096)
     scores = scored.get("scores", []) if isinstance(scored, dict) else []
     score_map = {int(x.get("index", 0)): x for x in scores if isinstance(x, dict) and str(x.get("index", "")).isdigit()}
     for i, item in enumerate(clean):
@@ -268,7 +350,7 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
 def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, minutes: float, usage: list[dict[str, Any]]) -> str:
     _, guide, _ = load_style(ROOT)
     target = round(minutes * float(cfg.get("words_per_minute", 145)))
-    prompt = f"Write original natural spoken Burmese narration, about {target} words, for this idea only: {json.dumps(idea, ensure_ascii=False)}. Hook in first two sentences, concrete specifics, preserve documented/folklore/invented distinction, no moral lecture, no ... or !, numbers as Burmese words, no Latin words. Imitate only pacing and structure from this style guide, never sentences: {guide[:12000]} Narration only."
+    prompt = f"Write original natural spoken Burmese narration, using the chosen idea's Burmese fields as the source of truth. All narration MUST be Burmese Myanmar Unicode; preserve proper nouns accurately using Burmese transliteration and English in brackets once. Keep original English proper nouns only as reference, never as narration-only text. About {target} words, hook in first two sentences, concrete specifics, no moral lecture, no ... or !, numbers as Burmese words, no Latin words. Idea: {json.dumps(idea, ensure_ascii=False)} Style guide: {guide[:12000]} Narration only."
     llm = LLM(_job_store(cfg), config=cfg)
     text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt); usage.append(record)
     if cfg.get("stub_mode", True):

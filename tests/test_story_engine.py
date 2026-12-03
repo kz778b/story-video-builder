@@ -16,7 +16,7 @@ class FakeLiveLLM:
     def generate(self, job_id, stage, prompt, **kwargs):
         self.store.path(job_id)
         self.calls.append(stage)
-        if stage == "ideas":
+        if stage == "ideas" or stage in {"ideas_1", "ideas_2", "ideas_3"}:
             ideas = [{
                 "title": f"ဖြစ်ရပ် {i}",
                 "hook": ["မေးခွန်း", "မှတ်တမ်း", "အဖြေ"],
@@ -59,7 +59,7 @@ def test_live_malformed_json_retries_once_and_fails_in_burmese(tmp_path: Path):
     class Malformed(FakeLiveLLM):
         def generate(self, job_id, stage, prompt, **kwargs):
             result = super().generate(job_id, stage, prompt, **kwargs)
-            if stage == "ideas":
+            if stage == "ideas" or stage in {"ideas_1", "ideas_2", "ideas_3"}:
                 result.text = "{not json"
             return result
 

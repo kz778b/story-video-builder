@@ -73,14 +73,15 @@ class GeminiProvider:
         return sources
 
     def generate(self, prompt: str, *, grounded: bool = False, json_mode: bool = False,
-                 max_output_tokens: int | None = None, thinking_budget: int | None = None,
-                 timeout_seconds: float | None = None) -> dict[str, Any]:
+                 response_schema: Any = None, max_output_tokens: int | None = None, thinking_budget: int | None = None, timeout_seconds: float | None = None) -> dict[str, Any]:
         from google.genai import types
         kwargs: dict[str, Any] = {}
         if grounded:
             kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
         if json_mode:
-            kwargs["response_mime_type"] = "application/json"
+            kwargs["responseMimeType"] = "application/json"
+        if response_schema is not None:
+            kwargs["responseSchema"] = response_schema
         if max_output_tokens is not None:
             kwargs["max_output_tokens"] = max_output_tokens
         if thinking_budget is not None:
@@ -156,7 +157,7 @@ class LLM:
             print(f"WARNING: usage logging failed for stage={stage}: {sanitize_error(str(exc))}", flush=True)
 
     def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False,
-                 json_mode: bool = False, max_output_tokens: int | None = None,
+                 json_mode: bool = False, response_schema: Any = None, max_output_tokens: int | None = None,
                  thinking_budget: int | None = None, retry_empty: bool = False,
                  timeout_seconds: float | None = None) -> LLMResult:
         retry = self.config.get("retry", {})
@@ -168,6 +169,7 @@ class LLM:
             try:
                 if hasattr(self.provider, "generate"):
                     payload = self.provider.generate(prompt, grounded=grounded, json_mode=json_mode,
+                                                     response_schema=response_schema,
                                                      max_output_tokens=budget,
                                                      thinking_budget=thinking_budget,
                                                      timeout_seconds=timeout_seconds)
