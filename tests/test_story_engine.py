@@ -14,6 +14,7 @@ class FakeLiveLLM:
         self.calls = []
 
     def generate(self, job_id, stage, prompt, **kwargs):
+        self.store.path(job_id)
         self.calls.append(stage)
         if stage == "ideas":
             ideas = [{
