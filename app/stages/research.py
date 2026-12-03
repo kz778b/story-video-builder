@@ -123,12 +123,27 @@ def run_scout(job: dict[str, Any], index: int, angle: str, config: dict[str, Any
             first = llm.generate(job["id"], f"research_scout_{index + 1}_search_strict", _search_prompt(angle, job, True), grounded=True, max_output_tokens=int(config.get("research", {}).get("grounded_max_output_tokens", 8192)) * 2, thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("grounded_timeout_seconds", 240)), retry_empty=True)
         sources = _normalize_sources(first.sources); unverified = not sources
         converted = llm.generate(job["id"], f"research_scout_{index + 1}_convert", _convert_prompt(first.text, angle, config), grounded=False, json_mode=True, max_output_tokens=int(config.get("research", {}).get("conversion_max_output_tokens", 8192)), thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("conversion_timeout_seconds", 120)), retry_empty=True)
+        # JSON mode does not guarantee valid JSON; retry the conversion once before
+        # marking this scout failed.  Never turn malformed live output into demo data.
+        for conversion_attempt in range(2):
+            try:
+                json.loads(converted.text.strip().split("\n", 1)[1].rsplit("```", 1)[0] if converted.text.strip().startswith("```") else converted.text.strip())
+                break
+            except (json.JSONDecodeError, IndexError):
+                if conversion_attempt == 1:
+                    raise RuntimeError("သုတေသန JSON မမှန်ကန်ပါ။ နှစ်ကြိမ်ကြိုးစားပြီးနောက် ရပ်လိုက်ပါသည်။")
+                converted = llm.generate(job["id"], f"research_scout_{index + 1}_convert_retry", _convert_prompt(first.text, angle, config), grounded=False, json_mode=True, max_output_tokens=int(config.get("research", {}).get("conversion_max_output_tokens", 8192)) * 2, thinking_budget=0, timeout_seconds=float(config.get("research", {}).get("conversion_timeout_seconds", 120)), retry_empty=True)
         parsed = _parse_response(converted.text, angle, sources, bool(sources), len(sources), unverified, config); parsed.update(grounding_status="used" if sources else "unavailable_or_no_citations", notes=first.text, elapsed_seconds=round(time.monotonic() - scout_started, 3))
         store.save_partial_research(job["id"], index, parsed)
         return parsed
     except Exception as exc:
         error_message = getattr(exc, "safe_message", None) or sanitize_error(str(exc))
-        return {"angle": angle, "candidates": [], "source_urls": [], "source_details": [], "grounding_used": False, "source_count": 0, "unverified": True, "grounding_status": f"scout failed: {type(exc).__name__}", "error_type": type(exc).__name__, "error_message": error_message, "elapsed_seconds": round(time.monotonic() - scout_started, 3)}
+        failed = {"angle": angle, "candidates": [], "source_urls": [], "source_details": [], "grounding_used": False, "source_count": 0, "unverified": True, "grounding_status": f"scout failed: {type(exc).__name__}", "error_type": type(exc).__name__, "error_message": error_message, "elapsed_seconds": round(time.monotonic() - scout_started, 3)}
+        try:
+            store.save_partial_research(job["id"], index, failed)
+        except Exception:
+            pass
+        return failed
 
 def run(job: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
     config = settings(); max_scouts = max(1, min(len(SCOUT_ANGLES), int(config.get("max_scouts", 8)))); angles = SCOUT_ANGLES[:max_scouts]; topic = job["input"].get("topic")
