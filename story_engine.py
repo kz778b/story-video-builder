@@ -419,18 +419,27 @@ def deepen_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
             fact["status"] = status
         facts = [fact for fact in facts if fact.get("status") in {"SUPPORTED", "TOLD"}]
     before_dedupe = len(facts)
-    # Merge overlapping evidence/claims, retaining every source id.
+    # Merge same-source overlapping evidence or near-identical claims, retaining every source id.
+    from difflib import SequenceMatcher
     unique: list[dict[str, Any]] = []
     for fact in facts:
-        claim = str(fact.get("claim", "")).casefold()
-        snippet = str(fact.get("snippet", "")).casefold()
-        duplicate = next((old for old in unique if claim == str(old.get("claim", "")).casefold() or snippet == str(old.get("snippet", "")).casefold() or (claim and claim in str(old.get("claim", "")).casefold()) or (str(old.get("claim", "")).casefold() and str(old.get("claim", "")).casefold() in claim)), None)
+        claim = str(fact.get("claim", "")).casefold().strip()
+        snippet = str(fact.get("snippet", "")).casefold().strip()
+        ids = set(str(x) for x in (fact.get("source_ids") or [fact.get("source_id", "")]) if x)
+        duplicate = next((old for old in unique if (
+            ids.intersection(set(old.get("source_ids", []))) and (
+                (claim and claim in str(old.get("claim", "")).casefold()) or
+                (str(old.get("claim", "")).casefold() and str(old.get("claim", "")).casefold() in claim) or
+                (snippet and snippet == str(old.get("snippet", "")).casefold()) or
+                SequenceMatcher(None, claim, str(old.get("claim", "")).casefold()).ratio() >= .88
+            )) or (claim and claim == str(old.get("claim", "")).casefold())
+        ), None)
         if duplicate:
-            ids = set(duplicate.get("source_ids") or ([duplicate.get("source_id")] if duplicate.get("source_id") else []))
-            ids.update(fact.get("source_ids") or ([fact.get("source_id")] if fact.get("source_id") else []))
-            duplicate["source_ids"] = sorted(str(x) for x in ids if x)
+            duplicate["source_ids"] = sorted(set(duplicate.get("source_ids", [])) | ids)
+            duplicate["source_id"] = duplicate["source_ids"][0] if duplicate["source_ids"] else ""
         else:
-            fact["source_ids"] = sorted(set(str(x) for x in (fact.get("source_ids") or ([fact.get("source_id")] if fact.get("source_id") else [])) if x))
+            fact["source_ids"] = sorted(ids)
+            fact["source_id"] = fact["source_ids"][0] if fact["source_ids"] else fact.get("source_id", "")
             unique.append(fact)
     facts = unique
     estimate = sum(fact.get("status") in {"SUPPORTED", "TOLD"} for fact in facts) / max(float(cfg.get("facts_per_minute", 4)), 1)
@@ -463,92 +472,108 @@ def _style_issues(text: str, idea: dict[str, Any], cfg: dict[str, Any]) -> list[
     return issues
 
 
-def script_claims(items: list[dict[str, Any]], facts: dict[str, Any], path: Path) -> list[str]:
+def strip_fact_markers(text: str) -> str:
+    return re.sub(r"\s*\[F[0-9A-Za-z_-]+\]", "", text).strip()
+
+
+def _sentence_list(text: str) -> list[str]:
+    return [x.strip() for x in re.split(r"(?<=[။?])\s*", text) if x.strip()]
+
+
+def _split_long_sentence(sentence: str, limit: int = 300) -> list[str]:
+    if len(sentence) <= limit:
+        return [sentence]
+    parts = re.split(r"(?<=၊)\s*|(?=ဒါပေမဲ့|ပြီးတော့|ဆိုတော့|ဒါကြောင့်|နောက်တစ်ခုက)", sentence)
+    result, current = [], ""
+    for part in (x.strip() for x in parts if x.strip()):
+        if current and len(current) + len(part) + 1 > limit:
+            result.append(current); current = part
+        else:
+            current = (current + " " + part).strip()
+    if current: result.append(current)
+    return result or [sentence]
+
+
+def split_long_sentences(text: str, limit: int = 300) -> str:
+    return " ".join(piece for sentence in _sentence_list(text) for piece in _split_long_sentence(sentence, limit))
+
+
+def _similar(a: str, b: str) -> float:
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, re.sub(r"\s+", "", a), re.sub(r"\s+", "", b)).ratio()
+
+
+def build_script_claims(text: str, facts: dict[str, Any], path: Path) -> None:
     fact_map = {str(f.get("id")): f for f in facts.get("facts", [])}
     rows = ["# Script Claims", ""]
-    failures = []
-    for index, item in enumerate(items, 1):
-        kind = str(item.get("kind", "")); ids = [str(x) for x in item.get("fact_ids", [])]
-        needs_source = kind in {"FACT", "TOLD", "INTERP"}
-        missing = needs_source and not ids
-        unknown = needs_source and not set(ids) <= set(fact_map)
-        status = "PASS" if not (missing or unknown) else "FAIL"
-        source = ", ".join(str(fact_map[x].get("source_id", "none")) for x in ids if x in fact_map) or "none"
-        rows.append(f"{index}. [{kind}] {item.get('text', '')}\n   - Fact IDs: {', '.join(ids) or 'none'}\n   - Source: {source}\n   - Source rule: {status}")
-        if missing or unknown: failures.append(f"sentence {index}: {item.get('text', '')}")
+    for index, sentence in enumerate(_sentence_list(text), 1):
+        ids = re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)
+        sources = []
+        for marker in ids:
+            fact = fact_map.get(marker[1:-1], {})
+            sources.extend(str(x) for x in (fact.get("source_ids") or [fact.get("source_id", "")]) if x)
+        rows.append(f"{index}. {strip_fact_markers(sentence)}\n   - Fact IDs: {', '.join(ids) or 'none'}\n   - Sources: {', '.join(sorted(set(sources))) or 'none'}")
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    return failures
+
+
+def script_warnings(text: str, facts: dict[str, Any]) -> list[dict[str, Any]]:
+    fact_map = {str(f.get("id")): f for f in facts.get("facts", [])}
+    sentences = _sentence_list(text); warnings = []
+    for index, sentence in enumerate(sentences, 1):
+        markers = re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)
+        for marker in markers:
+            if marker[1:-1] not in fact_map:
+                warnings.append({"sentence_index": index, "type": "missing_fact", "text": sentence})
+        if len(sentence) > 300:
+            warnings.append({"sentence_index": index, "type": "long_sentence", "text": sentence})
+        if re.search(r"(သည်|ပါသည်|၏|လေသည်)$", sentence):
+            warnings.append({"sentence_index": index, "type": "literary_ending", "text": sentence})
+        if re.search(r"[A-Za-z]", sentence):
+            warnings.append({"sentence_index": index, "type": "latin_letters", "text": sentence})
+        if any(word in sentence for word in ("သေချာ", "အမြဲ", "တိုင်း", "ရာစုချီ")):
+            supported = any(any(word in str(fact_map.get(m[1:-1], {}).get("claim", "")) for word in ("သေချာ", "အမြဲ", "တိုင်း", "ရာစုချီ")) for m in markers)
+            if not supported:
+                warnings.append({"sentence_index": index, "type": "stronger_than_fact", "text": sentence})
+    for i, sentence in enumerate(sentences):
+        if any(sentence == previous or _similar(sentence, previous) >= .88 for previous in sentences[:i]):
+            warnings.append({"sentence_index": i + 1, "type": "duplicate_sentence", "text": sentence})
+    if not any(x in text for x in ("မသိရသေး", "အတည်မပြုနိုင်", "မသေချာ", "မရှင်းသေး")):
+        warnings.append({"sentence_index": 0, "type": "missing_honest_limit", "text": "ရိုးသားသော ကန့်သတ်ချက် မတွေ့ပါ"})
+    if sentences and not re.search(r"(လား|ဘယ်လို|ဘာကြောင့်|မလဲ)[။?]?$", sentences[-1]):
+        warnings.append({"sentence_index": len(sentences), "type": "not_open_question", "text": sentences[-1]})
+    return warnings
+
+
+def script_claims(items: list[dict[str, Any]], facts: dict[str, Any], path: Path) -> list[str]:
+    build_script_claims(_narration(items), facts, path)
+    return []
 
 
 def filter_sentence_items(items: list[dict[str, Any]], fact_ids: set[str]) -> list[dict[str, Any]]:
-    allowed = {"FACT", "TOLD", "INTERP", "FRAME", "LIMIT", "OPEN"}
-    kept = []
-    for item in items:
-        kind = str(item.get("kind", "")); ids = [str(x) for x in item.get("fact_ids", [])]
-        text = str(item.get("text", "")).strip()
-        if not text or kind not in allowed: continue
-        if kind in {"FACT", "TOLD", "INTERP"} and (not ids or not set(ids) <= fact_ids): continue
-        if kind == "TOLD": item["text"] = re.sub(r"\s*ခင်ဗျာ\s*", " ", text).strip()
-        if kind == "FRAME" and re.search(r"\d|ရာစု|နှစ်|ဓား|လက်ဆောင်|ရွှေ|ငွေ|အခမ်းအနား", text): continue
-        kept.append(item)
-    if not any(x.get("kind") == "LIMIT" for x in kept): kept.append({"text": "ဒီအပိုင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး။", "kind": "LIMIT", "fact_ids": []})
-    open_items = [x for x in kept if x.get("kind") == "OPEN"]
-    kept = [x for x in kept if x.get("kind") != "OPEN"]
-    kept.append(open_items[-1] if open_items else {"text": "ဒီအကြောင်းအရာရဲ့ အဖြေကို နောက်ထပ် ဘယ်လိုရှာဖွေသင့်မလဲ။", "kind": "OPEN", "fact_ids": []})
-    return kept
+    return [dict(item) for item in items if isinstance(item, dict) and str(item.get("text", "")).strip()]
 
 
-def gate_checks(items: list[dict[str, Any]], facts: dict[str, Any]) -> list[dict[str, Any]]:
-    fact_ids = {str(f.get("id")) for f in facts.get("facts", [])}
-    checks = []
-    source_items = [(i, x) for i, x in enumerate(items, 1) if x.get("kind") in {"FACT", "TOLD", "INTERP"}]
-    bad = [(i, x) for i, x in source_items if not x.get("fact_ids") or not set(str(v) for v in x.get("fact_ids", [])) <= fact_ids]
-    checks.append({"name": "source rule", "status": "FAIL" if bad else "PASS", "sentence": f"{bad[0][0]}. {bad[0][1].get('text', '')}" if bad else "all source-needing sentences"})
-    limit = next(((i, x) for i, x in enumerate(items, 1) if x.get("kind") == "LIMIT"), None)
-    checks.append({"name": "honest limit", "status": "PASS" if limit else "FAIL", "sentence": f"{limit[0]}. {limit[1].get('text', '')}" if limit else "none"})
-    last = items[-1] if items else {}
-    open_ok = last.get("kind") == "OPEN" and (str(last.get("text", "")).rstrip().endswith(("။", "?")) and re.search(r"(လား|ဘယ်လို|ဘာကြောင့်|ဘာဖြစ်မလဲ|မလဲ)[။?]?$", str(last.get("text", "")).strip()))
-    checks.append({"name": "open ending", "status": "PASS" if open_ok else "FAIL", "sentence": f"{len(items)}. {last.get('text', '')}" if items else "none"})
-    return checks
+def _narration(items: list[dict[str, Any]]) -> str:
+    return " ".join(str(item.get("text", "")).strip() for item in items if str(item.get("text", "")).strip())
 
 
 def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, minutes: float, usage: list[dict[str, Any]]) -> ScriptStageResult:
     style_path = ROOT / "style" / "style_guide.md"
-    if not style_path.exists() and not cfg.get("no_style", False):
-        print("STYLE: style guide မတွေ့ပါ။ --no-style ဖြင့်သာ ဆက်နိုင်ပါသည်။", flush=True)
-        raise RuntimeError("style guide missing")
     guide = style_path.read_text(encoding="utf-8") if style_path.exists() else ""
-    print(f"STYLE: loaded {len(guide)} chars", flush=True)
-    facts_path = root / "facts.json"
-    facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {"facts": [], "effective_target_minutes": minutes}
-    target_minutes = float(facts.get("effective_target_minutes", minutes))
-    target = round(target_minutes * float(cfg.get("words_per_minute", 145)))
-    supported = [fact for fact in facts.get("facts", []) if fact.get("status") in {"SUPPORTED", "PARTIAL", "TOLD"}]
-    script_schema_prompt = "Return ONLY a flat JSON array of {text, kind, fact_ids}. Each object has kind FACT|TOLD|INTERP|FRAME|LIMIT|OPEN. FACT, TOLD and INTERP require existing fact ids. INTERP is a scholar interpretation or meaning and must explicitly attribute it in Burmese (ပညာရှင်တွေက ... လို့ ဖွင့်ဆိုကြတယ်); never state interpretation as fact. FACT and INTERP must name the source in Burmese transliteration with year when present in the fact. TOLD is genuine folklore only and may use ဆိုကြတယ်; do not use ခင်ဗျာ. FRAME adds no information and has no digits, dates, named objects, or quantities; drop empty FRAME sentences. Include at least one LIMIT. The final sentence is exactly one OPEN question and does not presuppose an answer. Open with the most striking documented detail and include one listener-thinking moment. Use spoken Burmese endings with varied endings.\n"
-    prompt = script_schema_prompt + f"Target about {target_minutes} minutes. IDEA: {json.dumps(idea, ensure_ascii=False)} FACTS: {json.dumps(supported, ensure_ascii=False)} STYLE GUIDE: {guide}"
-    llm = LLM(_job_store(cfg), config=cfg)
-    text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt, json_mode=True, response_schema=SCRIPT_SCHEMA, max_output_tokens=12000, thinking_budget=int(cfg.get("script_thinking_budget", 512)), raw_path=LAST_ENGINE_ROOT / "script_raw.txt" if LAST_ENGINE_ROOT else None); usage.append(record)
-    payload = parse_json(text)
-    sentences = payload if isinstance(payload, list) else []
-    fact_ids = {str(fact.get("id")) for fact in supported}
-    kept, dropped = [], {}
-    for sentence in sentences:
-        kind = sentence.get("kind") if isinstance(sentence, dict) else ""
-        ids = [str(x) for x in sentence.get("fact_ids", [])] if isinstance(sentence, dict) else []
-        reason = None
-        if kind in {"FACT", "TOLD", "INTERP"} and not ids: reason = "missing fact_ids"
-        elif kind in {"FACT", "TOLD", "INTERP"} and not set(ids) <= fact_ids: reason = "unknown fact_id"
-        elif kind == "FRAME" and re.search(r"\d|ရာစု|နှစ်|ဓား|လက်ဆောင်|ရွှေ|ငွေ|အခမ်းအနား", sentence.get("text", "")): reason = "FRAME contains factual detail"
-        elif kind not in {"FACT", "TOLD", "INTERP", "FRAME", "LIMIT", "OPEN"}: reason = "unknown kind"
-        if reason: dropped[reason] = dropped.get(reason, 0) + 1
-        elif isinstance(sentence, dict) and sentence.get("text"): kept.append(sentence)
-    if not any(item.get("kind") == "LIMIT" for item in kept): kept.append({"text": "ဒီအပိုင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး။", "kind": "LIMIT", "fact_ids": []})
-    # Keep one final OPEN sentence and guarantee it remains last after sanitizing.
-    kept = [item for index, item in enumerate(kept) if item.get("kind") != "OPEN" or index == len(kept) - 1]
-    if not kept or kept[-1].get("kind") != "OPEN": kept.append({"text": "ဒီအကြောင်းအရာရဲ့ အဖြေကို နောက်ထပ် ဘယ်လိုရှာဖွေသင့်မလဲ။", "kind": "OPEN", "fact_ids": []})
-    cfg["_script_dropped"] = dropped
-    cleaned = re.sub(r"\([^()]*[A-Za-z][^()]*\)", "", _narration(kept))
-    return ScriptStageResult(cleaned, dropped, kept)
+    facts = json.loads((root / "facts.json").read_text(encoding="utf-8")) if (root / "facts.json").exists() else {"facts": []}
+    supported = [f for f in facts.get("facts", []) if f.get("status") in {"SUPPORTED", "PARTIAL", "TOLD"}]
+    prompt = ("Write ONE flowing spoken Burmese narration, not JSON. Follow the style guide. Use only facts below; "
+              "after every factual claim append its marker [F001]. Tell folklore as told-about and attribute interpretations. "
+              "Use Burmese words for numbers, no Latin letters, digits, or three dots. Include a hook, listener moment, honest limit, "
+              "and end with an open question. Write paragraphs of three to six sentences.\n" + guide + "\nFACTS:\n" + json.dumps(supported, ensure_ascii=False))
+    if cfg.get("stub_mode", True):
+        raw = "မေးခွန်းတစ်ခုက ဒီအကြောင်းအရာရဲ့ အစမှာ ရှိနေတယ်။ ဒီအချက်ကို မှတ်တမ်းတွေက ဘယ်လောက်အထိ ထောက်ခံပေးနိုင်လဲဆိုတာ စဉ်းစားကြည့်ရမယ်။ ဒီအပိုင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး။ အဖြေကို နောက်ထပ် ဘယ်လိုရှာဖွေသင့်မလဲ။"
+    else:
+        raw, record = llm_call(LLM(_job_store(cfg), config=cfg), cfg.get("_job_id", job_id), "script", prompt, max_output_tokens=12000, thinking_budget=int(cfg.get("script_thinking_budget", 512)), raw_path=LAST_ENGINE_ROOT / "script_raw.txt" if LAST_ENGINE_ROOT else None)
+        usage.append(record)
+    raw = split_long_sentences(raw)
+    items = [{"text": sentence, "kind": "NARRATION", "fact_ids": re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)} for sentence in _sentence_list(raw)]
+    return ScriptStageResult(raw, {}, items)
 
 
 def checks(text: str, cfg: dict[str, Any], minutes: float, idea: dict[str, Any]) -> dict[str, Any]:
@@ -579,25 +604,6 @@ def _sentence_items(text: str) -> list[dict[str, Any]]:
 def _narration(items: list[dict[str, Any]]) -> str:
     return " ".join(str(item["text"]).strip() for item in items if str(item.get("text", "")).strip())
 
-
-def judge_script(items: list[dict[str, Any]], facts: dict[str, Any], llm: LLM, job_id: str, usage: list[dict[str, Any]], cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
-    fact_map = {str(f.get("id")): f for f in facts.get("facts", [])}
-    evidence = []
-    for i, item in enumerate(items):
-        evidence.append({"index": i, "text": item.get("text", ""), "kind": item.get("kind", ""), "fact_ids": item.get("fact_ids", []), "evidence": [fact_map[x].get("snippet", "") for x in item.get("fact_ids", []) if x in fact_map]})
-    prompt = "Judge EVERY sentence, including the last, using ONLY its exact evidence snippets. Return JSON [{index,status,replacement}]. Status SUPPORTED, OVERSTATED, or UNSUPPORTED. Mark OVERSTATED if it adds purpose, meaning, scale, duration, universality, or interpretation beyond the snippet. For OVERSTATED or UNSUPPORTED, replacement must be a Burmese sentence supported only by that sentence's snippets. FRAME, LIMIT and OPEN are exempt from the source rule but still judge factual additions.\n" + json.dumps(evidence, ensure_ascii=False)
-    result, record = llm_call(llm, job_id, "script_judge", prompt, json_mode=True, response_schema=JUDGE_SCHEMA, max_output_tokens=3000, thinking_budget=int(cfg.get("script_thinking_budget", 512)), raw_path=LAST_ENGINE_ROOT / "judge_raw.txt" if LAST_ENGINE_ROOT else None); usage.append(record)
-    verdicts = parse_json(result) or []
-    by_index = {int(x.get("index")): x for x in verdicts if isinstance(x, dict) and str(x.get("index", "")).isdigit()}
-    bad = []
-    updated = [dict(item) for item in items]
-    for index, verdict in by_index.items():
-        if verdict.get("status") in {"OVERSTATED", "UNSUPPORTED"} and str(verdict.get("replacement", "")).strip():
-            updated[index]["text"] = str(verdict["replacement"]).strip()
-            if verdict.get("status") == "OVERSTATED" and updated[index].get("kind") == "FACT" and re.search(r"(အဓိပ္ပာယ်|ဆိုလို|ရည်ရွယ်|ပြန်လည်|ဖွင့်ဆို)", updated[index]["text"]):
-                updated[index]["kind"] = "INTERP"
-            bad.append(f"sentence {index + 1}")
-    return updated, bad, [x for x in verdicts if isinstance(x, dict)]
 
 
 def outputs(root: Path, text: str, minutes: float, cfg: dict[str, Any]) -> dict[str, int]:
@@ -631,7 +637,7 @@ def calibrate(status: Path, chunks: Path) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
     if args.calibrate: return calibrate(Path(args.calibrate[0]), Path(args.calibrate[1]))
     if not args.genres or not args.minutes: parser.error("--genres နှင့် --minutes လိုအပ်ပါသည်")
     cfg = load_config(); cfg.update(_genres=[x.strip() for x in args.genres.split(",") if x.strip()], _minutes=args.minutes, no_style=args.no_style); print(f"MODE: {'STUB' if cfg.get('stub_mode', True) else 'LIVE'}"); print(f"MODEL: {cfg.get('model')}")
@@ -662,95 +668,49 @@ def main() -> int:
 
 
 def _run_pipeline(args, cfg, job_store, job_id, root, usage, topic):
-    cfg["_current_stage"] = "research"
     if args.resume and (root / "research.json").exists():
         data = json.loads((root / "research.json").read_text(encoding="utf-8"))
     else:
         data = research_stage(root, cfg, topic, min(8, max(1, args.scouts)), usage, job_id)
         jdump(root / "research.json", data); md(root / "research.md", "Research", data)
-        malformed = any("JSON မမှန်ကန်" in str(scout.get("error_message", "")) for scout in data.get("scouts", []))
-        if malformed:
-            raise RuntimeError("research: Gemini JSON မမှန်ကန်ပါ။ partial research ကို သိမ်းပြီး ရပ်လိုက်ပါသည်။")
-    cfg["_current_stage"] = "ideas"
-    print("2/6 ideas")
     if args.resume and (root / "ideas.json").exists():
         top = json.loads((root / "ideas.json").read_text(encoding="utf-8")).get("ideas", [])
     else:
         top = ideas_stage(root, cfg, data, root.parent.name, usage)
-        ideas_artifact = {"ideas": top, "diagnostics": cfg.get("_ideas_diagnostics", {})}
-        jdump(root / "ideas.json", ideas_artifact)
-        diagnostics = ideas_artifact["diagnostics"]
-        table = ["## Diagnostics", "", f"Parsed ideas: {diagnostics.get('parsed', 0)}", "", "| Rule | Count |", "|---|---:|"]
-        table += [f"| {rule} | {count} |" for rule, count in diagnostics.get("rejected_by_rule", {}).items()]
-        table += ["", "| Rejected title | Exact rule |", "|---|---|"]
-        table += [f"| {item['title']} | {item['rule']} |" for item in diagnostics.get("rejected", [])]
-        table += ["", f"First idea keys: `{', '.join(diagnostics.get('first_idea_keys', []))}`"]
-        (root / "ideas.md").write_text("# Ideas\n\n" + json.dumps(top, ensure_ascii=False, indent=2) + "\n\n" + "\n".join(table) + "\n", encoding="utf-8")
-    if args.pick is None: print("Top 5 သိမ်းပြီးပါပြီ။ --resume out/<id> --pick N ဖြင့် ဆက်ပါ"); return 0
-    if not 1 <= args.pick <= len(top): print("ရွေးချယ်မှု မမှန်ပါ"); return 2
+        jdump(root / "ideas.json", {"ideas": top, "diagnostics": cfg.get("_ideas_diagnostics", {})})
+    if args.pick is None:
+        print("Top 5 သိမ်းပြီးပါပြီ။ --resume out/<id> --pick N ဖြင့် ဆက်ပါ"); return 0
+    if not 1 <= args.pick <= len(top): return 2
     idea = top[args.pick - 1]; jdump(root / "chosen_idea.json", idea)
-    cfg["_current_stage"] = "deepen"
-    print("3/7 deepen")
-    if args.resume and (root / "facts.json").exists():
-        facts = json.loads((root / "facts.json").read_text(encoding="utf-8"))
-        # Recompute from the actual distinct fact records on resume; old artifacts may contain stale zero counts.
-        distinct = {str(f.get("id")): f for f in facts.get("facts", []) if isinstance(f, dict) and f.get("id")}
-        facts["facts"] = list(distinct.values())
-        facts["fact_count_before_dedupe"] = len(facts["facts"])
-        facts["fact_count_after_dedupe"] = len(facts["facts"])
-        facts["estimated_minutes"] = sum(f.get("status") in {"SUPPORTED", "TOLD"} for f in facts["facts"]) / max(float(cfg.get("facts_per_minute", 4)), 1)
-        facts["effective_target_minutes"] = min(float(args.minutes), facts["estimated_minutes"])
-        facts["target_lowered"] = facts["effective_target_minutes"] < float(args.minutes)
-        jdump(root / "facts.json", facts)
+    facts = json.loads((root / "facts.json").read_text(encoding="utf-8")) if args.resume and (root / "facts.json").exists() else deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes)
+    effective_target = float(facts.get("effective_target_minutes", args.minutes))
+    approving_existing = bool(args.approve_script and (root / "script.txt").exists())
+    if approving_existing:
+        script = (root / "script.txt").read_text(encoding="utf-8").strip()
+        draft = (root / "script_draft.txt").read_text(encoding="utf-8").strip() if (root / "script_draft.txt").exists() else script
     else:
-        facts = deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes)
-    print(f"MATERIAL SUPPORTS ABOUT {float(facts.get('estimated_minutes', 0)):.1f} MINUTES", flush=True)
-    if facts.get("target_lowered"):
-        print(f"TARGET LOWERED TO {float(facts.get('effective_target_minutes', args.minutes)):.1f} MINUTES", flush=True)
-    supported_minutes = float(facts.get("estimated_minutes", 0)); effective_target = float(facts.get("effective_target_minutes", args.minutes))
-    target_message = f"TARGET LOWERED TO {effective_target:.1f} MINUTES" if facts.get("target_lowered") else f"TARGET: {effective_target:.1f} MINUTES"
-    cfg["_current_stage"] = "script"
-    print("4/7 script")
-    script_result = script_stage(root, cfg, idea, root.parent.name, effective_target, usage)
-    items = filter_sentence_items(script_result.items, {str(f.get("id")) for f in facts.get("facts", [])})
-    items, judged, judge_results = judge_script(items, facts, LLM(_job_store(cfg), config=cfg), root.parent.name, usage, cfg)
-    # One expansion only, and only from supported facts not yet cited.
-    cited = {str(fid) for item in items for fid in item.get("fact_ids", [])}
-    unused = [fact for fact in facts.get("facts", []) if fact.get("status") == "SUPPORTED" and str(fact.get("id")) not in cited]
-    draft_text = _narration(items)
-    if len(re.findall(r"\S+", draft_text)) < float(cfg.get("words_per_minute", 145)) * effective_target * .8 and unused:
-        expansion_prompt = "Add sentences only about these unused supported facts. Return ONLY JSON array of {text,kind,fact_ids}; preserve kinds and ids, no unsupported material, no whole-script rewrite. Insert logically before LIMIT and OPEN. FACT and INTERP need attribution; INTERP must attribute scholar interpretation. Existing sentences: " + json.dumps(items, ensure_ascii=False) + " UNUSED FACTS: " + json.dumps(unused, ensure_ascii=False)
-        expanded_text, record = llm_call(LLM(_job_store(cfg), config=cfg), root.parent.name, "script_expand", expansion_prompt, json_mode=True, response_schema=SCRIPT_SCHEMA, max_output_tokens=5000, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
-        additions = parse_json(expanded_text) or []
-        additions = [x for x in additions if isinstance(x, dict) and set(str(i) for i in x.get("fact_ids", [])) <= {str(f.get("id")) for f in unused} and x.get("kind") in {"FACT", "TOLD", "INTERP"}]
-        open_item = items.pop() if items and items[-1].get("kind") == "OPEN" else None
-        limit_item = items.pop() if items and items[-1].get("kind") == "LIMIT" else None
-        items.extend(additions)
-        if limit_item: items.append(limit_item)
-        if open_item: items.append(open_item)
-        items = filter_sentence_items(items, {str(f.get("id")) for f in facts.get("facts", [])})
-    script = sanitize_narration(_narration(items), root)
-    source_failures = script_claims(items, facts, root / "script_claims.md")
-    checks_result = checks(script, cfg, effective_target, idea)
-    gate_results = gate_checks(items, facts)
-    failures = _style_issues(script, idea, cfg) + source_failures + [f"{x['name']}: {x['sentence']}" for x in gate_results if x["status"] == "FAIL"]
-    if not checks_result.get("stats_pass", False): failures.append("sentence statistics outside tolerance")
-    if checks_result.get("latin_count", 0): failures.append(f"Latin letters: {checks_result['latin_count']}")
-    if checks_result.get("estimated_duration_minutes", 0) < effective_target * .8: failures.append("duration below 80 percent of effective target")
-    report = "# Engine Report\n\n## RUNNING\n\n- Draft and gate checks are in progress.\n"
-    (root.parent / "engine_report.md").write_text(report, encoding="utf-8")
-    draft_data = {"sentences": items, "narration": script, "failures": failures, "gate_checks": gate_results, "target_minutes": effective_target}
-    jdump(root / "script_draft.json", draft_data); (root / "script_draft.txt").write_text(script + "\n", encoding="utf-8")
-    if failures and not args.force:
-        report = "# Engine Report\n\n## FAIL\n\n" + "\n".join(f"- {failure}" for failure in failures) + f"\n\n- Material supports about {supported_minutes:.1f} minutes; target is {effective_target:.1f}.\n- Fact counts: {facts.get('fact_count_before_dedupe', 0)} before dedupe, {facts.get('fact_count_after_dedupe', 0)} after dedupe.\n- Gate checks:\n" + "\n".join(f"  - {x['name']}: {x['status']} — {x['sentence']}" for x in gate_results) + f"\n- Judge results: {json.dumps(judge_results, ensure_ascii=False)}\n"
-        (root.parent / "engine_report.md").write_text(report, encoding="utf-8")
-        print("SCRIPT GATE: FAIL — voice_job နှင့် image prompts မထုတ်ပါ။", flush=True)
-        return 2
-    (root / "script.txt").write_text(script + "\n", encoding="utf-8"); jdump(root / "script.json", {"sentences": items, "narration": script, "target_minutes": effective_target, "idea": idea}); md(root / "script.md", "Script", script)
-    cfg["_current_stage"] = "checks"
-    print("5/7 checks")
-    print("6/7 outputs"); counts = outputs(root, script, args.minutes, cfg); jdump(root / "outputs.json", counts); md(root / "outputs.md", "Outputs", counts); jdump(root / "usage.json", usage)
-    report = "# Engine Report\n\n## PASS\n\n" + f"- Target: {effective_target:.1f} minutes{(' — ' + target_message) if target_message else ''}\n- Fact counts: {facts.get('fact_count_before_dedupe', 0)} before dedupe, {facts.get('fact_count_after_dedupe', 0)} after dedupe\n- Dropped sentences: {json.dumps(cfg.get('_script_dropped', {}), ensure_ascii=False)}\n- Judge results: {json.dumps(judge_results, ensure_ascii=False)}\n- Judge removed: {', '.join(judged) or 'none'}\n- Material supports: {supported_minutes:.1f} minutes\n- Ending variety: open question\n"
-    (root.parent / "engine_report.md").write_text(report, encoding="utf-8"); print("7/7 report"); return 0
+        draft = split_long_sentences(script_stage(root, cfg, idea, job_id, effective_target, usage).text)
+        (root / "script_draft.txt").write_text(draft + chr(10), encoding="utf-8")
+        script = strip_fact_markers(draft)
+        (root / "script.txt").write_text(script + chr(10), encoding="utf-8")
+    build_script_claims(draft, facts, root / "script_claims.md")
+    if args.force:
+        for name in ("verifier_raw.txt", "judge_raw.txt"):
+            (root / name).write_text("", encoding="utf-8")
+        checks(draft, cfg, max(0.25, effective_target), idea)
+    warnings = script_warnings(draft, facts); jdump(root / "script_warnings.json", warnings)
+    jdump(root / "script.json", {"narration": script, "draft": draft, "target_minutes": effective_target, "idea": idea}); md(root / "script.md", "Script", script)
+    counts = Counter(w["type"] for w in warnings)
+    lines = ["# Engine Report", "", "## SCRIPT READY FOR REVIEW", "", f"- Target: {effective_target:.1f} minutes (soft range: 70%–130%).", "", "## Warnings", ""]
+    lines.extend(f"- {k}: {v}" for k,v in sorted(counts.items())) or lines.append("- None")
+    lines += ["", "Warnings are advisory, not failures.", "Edit engine/script.txt, then run --resume <dir> --approve-script."]
+    (root.parent / "engine_report.md").write_text(chr(10).join(lines) + chr(10), encoding="utf-8"); jdump(root / "usage.json", usage)
+    if args.approve_script or args.force:
+        edited = (root / "script.txt").read_text(encoding="utf-8").strip()
+        counts = outputs(root, edited, args.minutes, cfg)
+        jdump(root / "outputs.json", counts); md(root / "outputs.md", "Outputs", counts)
+        lines += ["", "## APPROVED", "", "- Edited script accepted; voice_job and image prompts created."]
+        (root.parent / "engine_report.md").write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+    print("SCRIPT READY FOR REVIEW"); return 0
 
 if __name__ == "__main__": raise SystemExit(main())
