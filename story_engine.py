@@ -275,6 +275,7 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
         print(f"ideas: Gemini batch {batch}/3 starting", flush=True)
         try:
             payload = json_llm_call(llm, cfg.get("_job_id", job_id), f"ideas_{batch}", prompt, usage, root / f"ideas_raw_{batch}.txt", IDEA_SCHEMA, 8192)
+            (root / "ideas_raw.txt").write_text((root / f"ideas_raw_{batch}.txt").read_text(encoding="utf-8"), encoding="utf-8")
         finally:
             print(f"ideas: Gemini batch {batch}/3 finished", flush=True)
         raw_items.extend(_idea_list(payload))
