@@ -1,13 +1,13 @@
 """Colab/Drive mailbox worker for StoryVoice voice jobs.
 
 Import this module from a manually started Colab notebook. The notebook supplies
-`synthesize_chunk`, which must return mono float32 samples at sample_rate. The
-worker does not contact the Colab API and is not imported by the web app.
+`synthesize_chunk(text, voice_ref_path, seed, model_dir)`, which must return mono
+float32 samples at the model sample rate. This module does not contact the Colab
+API and is not imported by the web app.
 """
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import tempfile
 import time
@@ -19,7 +19,7 @@ from typing import Any, Callable
 import numpy as np
 
 SAMPLE_RATE = 24000
-SynthesizeChunk = Callable[[str, str, int, Path], np.ndarray]
+SynthesizeChunk = Callable[[str, Path, int, Path], np.ndarray]
 
 
 def _now() -> str:
@@ -39,7 +39,7 @@ def _read_json(path: Path, default: dict[str, Any] | None = None) -> dict[str, A
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _write_wav(path: Path, samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
+def _write_wav(path: Path, samples: np.ndarray, sample_rate: int) -> None:
     values = np.asarray(samples, dtype=np.float32).reshape(-1)
     with wave.open(str(path), "wb") as output:
         output.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
@@ -73,27 +73,31 @@ def _status(job_dir: Path, state: str, chunks: list[dict[str, Any]], setup_secon
     _atomic_json(job_dir / "status.json", {"job_id": job_dir.name, "state": state, "setup_seconds": round(setup_seconds, 3), "generation_seconds": round(generation_seconds, 3), "updated_at": _now(), "chunks": chunks, "error": error})
 
 
-def run_job(job_dir: str | Path, synthesize_chunk: SynthesizeChunk, *, sample_rate: int = SAMPLE_RATE) -> dict[str, Any]:
+def run_job(job_dir: str | Path, synthesize_chunk: SynthesizeChunk, *, model_dir: str | Path = "/content/VoxCPM2", sample_rate: int = SAMPLE_RATE) -> dict[str, Any]:
     """Process a normal job or only the chunks listed in regen.json.
 
-    `synthesize_chunk(text, voice, seed, cache_dir)` is supplied by the Colab
-    notebook's VoxCPM2 adapter. The callback receives the Drive cache path and
-    must not redownload weights itself.
+    Seeds are recorded for reproducibility metadata. The callback must seed
+    Python/NumPy/PyTorch itself before calling the official VoxCPM2 generate API;
+    VoxCPM2 2.0.3 does not accept a seed keyword.
     """
     job_dir = Path(job_dir)
+    model_dir = Path(model_dir)
     audio_dir = job_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     chunks_data = _read_json(job_dir / "chunks.json")
     source_chunks = chunks_data.get("chunks", [])
     voice = str(chunks_data.get("voice", "shoon"))
-    chunks = [{"id": f"{index:03d}", "text": str(item.get("text", ""))} for index, item in enumerate(source_chunks, 1)]
+    chunks = [{"id": str(item.get("id") or f"{index:03d}"), "text": str(item.get("text", ""))} for index, item in enumerate(source_chunks, 1)]
+    known_ids = {item["id"] for item in chunks}
     regen = _read_json(job_dir / "regen.json")
-    requested = {str(item.get("id")): int(item.get("seed")) for item in regen.get("chunks", []) if item.get("id") and item.get("seed") is not None}
-    target_ids = set(requested) if requested else {item["id"] for item in chunks}
-    setup_started = time.monotonic()
-    cache_dir = job_dir.parent.parent / "cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    setup_seconds = time.monotonic() - setup_started
+    requested = {str(item.get("id")): int(item.get("seed")) for item in regen.get("chunks", []) if item.get("id") in known_ids and item.get("seed") is not None}
+    target_ids = set(requested) if requested else known_ids
+    voice_ref = job_dir / "voice_ref.wav"
+    if not voice_ref.exists():
+        voice_ref = job_dir.parent.parent / "voice_ref.wav"
+    if not voice_ref.exists():
+        raise FileNotFoundError("voice_ref.wav is missing from the job and StoryVoice root")
+    setup_seconds = 0.0
     generation_started = time.monotonic()
     status_chunks: list[dict[str, Any]] = []
     _status(job_dir, "running", status_chunks, setup_seconds, 0)
@@ -108,8 +112,7 @@ def run_job(job_dir: str | Path, synthesize_chunk: SynthesizeChunk, *, sample_ra
             seed = requested.get(chunk_id, int(time.time_ns() % 2_147_483_647))
             take = _take_number(audio_dir, chunk_id)
             with tempfile.TemporaryDirectory(dir=audio_dir) as temporary:
-                samples = synthesize_chunk(chunk["text"], voice, seed, cache_dir)
-                samples = np.asarray(samples, dtype=np.float32)
+                samples = np.asarray(synthesize_chunk(chunk["text"], voice_ref, seed, model_dir), dtype=np.float32)
                 wav_path = Path(temporary) / f"{chunk_id}.wav"
                 mp3_path = audio_dir / f"{chunk_id}_take{take:02d}.mp3"
                 _write_wav(wav_path, samples, sample_rate)
@@ -125,7 +128,6 @@ def run_job(job_dir: str | Path, synthesize_chunk: SynthesizeChunk, *, sample_ra
                 take_path = _latest_take(audio_dir, chunk["id"])
                 if take_path is None:
                     continue
-                # Decode selected MP3 through ffmpeg only for the final join.
                 part_wav = Path(temporary) / f"{index:03d}.wav"
                 subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(take_path), str(part_wav)], check=True)
                 with wave.open(str(part_wav), "rb") as source:

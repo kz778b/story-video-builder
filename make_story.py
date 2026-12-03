@@ -1,12 +1,14 @@
 """Create a Burmese narrated story package from the command line.
 
-This CLI is intentionally independent of the FastAPI web application. It never
-starts a server or uses the web app's job/background-worker machinery.
+This CLI is independent of the FastAPI web application. It never starts a
+server or uses the web app's job/background-worker machinery.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import re
+import shutil
 import sys
 import wave
 from datetime import datetime
@@ -35,7 +37,8 @@ def safe_error(exc: Exception) -> str:
 def call_gemini(prompt: str, config: dict[str, Any], *, max_output_tokens: int = 8192) -> str:
     if config.get("stub_mode", False):
         return "မင်္ဂလာပါ။ ဒီဇာတ်လမ်းက စမ်းသပ်အသုံးပြုရန်အတွက် ဖြစ်ပါတယ်။ နောက်ဆုံးမှာ အဖြေမရသေးတဲ့ မေးခွန်းတစ်ခု ကျန်ခဲ့ပါတယ်။"
-    key = __import__("os").environ.get("GEMINI_API_KEY")
+    import os
+    key = os.environ.get("GEMINI_API_KEY")
     if not key:
         raise RuntimeError("GEMINI_API_KEY is not configured")
     from google import genai
@@ -71,8 +74,6 @@ def split_sentences(text: str, limit: int = 300) -> list[str]:
         if len(sentence) <= limit:
             current = sentence
             continue
-        # Preserve sentence-end splitting as much as possible; a long sentence
-        # is split at Burmese comma/space boundaries only as a last resort.
         remainder = sentence
         while len(remainder) > limit:
             cut = max(remainder.rfind("၊", 0, limit), remainder.rfind(" ", 0, limit))
@@ -80,6 +81,24 @@ def split_sentences(text: str, limit: int = 300) -> list[str]:
             chunks.append(remainder[:cut].strip())
             remainder = remainder[cut:].strip()
         current = remainder
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def split_colab_chunks(text: str, limit: int = 180) -> list[str]:
+    """Prefer Burmese sentence/comma endings; never split at an arbitrary byte."""
+    units = [part.strip() for part in re.split(r"(?<=[။၊])\s*", text) if part.strip()]
+    chunks: list[str] = []
+    current = ""
+    for unit in units:
+        if current and len(current) + 1 + len(unit) <= limit:
+            current = f"{current} {unit}".strip()
+        elif current:
+            chunks.append(current)
+            current = unit
+        else:
+            current = unit
     if current:
         chunks.append(current)
     return chunks
@@ -116,21 +135,44 @@ def synthesize_chunks(chunks: list[str], voice: str, output_dir: Path) -> tuple[
     return wav_paths, joined_path, joined.size / 24000
 
 
+def prepare_colab_job(script: str, topic: str, minutes: float, voice: str, output_root: Path) -> Path:
+    voice_job = output_root / "voice_job"
+    voice_job.mkdir(parents=True, exist_ok=True)
+    chunks = split_colab_chunks(script, 180)
+    (voice_job / "chunks.json").write_text(json.dumps({
+        "job_id": output_root.name,
+        "voice": voice,
+        "chunks": [{"id": f"{index:03d}", "text": chunk} for index, chunk in enumerate(chunks, 1)],
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (voice_job / "request.json").write_text(json.dumps({
+        "job_id": output_root.name,
+        "topic": topic,
+        "minutes": minutes,
+        "voice": voice,
+        "voice_reference": "voice_ref.wav",
+        "created_at": datetime.now().isoformat(),
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return voice_job
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topic", required=True)
     parser.add_argument("--minutes", type=float, required=True)
     parser.add_argument("--voice", choices=["shoon", "thazin", "ko-banyar", "htet-myat"], default="shoon")
+    parser.add_argument("--voice-source", choices=["local", "colab_job"], default="local")
+    parser.add_argument("--narration-file", type=Path, help="Use a returned narration.mp3/wav and skip local voice synthesis")
     args = parser.parse_args()
     if args.minutes <= 0:
         parser.error("--minutes must be positive")
     config = load_config()
-    output_dir = ROOT / "output" / datetime.now().strftime("%Y%m%d-%H%M%S")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    script_path = output_dir / "script.txt"
-    chunks_path = output_dir / "chunks.txt"
-    prompts_path = output_dir / "prompts.txt"
-    print(f"Output directory: {output_dir}")
+    job_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+    output_root = ROOT / ("out" if args.voice_source == "colab_job" else "output") / job_id
+    output_root.mkdir(parents=True, exist_ok=True)
+    script_path = output_root / "script.txt"
+    chunks_path = output_root / "chunks.txt"
+    prompts_path = output_root / "prompts.txt"
+    print(f"Output directory: {output_root}")
     script = ""
     chunks: list[str] = []
     narration_path: Path | None = None
@@ -144,8 +186,6 @@ Target approximately {target_words} Burmese words for {args.minutes} minutes. Pu
         print(f"  saved {script_path}")
     except Exception as exc:
         print(f"  ERROR: could not write narration: {safe_error(exc)}")
-        if script:
-            script_path.write_text(script + "\n", encoding="utf-8")
     try:
         print("2/5 Splitting narration at sentence ends…")
         if not script:
@@ -156,17 +196,33 @@ Target approximately {target_words} Burmese words for {args.minutes} minutes. Pu
     except Exception as exc:
         print(f"  ERROR: could not split narration: {safe_error(exc)}")
     try:
-        print("3/5 Synthesizing Burmese narration with Nara Mini v1…")
-        if not chunks:
-            raise RuntimeError("no narration chunks are available")
-        _, narration_path, seconds = synthesize_chunks(chunks, args.voice, output_dir)
-        print(f"  saved {narration_path} ({int(seconds // 60)}m {int(seconds % 60)}s)")
+        if args.voice_source == "colab_job":
+            print("3/5 Preparing Colab voice job…")
+            voice_job = prepare_colab_job(script, args.topic, args.minutes, args.voice, output_root)
+            print(f"  saved {voice_job}")
+            print(f"  Upload {voice_job} renamed to {output_root.name} into My Drive/StoryVoice/jobs/")
+            print("  Upload colab/voice_worker.py into My Drive/StoryVoice/code/voice_worker.py")
+            print("  Upload voice_ref.mp3 or voice_ref.wav into My Drive/StoryVoice/")
+            print("  Afterwards download My Drive/StoryVoice/jobs/" + output_root.name + "/audio/narration.mp3")
+        elif args.narration_file:
+            print("3/5 Using returned narration file…")
+            source = args.narration_file.expanduser().resolve()
+            if not source.exists():
+                raise FileNotFoundError(source)
+            narration_path = output_root / f"narration{source.suffix.lower()}"
+            shutil.copy2(source, narration_path)
+            print(f"  copied {narration_path}")
+        else:
+            print("3/5 Synthesizing Burmese narration with Nara Mini v1…")
+            if not chunks:
+                raise RuntimeError("no narration chunks are available")
+            _, narration_path, seconds = synthesize_chunks(chunks, args.voice, output_root)
+            print(f"  saved {narration_path} ({int(seconds // 60)}m {int(seconds % 60)}s)")
     except Exception as exc:
-        print(f"  ERROR: audio synthesis failed: {safe_error(exc)}")
+        print(f"  ERROR: voice step failed: {safe_error(exc)}")
     try:
         print("4/5 Writing consistent English image prompts for Google Flow…")
-        seconds = max(1.0, (narration_path.stat().st_size if narration_path and narration_path.exists() else len(script)) / 1000)
-        prompt_count = max(1, round(seconds / 20))
+        prompt_count = max(1, round(max(args.minutes * 60, 1) / 20))
         prompts = call_gemini(f"""Write {prompt_count} English image prompts for Google Flow for this Burmese narration.
 Create one prompt per approximately 20 seconds. Every prompt must repeat one consistent visual style description and maintain the same characters, setting, era, palette, and cinematic composition. Do not add text, moral lessons, or explanations. Number the prompts.
 NARRATION:
