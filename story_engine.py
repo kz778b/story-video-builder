@@ -63,6 +63,74 @@ def concrete(item: dict[str, Any]) -> bool:
     return isinstance(specifics, dict) and any(str(specifics.get(k, "")).strip() or specifics.get(k) for k in ("place", "period", "objects", "people_roles"))
 
 
+def _idea_list(payload: Any) -> list[Any]:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("ideas", "items", "stories", "results"):
+            if isinstance(payload.get(key), list):
+                return payload[key]
+    return []
+
+
+def _normalize_idea(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    def alias(*keys: str, default: Any = "") -> Any:
+        for key in keys:
+            if key in raw and raw[key] not in (None, ""):
+                return raw[key]
+        return default
+    specifics = alias("concrete_specifics", "specifics", "details", default={})
+    if not isinstance(specifics, dict):
+        specifics = {"details": specifics}
+    return {
+        **raw,
+        "title": str(alias("title", "name")),
+        "hook": alias("hook", "summary", default=[]),
+        "concrete_specifics": specifics,
+        "source_ids": alias("source_ids", "sources", default=[]),
+        "label": alias("label", "labels", default="folklore"),
+        "risk_note": alias("risk_note", "risk"),
+        "unexplained_or_contradictory": alias("unexplained_or_contradictory", "contradiction"),
+    }
+
+
+def _idea_diagnostics(raw_items: list[Any], source_domains: dict[str, str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    counts = {"missing_specifics": 0, "cliche_blacklist": 0, "missing_sources": 0, "missing_fields": 0, "duplicate": 0}
+    rejected: list[dict[str, str]] = []
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        item = _normalize_idea(raw)
+        title = item.get("title") or "(ခေါင်းစဉ်မရှိ)"
+        rules: list[str] = []
+        if not item.get("title"):
+            rules.append("missing_fields")
+        if not concrete(item):
+            rules.append("missing_specifics")
+        blob = json.dumps(item, ensure_ascii=False).lower()
+        if any(term.lower() in blob for term in BLACKLIST):
+            rules.append("cliche_blacklist")
+        source_values = item.get("source_ids", [])
+        if source_domains and not any(str(value) in source_domains for value in (source_values if isinstance(source_values, list) else [source_values])):
+            rules.append("missing_sources")
+        key = str(title).strip().lower()
+        if key and key in seen:
+            rules.append("duplicate")
+        if rules:
+            for rule in rules:
+                counts[rule] += 1
+                rejected.append({"title": str(title), "rule": rule})
+        else:
+            seen.add(key)
+            item["label"] = item.get("label") if item.get("label") in LABELS else "invented"
+            values = item.get("source_ids", [])
+            item["source_ids"] = [str(x) for x in (values if isinstance(values, list) else [values]) if str(x) in source_domains]
+            normalized.append(item)
+    return normalized, {"parsed": len(raw_items), "accepted_initial": len(normalized), "rejected_by_rule": counts, "rejected": rejected}
+
+
 def source_ids(candidate: dict[str, Any], source_map: dict[str, str]) -> list[str]:
     urls = candidate.get("source_urls", [])
     return [source_map[u] for u in urls if u in source_map]
@@ -99,11 +167,11 @@ def json_llm_call(llm: LLM, job_id: str, stage: str, prompt: str, usage: list[di
     for attempt in range(2):
         last_text, record = llm_call(llm, job_id, stage, prompt, json_mode=True)
         usage.append(record)
+        if raw_path is not None:
+            raw_path.write_text(last_text, encoding="utf-8")
         payload = parse_json(last_text)
         if payload is not None:
             return payload
-        if raw_path is not None:
-            raw_path.write_text(last_text, encoding="utf-8")
         if llm.config.get("stub_mode", True):
             return None
     if raw_path is not None:
@@ -137,18 +205,51 @@ def ideas_stage(root: Path, cfg: dict[str, Any], research_data: dict[str, Any], 
         payload = json_llm_call(llm, cfg.get("_job_id", job_id), "ideas", prompt, usage, root / "ideas_raw.txt")
     finally:
         print("ideas: Gemini call finished", flush=True)
-    ideas = payload.get("ideas", []) if isinstance(payload, dict) else []
-    if len(ideas) < 30 and not cfg.get("stub_mode", True):
-        raise RuntimeError("ideas: Gemini က ပြန်ပေးသော အကြံများ မလုံလောက်ပါ။ demo စာသားသို့ မပြောင်းပါ။")
-    if len(ideas) < 30: ideas = fallback_ideas(research_data)
-    clean = []
-    for item in ideas:
-        if isinstance(item, dict) and concrete(item):
-            item["label"] = item.get("label") if item.get("label") in LABELS else "invented"
-            item["source_ids"] = [str(x) for x in item.get("source_ids", []) if str(x) in source_domains]
-            clean.append(item)
+    raw_items = _idea_list(payload)
+    if len(raw_items) < 5 and not cfg.get("stub_mode", True):
+        missing = 5 - len(raw_items)
+        regen_prompt = prompt + f"\nYour previous reply had {len(raw_items)} usable items. Return exactly {missing} additional complete items."
+        regen_text, record = llm_call(llm, cfg.get("_job_id", job_id), "ideas_regeneration", regen_prompt, json_mode=True)
+        usage.append(record)
+        (root / "ideas_raw.txt").write_text(regen_text, encoding="utf-8")
+        regen_payload = parse_json(regen_text)
+        raw_items += _idea_list(regen_payload)
+    if len(raw_items) < 5 and not cfg.get("stub_mode", True):
+        raise RuntimeError(f"ideas: Gemini မှ အကြံ {len(raw_items)} ခုသာ parse လုပ်နိုင်ပါသည်။ အနည်းဆုံး ၅ ခုလိုအပ်ပါသည်။")
+    if cfg.get("stub_mode", True) and len(raw_items) < 5:
+        raw_items = fallback_ideas(research_data)
+    clean, diagnostics = _idea_diagnostics(raw_items, source_domains)
+    # Filters are advisory: relax the weakest rules in the requested order.
+    relaxed: dict[str, str] = {}
+    if len(clean) < 5:
+        for rule in ("cliche_blacklist", "missing_sources", "missing_specifics"):
+            for raw in raw_items:
+                item = _normalize_idea(raw)
+                title = item.get("title") or "(ခေါင်းစဉ်မရှိ)"
+                if any(x.get("title") == title for x in clean):
+                    continue
+                blob = json.dumps(item, ensure_ascii=False).lower()
+                values = item.get("source_ids", [])
+                has_source = not source_domains or any(str(value) in source_domains for value in (values if isinstance(values, list) else [values]))
+                failed = rule == "cliche_blacklist" and any(term.lower() in blob for term in BLACKLIST)
+                failed = failed or rule == "missing_sources" and not has_source
+                failed = failed or rule == "missing_specifics" and not concrete(item)
+                if failed and item.get("title"):
+                    item["warn"] = f"WARN: relaxed {rule}"
+                    clean.append(item); relaxed[title] = rule
+                    if len(clean) >= 5: break
+            if len(clean) >= 5: break
+    diagnostics["relaxed"] = relaxed
+    diagnostics["first_idea_keys"] = sorted(raw_items[0].keys()) if raw_items and isinstance(raw_items[0], dict) else []
+    print("ideas diagnostics: " + json.dumps(diagnostics, ensure_ascii=False), flush=True)
+    print("rule | count", flush=True)
+    for rule, count in diagnostics["rejected_by_rule"].items():
+        print(f"{rule} | {count}", flush=True)
+    for rejected_item in diagnostics["rejected"]:
+        print(f"rejected | {rejected_item['title']} | {rejected_item['rule']}", flush=True)
+    cfg["_ideas_diagnostics"] = diagnostics
     if not cfg.get("stub_mode", True) and len(clean) < 5:
-        raise RuntimeError("ideas: အသုံးပြုနိုင်သော အကြံ မရှိပါ။ demo စာသားသို့ မပြောင်းပါ။")
+        raise RuntimeError("ideas: အသုံးပြုနိုင်သော အကြံ ၅ ခုမရပါ။")
     clean = (clean + fallback_ideas(research_data))[:30] if cfg.get("stub_mode", True) else clean[:30]
     taste = (ROOT / "taste.md")
     if not taste.exists(): taste.write_text("# Taste\n\n## Stories I loved and why\n\n## Clichés I hate\n\n## Tone\n\n## Things to avoid\n", encoding="utf-8")
@@ -253,7 +354,15 @@ def main() -> int:
         top = json.loads((root / "ideas.json").read_text(encoding="utf-8")).get("ideas", [])
     else:
         top = ideas_stage(root, cfg, data, root.parent.name, usage)
-        jdump(root / "ideas.json", {"ideas": top}); md(root / "ideas.md", "Ideas", top)
+        ideas_artifact = {"ideas": top, "diagnostics": cfg.get("_ideas_diagnostics", {})}
+        jdump(root / "ideas.json", ideas_artifact)
+        diagnostics = ideas_artifact["diagnostics"]
+        table = ["## Diagnostics", "", f"Parsed ideas: {diagnostics.get('parsed', 0)}", "", "| Rule | Count |", "|---|---:|"]
+        table += [f"| {rule} | {count} |" for rule, count in diagnostics.get("rejected_by_rule", {}).items()]
+        table += ["", "| Rejected title | Exact rule |", "|---|---|"]
+        table += [f"| {item['title']} | {item['rule']} |" for item in diagnostics.get("rejected", [])]
+        table += ["", f"First idea keys: `{', '.join(diagnostics.get('first_idea_keys', []))}`"]
+        (root / "ideas.md").write_text("# Ideas\n\n" + json.dumps(top, ensure_ascii=False, indent=2) + "\n\n" + "\n".join(table) + "\n", encoding="utf-8")
     if args.pick is None: print("Top 5 သိမ်းပြီးပါပြီ။ --resume out/<id> --pick N ဖြင့် ဆက်ပါ"); return 0
     if not 1 <= args.pick <= len(top): print("ရွေးချယ်မှု မမှန်ပါ"); return 2
     idea = top[args.pick - 1]; jdump(root / "chosen_idea.json", idea); print("3/6 script"); script = script_stage(root, cfg, idea, root.parent.name, args.minutes, usage); (root / "script.txt").write_text(script + "\n", encoding="utf-8"); jdump(root / "script.json", {"narration": script, "target_minutes": args.minutes, "idea": idea}); md(root / "script.md", "Script", script); print("4/6 checks"); check = checks(script, cfg, args.minutes, idea); jdump(root / "checks.json", check); md(root / "checks.md", "Checks", check); print("5/6 outputs"); counts = outputs(root, script, args.minutes, cfg); jdump(root / "outputs.json", counts); md(root / "outputs.md", "Outputs", counts); jdump(root / "usage.json", usage)

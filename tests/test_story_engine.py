@@ -67,3 +67,25 @@ def test_live_malformed_json_retries_once_and_fails_in_burmese(tmp_path: Path):
     with pytest.raises(RuntimeError, match="JSON မမှန်ကန်"):
         story_engine.json_llm_call(llm, state["id"], "ideas", "return json", [])
     assert llm.calls == ["ideas", "ideas"]
+
+
+@pytest.mark.parametrize("payload", [
+    [{"name": "bare", "details": {"place": "နေရာ"}}],
+    {"items": [{"title": "items", "specifics": {"place": "နေရာ"}}]},
+    {"stories": [{"title": "stories", "concrete_specifics": {"place": "နေရာ"}}]},
+    {"results": [{"title": "results", "details": {"place": "နေရာ"}}]},
+])
+def test_ideas_accepts_wrappers_and_field_aliases(payload):
+    items = story_engine._idea_list(payload)
+    assert len(items) == 1
+    normalized = story_engine._normalize_idea(items[0])
+    assert normalized["title"]
+    assert story_engine.concrete(normalized)
+
+
+def test_blacklist_is_relaxed_to_keep_five():
+    items = [{"title": f"item-{i}", "concrete_specifics": {"place": "နေရာ"}} for i in range(2)]
+    items += [{"title": f"elevator-{i}", "concrete_specifics": {"place": "နေရာ"}} for i in range(28)]
+    clean, diagnostics = story_engine._idea_diagnostics(items, {})
+    assert len(clean) == 2
+    assert diagnostics["rejected_by_rule"]["cliche_blacklist"] == 28
