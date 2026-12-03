@@ -34,7 +34,7 @@ TRANSLATION_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties":
 FACT_SCHEMA = {"type": "OBJECT", "properties": {"facts": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"claim": {"type": "STRING"}, "source_id": {"type": "STRING"}, "domain": {"type": "STRING"}, "snippet": {"type": "STRING"}, "status": {"type": "STRING"}}}}}}
 SCRIPT_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}, "kind": {"type": "STRING", "enum": ["FACT", "TOLD", "FRAME", "LIMIT", "OPEN"]}, "fact_ids": {"type": "ARRAY", "items": {"type": "STRING"}}}}}
 JUDGE_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"index": {"type": "INTEGER"}, "status": {"type": "STRING"}, "replacement": {"type": "STRING"}}}}
-FACT_VERIFY_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "status": {"type": "STRING"}}}}
+FACT_VERIFY_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"id": {"type": "STRING"}, "status": {"type": "STRING"}, "replacement": {"type": "STRING"}}}}
 
 
 def load_config() -> dict[str, Any]:
@@ -390,27 +390,41 @@ def deepen_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
         for fact in (payload.get("facts", []) if isinstance(payload, dict) else payload if isinstance(payload, list) else []):
             if isinstance(fact, dict):
                 fact["id"] = fact.get("id", f"F{len(facts)+1:03d}"); facts.append(fact)
-    prompt = "Verify each fact claim against ONLY its evidence snippet. Return JSON [{id,status}] where status is SUPPORTED, OVERSTATED, or UNSUPPORTED. A claim may not add causes, purpose, scale, duration, universality, or interpretation.\n" + json.dumps(facts, ensure_ascii=False)
+    prompt = "Verify each fact claim against ONLY its evidence snippet. Return JSON [{id,status,replacement}] where status is SUPPORTED, OVERSTATED, or UNSUPPORTED. A claim may not add causes, purpose, scale, duration, universality, or interpretation. For OVERSTATED, replacement must restate only the snippet.\n" + json.dumps(facts, ensure_ascii=False)
     if not cfg.get("stub_mode", True):
         verified_text, record = llm_call(llm, job_id, "fact_verify", prompt, json_mode=True, response_schema=FACT_VERIFY_SCHEMA, max_output_tokens=1800, thinking_budget=int(cfg.get("ideas_thinking_budget", 256)))
         usage.append(record)
-        verdicts = {str(x.get("id")): x.get("status") for x in (_idea_list(parse_json(verified_text)) or []) if isinstance(x, dict)}
+        verdicts = {str(x.get("id")): x for x in (_idea_list(parse_json(verified_text)) or []) if isinstance(x, dict)}
         for fact in facts:
-            status = verdicts.get(str(fact.get("id")), fact.get("status", "PARTIAL"))
+            verdict = verdicts.get(str(fact.get("id")), {})
+            status = str(verdict.get("status") or fact.get("status", "UNSUPPORTED")).upper()
+            if status == "OVERSTATED" and verdict.get("replacement"):
+                fact["claim"] = str(verdict["replacement"]).strip()
+                status = "SUPPORTED"
             fact["status"] = status
-        facts = [fact for fact in facts if fact.get("status") != "UNSUPPORTED"]
-    # Remove duplicate facts before estimating material.
+        facts = [fact for fact in facts if fact.get("status") in {"SUPPORTED", "TOLD"}]
+    before_dedupe = len(facts)
+    # Merge overlapping evidence/claims, retaining every source id.
     unique: list[dict[str, Any]] = []
     for fact in facts:
-        duplicate = next((old for old in unique if str(old.get("claim", "")).lower() == str(fact.get("claim", "")).lower() or (old.get("source_id") == fact.get("source_id") and str(old.get("snippet", "")).lower() == str(fact.get("snippet", "")).lower())), None)
+        claim = str(fact.get("claim", "")).casefold()
+        snippet = str(fact.get("snippet", "")).casefold()
+        duplicate = next((old for old in unique if claim == str(old.get("claim", "")).casefold() or snippet == str(old.get("snippet", "")).casefold() or (claim and claim in str(old.get("claim", "")).casefold()) or (str(old.get("claim", "")).casefold() and str(old.get("claim", "")).casefold() in claim)), None)
         if duplicate:
-            duplicate["source_ids"] = sorted(set((duplicate.get("source_ids") or [duplicate.get("source_id")]) + [fact.get("source_id")]))
+            ids = set(duplicate.get("source_ids") or ([duplicate.get("source_id")] if duplicate.get("source_id") else []))
+            ids.update(fact.get("source_ids") or ([fact.get("source_id")] if fact.get("source_id") else []))
+            duplicate["source_ids"] = sorted(str(x) for x in ids if x)
         else:
+            fact["source_ids"] = sorted(set(str(x) for x in (fact.get("source_ids") or ([fact.get("source_id")] if fact.get("source_id") else [])) if x))
             unique.append(fact)
     facts = unique
-    estimate = sum(fact.get("status") in {"SUPPORTED", "PARTIAL"} for fact in facts) / max(float(cfg.get("facts_per_minute", 4)), 1)
+    estimate = sum(fact.get("status") in {"SUPPORTED", "TOLD"} for fact in facts) / max(float(cfg.get("facts_per_minute", 4)), 1)
+    effective_target = min(float(minutes), estimate) if estimate < float(minutes) else float(minutes)
+    target_lowered = effective_target < float(minutes)
+    if target_lowered:
+        print(f"TARGET LOWERED TO {effective_target:.1f} MINUTES: material is limited", flush=True)
     print(f"MATERIAL SUPPORTS ABOUT {estimate:.1f} MINUTES", flush=True)
-    data = {"facts": facts, "estimated_minutes": estimate, "target_minutes": minutes}
+    data = {"facts": facts, "estimated_minutes": estimate, "target_minutes": float(minutes), "effective_target_minutes": effective_target, "target_lowered": target_lowered, "fact_count_before_dedupe": before_dedupe, "fact_count_after_dedupe": len(facts)}
     jdump(root / "facts.json", data)
     lines = ["# Facts", "", f"Material supports about {estimate:.1f} minutes."]
     for fact in facts:
@@ -455,12 +469,13 @@ def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
         raise RuntimeError("style guide missing")
     guide = style_path.read_text(encoding="utf-8") if style_path.exists() else ""
     print(f"STYLE: loaded {len(guide)} chars", flush=True)
-    target = round(minutes * float(cfg.get("words_per_minute", 145)))
     facts_path = root / "facts.json"
-    facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {"facts": []}
+    facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {"facts": [], "effective_target_minutes": minutes}
+    target_minutes = float(facts.get("effective_target_minutes", minutes))
+    target = round(target_minutes * float(cfg.get("words_per_minute", 145)))
     supported = [fact for fact in facts.get("facts", []) if fact.get("status") in {"SUPPORTED", "PARTIAL", "TOLD"}]
-    script_schema_prompt = "Return ONLY a JSON array of sentence objects. Each object has text, kind (FACT|TOLD|FRAME|LIMIT|OPEN), fact_ids. FACT and TOLD require existing fact ids. FRAME adds no facts and is at most 25 percent. Include at least one LIMIT and make the final sentence OPEN. Use Burmese spoken register.\n"
-    prompt = script_schema_prompt + f"Target about {target} minutes. IDEA: {json.dumps(idea, ensure_ascii=False)} FACTS: {json.dumps(supported, ensure_ascii=False)} STYLE GUIDE: {guide}"
+    script_schema_prompt = "Return ONLY a flat JSON array of {text, kind, fact_ids}. Each object has kind FACT|TOLD|FRAME|LIMIT|OPEN. FACT and TOLD require existing fact ids; TOLD must use hedging such as ဆိုကြတယ်. FRAME adds no facts, has no digits, dates, named objects, or quantities, and is at most 25 percent. Include at least one LIMIT. The final paragraph must restate what is documented, what is told, and what is unknown, with no lesson; the last sentence is exactly one OPEN question. Use spoken Burmese endings တယ်, ပါတယ်, ဘူး, ပေါ့, နော် with varied endings. Put the hook in the first two sentences.\n"
+    prompt = script_schema_prompt + f"Target about {target_minutes} minutes. IDEA: {json.dumps(idea, ensure_ascii=False)} FACTS: {json.dumps(supported, ensure_ascii=False)} STYLE GUIDE: {guide}"
     llm = LLM(_job_store(cfg), config=cfg)
     text, record = llm_call(llm, cfg.get("_job_id", job_id), "script", prompt, json_mode=True, response_schema=SCRIPT_SCHEMA, max_output_tokens=12000, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
     payload = parse_json(text)
@@ -477,6 +492,8 @@ def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
         if reason: dropped[reason] = dropped.get(reason, 0) + 1
         elif isinstance(sentence, dict) and sentence.get("text"): kept.append(sentence)
     if not any(item.get("kind") == "LIMIT" for item in kept): kept.append({"text": "ဒီအပိုင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး။", "kind": "LIMIT", "fact_ids": []})
+    # Keep one final OPEN sentence and guarantee it remains last after sanitizing.
+    kept = [item for index, item in enumerate(kept) if item.get("kind") != "OPEN" or index == len(kept) - 1]
     if not kept or kept[-1].get("kind") != "OPEN": kept.append({"text": "ဒီအကြောင်းအရာရဲ့ အဖြေကို နောက်ထပ် ဘယ်လိုရှာဖွေသင့်မလဲ။", "kind": "OPEN", "fact_ids": []})
     cfg["_script_dropped"] = dropped
     cleaned = re.sub(r"\([^()]*[A-Za-z][^()]*\)", "", " ".join(str(item["text"]).strip() for item in kept))
@@ -490,8 +507,9 @@ def checks(text: str, cfg: dict[str, Any], minutes: float, idea: dict[str, Any])
     avg = sum(lengths) / len(lengths) if lengths else 0; med = median(lengths) if lengths else 0; short = sum(x <= 70 for x in lengths) / len(lengths) if lengths else 0; comma = text.count("၊") / len(sents) if sents else 0
     samples = [p.read_text(encoding="utf-8") for p in (ROOT / "style" / "samples").glob("*.txt")] if (ROOT / "style" / "samples").exists() else []
     overlap = [x for x in samples if any(run in text for run in re.findall(r"\S{25,}", x))]
-    result = {"sentence_count": len(sents), "average": avg, "median": med, "short_share": short, "comma_per_sentence": comma, "estimated_words": words, "target_words": target, "estimated_duration_minutes": words / float(cfg.get("words_per_minute", 145) or 145), "ellipsis_count": text.count("..."), "exclamation_count": text.count("!"), "latin_count": len(re.findall(r"[A-Za-z]", text)), "digit_count": len(re.findall(r"\d", text)), "overlap": bool(overlap), "cliche_hits": [x for x in BLACKLIST if x.lower() in text.lower()]}
-    tol = float(targets.get("tolerance", .25)); result["stats_pass"] = all(abs(result[k] - float(targets.get(tk, result[k]))) / max(abs(float(targets.get(tk, 1))), 1) <= tol for k, tk in (("average", "average"), ("median", "median"), ("short_share", "short_share"), ("comma_per_sentence", "comma_per_sentence")))
+    ending_share = sum(bool(re.search(r"(ပါတယ်|ပါပဲ)$", x)) for x in sents) / len(sents) if sents else 0
+    result = {"sentence_count": len(sents), "average": avg, "median": med, "short_share": short, "comma_per_sentence": comma, "ending_share": ending_share, "estimated_words": words, "target_words": target, "estimated_duration_minutes": words / float(cfg.get("words_per_minute", 145) or 145), "ellipsis_count": text.count("..."), "exclamation_count": text.count("!"), "latin_count": len(re.findall(r"[A-Za-z]", text)), "digit_count": len(re.findall(r"\d", text)), "overlap": bool(overlap), "cliche_hits": [x for x in BLACKLIST if x.lower() in text.lower()]}
+    tol = float(targets.get("tolerance", .25)); result["stats_pass"] = all(abs(result[k] - float(targets.get(tk, result[k]))) / max(abs(float(targets.get(tk, 1))), 1) <= tol for k, tk in (("average", "average"), ("median", "median"), ("short_share", "short_share"), ("comma_per_sentence", "comma_per_sentence"))) and ending_share <= .60
     result["pass"] = result["stats_pass"] and not result["overlap"] and not result["cliche_hits"] and not result["ellipsis_count"] and not result["exclamation_count"] and not result["latin_count"] and not result["digit_count"]
     return result
 
@@ -503,14 +521,15 @@ def sanitize_narration(text: str, root: Path) -> str:
     return re.sub(r"[A-Za-z]", "", text)
 
 
-def judge_script(text: str, facts: dict[str, Any], llm: LLM, job_id: str, usage: list[dict[str, Any]], cfg: dict[str, Any]) -> tuple[str, list[str]]:
+def judge_script(text: str, facts: dict[str, Any], llm: LLM, job_id: str, usage: list[dict[str, Any]], cfg: dict[str, Any]) -> tuple[str, list[str], list[dict[str, Any]]]:
     sentences = [x.strip() for x in re.split(r"(?<=[။])\s*", text) if x.strip()]
     evidence = [{"index": i, "text": sentence, "evidence": [fact.get("snippet", "") for fact in facts.get("facts", [])]} for i, sentence in enumerate(sentences)]
     prompt = "Judge each sentence using only the supplied evidence. Return JSON [{index,status,replacement}], status SUPPORTED, OVERSTATED, or UNSUPPORTED.\n" + json.dumps(evidence, ensure_ascii=False)
     result, record = llm_call(llm, job_id, "script_judge", prompt, json_mode=True, response_schema=JUDGE_SCHEMA, max_output_tokens=3000, thinking_budget=int(cfg.get("script_thinking_budget", 512))); usage.append(record)
     verdicts = parse_json(result) or []
     bad = {int(x.get("index")) for x in verdicts if isinstance(x, dict) and x.get("status") in {"OVERSTATED", "UNSUPPORTED"}}
-    return " ".join(sentence for i, sentence in enumerate(sentences) if i not in bad), [f"sentence {i + 1}" for i in sorted(bad)]
+    results = [x for x in verdicts if isinstance(x, dict)]
+    return " ".join(sentence for i, sentence in enumerate(sentences) if i not in bad), [f"sentence {i + 1}" for i in sorted(bad)], results
 
 
 def outputs(root: Path, text: str, minutes: float, cfg: dict[str, Any]) -> dict[str, int]:
@@ -588,21 +607,26 @@ def main() -> int:
     if not 1 <= args.pick <= len(top): print("ရွေးချယ်မှု မမှန်ပါ"); return 2
     idea = top[args.pick - 1]; jdump(root / "chosen_idea.json", idea)
     print("3/7 deepen")
-    facts = deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes) if not (args.resume and (root / "facts.json").exists()) else json.loads((root / "facts.json").read_text(encoding="utf-8"))
-    supported_minutes = float(facts.get("estimated_minutes", 0)); print(f"MATERIAL SUPPORTS ABOUT {supported_minutes:.1f} MINUTES", flush=True)
+    if args.resume and (root / "facts.json").exists():
+        facts = json.loads((root / "facts.json").read_text(encoding="utf-8"))
+    else:
+        facts = deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes)
+    supported_minutes = float(facts.get("estimated_minutes", 0)); effective_target = float(facts.get("effective_target_minutes", args.minutes))
+    target_message = f"TARGET LOWERED TO {effective_target:.1f} MINUTES: material is limited" if facts.get("target_lowered") else ""
+    print(target_message or f"TARGET: {effective_target:.1f} MINUTES", flush=True)
     print("4/7 script")
     script, dropped = script_stage(root, cfg, idea, root.parent.name, args.minutes, usage)
     script = sanitize_narration(script, root)
-    script, judged = judge_script(script, facts, LLM(_job_store(cfg), config=cfg), root.parent.name, usage, cfg)
-    checks_result = checks(script, cfg, args.minutes, idea)
+    script, judged, judge_results = judge_script(script, facts, LLM(_job_store(cfg), config=cfg), root.parent.name, usage, cfg)
+    checks_result = checks(script, cfg, effective_target, idea)
     unsupported = script_claims(script, facts, root / "script_claims.md")
     failures = _style_issues(script, idea, cfg)
     if judged: failures.append(f"judge removed: {', '.join(judged)}")
     if not checks_result.get("stats_pass", False): failures.append("sentence statistics outside tolerance")
     if checks_result.get("latin_count", 0): failures.append(f"Latin letters: {checks_result['latin_count']}")
     if unsupported: failures.append(f"unsupported claims: {unsupported}")
-    if checks_result.get("estimated_duration_minutes", 0) < args.minutes * .8: failures.append("duration below 80 percent of requested target")
-    if supported_minutes and checks_result["estimated_duration_minutes"] < supported_minutes * .8: failures.append("duration below 80 percent of supported material")
+    if not facts.get("target_lowered") and checks_result.get("estimated_duration_minutes", 0) < args.minutes * .8: failures.append("duration below 80 percent of requested target")
+    if not facts.get("target_lowered") and supported_minutes and checks_result["estimated_duration_minutes"] < supported_minutes * .8: failures.append("duration below 80 percent of supported material")
     for rewrite in range(2 if failures and not args.force else 0):
         print(f"script rewrite {rewrite + 1}/2", flush=True)
         rewrite_prompt = "Rewrite this Burmese narration to fix ONLY these failures, using only the facts and style guide. Keep the question open and do not invent. Failures: " + json.dumps(failures, ensure_ascii=False) + "\n" + script
@@ -610,14 +634,14 @@ def main() -> int:
         checks_result = checks(script, cfg, args.minutes, idea); unsupported = script_claims(script, facts, root / "script_claims.md"); failures = _style_issues(script, idea, cfg);
         if unsupported: failures.append(f"unsupported claims: {unsupported}")
     if failures and not args.force:
-        report = "# Engine Report\n\n## FAIL\n\n" + "\n".join(f"- {failure}" for failure in failures) + f"\n\nMaterial supports about {supported_minutes:.1f} minutes; target is {args.minutes}.\n"
+        report = "# Engine Report\n\n## FAIL\n\n" + "\n".join(f"- {failure}" for failure in failures) + f"\n\nMaterial supports about {supported_minutes:.1f} minutes; target is {effective_target:.1f}.\n- Fact counts: {facts.get('fact_count_before_dedupe', 0)} before dedupe, {facts.get('fact_count_after_dedupe', 0)} after dedupe.\n- Judge results: {json.dumps(judge_results, ensure_ascii=False)}\n"
         (root.parent / "engine_report.md").write_text(report, encoding="utf-8")
         print("SCRIPT GATE: FAIL — voice_job နှင့် image prompts မထုတ်ပါ။", flush=True)
         return 2
     (root / "script.txt").write_text(script + "\n", encoding="utf-8"); jdump(root / "script.json", {"narration": script, "target_minutes": args.minutes, "idea": idea}); md(root / "script.md", "Script", script)
     print("5/7 checks"); jdump(root / "checks.json", checks_result); md(root / "checks.md", "Checks", checks_result)
     print("6/7 outputs"); counts = outputs(root, script, args.minutes, cfg); jdump(root / "outputs.json", counts); md(root / "outputs.md", "Outputs", counts); jdump(root / "usage.json", usage)
-    report = "# Engine Report\n\n## PASS\n\n" + f"- Dropped sentences: {json.dumps(cfg.get('_script_dropped', {}), ensure_ascii=False)}\n- Judge removed: {', '.join(judged) or 'none'}\n- Target: {args.minutes} minutes\n- Material supports: {supported_minutes:.1f} minutes\n- Ending variety: open question\n"
+    report = "# Engine Report\n\n## PASS\n\n" + f"- Target: {effective_target:.1f} minutes{(' — ' + target_message) if target_message else ''}\n- Fact counts: {facts.get('fact_count_before_dedupe', 0)} before dedupe, {facts.get('fact_count_after_dedupe', 0)} after dedupe\n- Dropped sentences: {json.dumps(cfg.get('_script_dropped', {}), ensure_ascii=False)}\n- Judge results: {json.dumps(judge_results, ensure_ascii=False)}\n- Judge removed: {', '.join(judged) or 'none'}\n- Material supports: {supported_minutes:.1f} minutes\n- Ending variety: open question\n"
     (root.parent / "engine_report.md").write_text(report, encoding="utf-8"); print("7/7 report"); return 0
 
 if __name__ == "__main__": raise SystemExit(main())
