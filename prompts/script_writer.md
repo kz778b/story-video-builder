@@ -41,7 +41,7 @@
 
 
 
-(B) RESEARCH NOTES (main material; numbered notes like F001)
+(B) RESEARCH NOTES (main material; numbered notes like N001 or F001; cite a note after claims, e.g. [N003])
 
 {{facts}}
 

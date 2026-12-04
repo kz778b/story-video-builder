@@ -476,14 +476,15 @@ def deepen_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
     facts = unique
     supported_count = sum(fact.get("status") in {"SUPPORTED", "PARTIAL"} for fact in facts)
     estimate = sum(fact.get("status") in {"SUPPORTED", "PARTIAL", "TOLD"} for fact in facts) / max(float(cfg.get("facts_per_minute", 4)), 1)
-    effective_target = min(float(minutes), estimate) if estimate < float(minutes) else float(minutes)
-    if supported_count >= 10:
-        effective_target = max(3.0, effective_target)
-    target_lowered = effective_target < float(minutes)
-    if target_lowered:
-        print(f"TARGET LOWERED TO {effective_target:.1f} MINUTES: material is limited", flush=True)
+    # The requested duration is authoritative. Material scarcity is reported as a warning,
+    # never used to silently shorten the writer target.
+    effective_target = float(minutes)
+    supported_count = sum(fact.get("status") in {"SUPPORTED", "PARTIAL"} for fact in facts)
+    target_lowered = False
     chars_per_second = float(cfg.get("chars_per_second", 12.0))
     print(f"MATERIAL SUPPORTS ABOUT {estimate:.1f} MINUTES", flush=True)
+    if estimate < float(minutes):
+        print(f"TARGET LOWERED TO {estimate:.1f} MINUTES (material estimate only; requested target remains {float(minutes):.1f})", flush=True)
     print(f"ESTIMATED NARRATION TIME: {max(0, len(json.dumps(facts, ensure_ascii=False)) / chars_per_second / 60):.1f} MINUTES", flush=True)
     data = {"facts": facts, "estimated_minutes": estimate, "target_minutes": float(minutes), "effective_target_minutes": effective_target, "target_lowered": target_lowered, "fact_count_before_dedupe": before_dedupe, "fact_count_after_dedupe": len(facts)}
     jdump(root / "facts.json", data)
@@ -511,7 +512,7 @@ def _style_issues(text: str, idea: dict[str, Any], cfg: dict[str, Any]) -> list[
 
 def strip_fact_markers(text: str) -> str:
     # Remove punctuation immediately attached to a marker as well as the marker.
-    return re.sub(r"\s*[,၊။!?…]*\s*\[F[0-9A-Za-z_-]+\]\s*[,၊။!?…]*", "", text).strip()
+    return re.sub(r"\s*[,၊။!?…]*\s*\[[FN][0-9A-Za-z_-]+\]\s*[,၊။!?…]*", "", text).strip()
 
 
 def _prompt_values(root: Path, facts: dict[str, Any], previous_draft: str = "", user_note: str = "", minutes: float = 1) -> dict[str, Any]:
@@ -519,7 +520,12 @@ def _prompt_values(root: Path, facts: dict[str, Any], previous_draft: str = "", 
     style_path = ROOT / "style" / "style_notes.md"
     if not style_path.exists():
         style_path = ROOT / "style" / "style_guide.md"
-    return {"reference_scripts": refs, "facts": json.dumps(facts, ensure_ascii=False, indent=2), "style_notes": style_path.read_text(encoding="utf-8") if style_path.exists() else "", "previous_draft": previous_draft, "user_note": user_note, "target_minutes": minutes}
+    spine_path = root / "story_spine.md"
+    spine = spine_path.read_text(encoding="utf-8") if spine_path.exists() else ""
+    fact_text = json.dumps(facts, ensure_ascii=False, indent=2)
+    if spine:
+        fact_text += "\n\nSTORY SPINE (editable outline; follow its beats):\n" + spine
+    return {"reference_scripts": refs, "facts": fact_text, "style_notes": style_path.read_text(encoding="utf-8") if style_path.exists() else "", "previous_draft": previous_draft, "user_note": user_note, "target_minutes": minutes}
 
 
 def _parse_writer_reply(raw: str) -> tuple[str, str, str, list[str]]:
@@ -558,7 +564,24 @@ def split_long_sentences(text: str, limit: int = 300) -> str:
     return " ".join(piece for sentence in _sentence_list(text) for piece in _split_long_sentence(sentence, limit))
 
 
-def _similar(a: str, b: str) -> float:
+def write_chapters(root: Path, text: str, minutes: float) -> str:
+    count = max(2, int((float(minutes) + 9) // 10))
+    sentences = _sentence_list(text)
+    if not sentences:
+        return text
+    size = max(1, (len(sentences) + count - 1) // count)
+    parts = [" ".join(sentences[i:i + size]).strip() for i in range(0, len(sentences), size)]
+    for index, part in enumerate(parts, 1):
+        (root / f"chapter_{index:02d}.txt").write_text(part + "\n", encoding="utf-8")
+    (root / "chapters.md").write_text("# Chapters\n\n" + "\n".join(f"- chapter_{i:02d}.txt" for i in range(1, len(parts) + 1)) + "\n", encoding="utf-8")
+    return "\n\n".join(parts)
+
+
+def chapter_text(root: Path) -> str:
+    files = sorted(root.glob("chapter_*.txt"))
+    return "\n\n".join(p.read_text(encoding="utf-8").strip() for p in files if p.read_text(encoding="utf-8").strip())
+
+
     from difflib import SequenceMatcher
     return SequenceMatcher(None, re.sub(r"\s+", "", a), re.sub(r"\s+", "", b)).ratio()
 
@@ -567,7 +590,7 @@ def build_script_claims(text: str, facts: dict[str, Any], path: Path) -> None:
     fact_map = {str(f.get("id")): f for f in facts.get("facts", [])}
     rows = ["# Script Claims", ""]
     for index, sentence in enumerate(_sentence_list(text), 1):
-        ids = re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)
+        ids = re.findall(r"\[[FN][0-9A-Za-z_-]+\]", sentence)
         sources = []
         for marker in ids:
             fact = fact_map.get(marker[1:-1], {})
@@ -578,7 +601,7 @@ def build_script_claims(text: str, facts: dict[str, Any], path: Path) -> None:
 
 def script_warnings(text: str, facts: dict[str, Any]) -> list[dict[str, Any]]:
     # Warnings are measured on the narration after marker removal.
-    clean = re.sub(r"\s*[,၊။!?…]*\s*\[F[0-9A-Za-z_-]+\]\s*[,၊။!?…]*", "။", text).strip()
+    clean = re.sub(r"\s*[,၊။!?…]*\s*\[[FN][0-9A-Za-z_-]+\]\s*[,၊။!?…]*", "။", text).strip()
     fact_map = {str(f.get("id")): f for f in facts.get("facts", [])}
     sentences = [x.strip() for x in re.split(r"(?<=[။!?])\s*", clean) if x.strip()]; warnings = []
     for index, sentence in enumerate(sentences, 1):
@@ -598,7 +621,14 @@ def script_warnings(text: str, facts: dict[str, Any]) -> list[dict[str, Any]]:
     for i, sentence in enumerate(sentences):
         if sentence in sentences[:i]:
             warnings.append({"sentence_index": i + 1, "type": "duplicate_sentence", "text": sentence})
-    compact = re.sub(r"\s+", "", clean)
+    try:
+        chars_per_second = float(load_config().get("chars_per_second", 12.0) or 12.0)
+    except FileNotFoundError:
+        chars_per_second = 12.0
+    warnings.append({"sentence_index": 0, "type": "estimated_minutes", "text": f"{len(clean) / chars_per_second / 60:.2f} minutes at {chars_per_second:g} chars_per_second"})
+    if sentences:
+        lengths = [len(s) for s in sentences]
+        warnings.append({"sentence_index": 0, "type": "sentence_length_stats", "text": f"count={len(lengths)}, average={sum(lengths)/len(lengths):.1f}, median={median(lengths):.1f}"})
     for sample in [p.read_text(encoding="utf-8") for p in (ROOT / "style" / "samples").glob("*.txt")]:
         sample_compact = re.sub(r"\s+", "", sample)
         runs = set(sample_compact[i:i + 25] for i in range(max(0, len(sample_compact) - 24)))
@@ -637,7 +667,9 @@ def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
             script = raw.strip()
     (ROOT / "style").mkdir(exist_ok=True)
     (ROOT / "style" / "style_bullets_last.md").write_text(bullets + "\n", encoding="utf-8")
-    (root / "unused_facts.md").write_text(unused + "\n", encoding="utf-8")
+    unused_text = unused + "\n"
+    (root / "unused_facts.md").write_text(unused_text, encoding="utf-8")
+    (root / "unused_notes.md").write_text(unused_text, encoding="utf-8")
     return ScriptStageResult(script.strip(), {}, [{"text": sentence, "kind": "NARRATION", "fact_ids": re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)} for sentence in _sentence_list(script)])
 
 
@@ -718,7 +750,7 @@ def learn_style(cfg: dict[str, Any]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--analyze-uploads", action="store_true"); parser.add_argument("--reanalyze", action="store_true"); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--analyze-uploads", action="store_true"); parser.add_argument("--reanalyze", action="store_true"); parser.add_argument("--write-script", action="store_true"); parser.add_argument("--regenerate-chapter", nargs=2, metavar=("N", "NOTE")); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
     if args.calibrate: return calibrate(Path(args.calibrate[0]), Path(args.calibrate[1]))
     cfg = load_config()
     if args.learn_style: return learn_style(cfg)
@@ -749,6 +781,12 @@ def main() -> int:
     if args.analyze_uploads:
         analyze_uploads(root, cfg, job_id, reanalyze=args.reanalyze)
         return 0
+    if args.write_script and not (root / "facts.json").exists():
+        print("facts.json မရှိပါ။ အရင် --analyze-uploads သို့မဟုတ် --pick လုပ်ပါ။")
+        return 2
+    if args.write_script and not (root / "chosen_idea.json").exists():
+        print("chosen_idea.json မရှိပါ။ အရင် --pick N လုပ်ပါ။")
+        return 2
     print("1/7 research")
     try:
         return _run_pipeline(args, cfg, job_store, job_id, root, usage, topic)
@@ -768,17 +806,34 @@ def _run_pipeline(args, cfg, job_store, job_id, root, usage, topic):
     else:
         top = ideas_stage(root, cfg, data, root.parent.name, usage)
         jdump(root / "ideas.json", {"ideas": top, "diagnostics": cfg.get("_ideas_diagnostics", {})})
-    if args.pick is None and (args.approve_script or args.regenerate_script) and (root / "chosen_idea.json").exists():
+    if args.pick is None and (args.approve_script or args.regenerate_script or args.write_script) and (root / "chosen_idea.json").exists():
         idea = json.loads((root / "chosen_idea.json").read_text(encoding="utf-8"))
         args.pick = 1
     if args.pick is None:
         print("Top 5 သိမ်းပြီးပါပြီ။ --resume out/<id> --pick N ဖြင့် ဆက်ပါ"); return 0
+    if not top:
+        top = fallback_ideas(data)
     if not 1 <= args.pick <= len(top): return 2
     idea = locals().get("idea") or top[args.pick - 1]; jdump(root / "chosen_idea.json", idea)
-    facts = json.loads((root / "facts.json").read_text(encoding="utf-8")) if args.resume and (root / "facts.json").exists() else deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes)
+    if not (args.write_script or args.approve_script or args.regenerate_script or args.regenerate_chapter or args.force):
+        print(f"Idea {args.pick} ရွေးပြီးပါပြီ။ --resume out/{job_id} --analyze-uploads သို့မဟုတ် --write-script ဖြင့် ဆက်ပါ")
+        return 0
+    facts = json.loads((root / "facts.json").read_text(encoding="utf-8")) if (root / "facts.json").exists() else deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes)
     effective_target = float(facts.get("effective_target_minutes", args.minutes))
     approving_existing = bool((args.approve_script or args.regenerate_script) and (root / "script.txt").exists())
-    if args.regenerate_script:
+    if args.regenerate_chapter:
+        number, note = int(args.regenerate_chapter[0]), args.regenerate_chapter[1]
+        chapter = root / f"chapter_{number:02d}.txt"
+        if not chapter.exists():
+            print(f"chapter_{number:02d}.txt မရှိပါ")
+            return 2
+        previous = chapter.read_text(encoding="utf-8")
+        revised = script_stage(root, cfg, idea, job_id, effective_target, usage, previous, note).text
+        chapter.write_text(strip_fact_markers(revised) + "\n", encoding="utf-8")
+        script = chapter_text(root)
+        (root / "script.txt").write_text(script + "\n", encoding="utf-8")
+        draft = script
+    elif args.regenerate_script:
         previous = (root / "script.txt").read_text(encoding="utf-8")
         draft = script_stage(root, cfg, idea, job_id, effective_target, usage, previous, args.regenerate_script).text
         (root / "script_draft.txt").write_text(draft + chr(10), encoding="utf-8")
@@ -789,6 +844,8 @@ def _run_pipeline(args, cfg, job_store, job_id, root, usage, topic):
         draft = (root / "script_draft.txt").read_text(encoding="utf-8").strip() if (root / "script_draft.txt").exists() else script
     else:
         draft = split_long_sentences(script_stage(root, cfg, idea, job_id, effective_target, usage).text)
+        if effective_target > 15:
+            draft = write_chapters(root, draft, effective_target)
         (root / "script_draft.txt").write_text(draft + chr(10), encoding="utf-8")
         script = strip_fact_markers(draft)
         (root / "script.txt").write_text(script + chr(10), encoding="utf-8")
@@ -796,7 +853,7 @@ def _run_pipeline(args, cfg, job_store, job_id, root, usage, topic):
     if args.force:
         for name in ("verifier_raw.txt", "judge_raw.txt"):
             (root / name).write_text("", encoding="utf-8")
-        checks(draft, cfg, max(0.25, effective_target), idea)
+        checks(draft, cfg, max(0.25, min(effective_target, float(facts.get("estimated_minutes", effective_target)))), idea)
     warnings = script_warnings(draft, facts); jdump(root / "script_warnings.json", warnings)
     jdump(root / "script.json", {"narration": script, "draft": draft, "target_minutes": effective_target, "idea": idea}); md(root / "script.md", "Script", script)
     counts = Counter(w["type"] for w in warnings)

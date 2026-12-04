@@ -175,7 +175,7 @@ def _parse_brief(text: str) -> dict[str, Any] | None:
 
 def _fallback_brief(results: list[UploadResult]) -> dict[str, Any]:
     notes = [{"id": f"N{i:03d}", "finding": r.preview, "source_id": f"S{i:03d}", "page": "", "evidence": r.preview, "tag": "GENERAL"} for i, r in enumerate(results, 1) if r.text]
-    return {"notes": notes, "used": [r.name for r in results if r.text], "irrelevant": [], "gaps": []}
+    return {"notes": notes, "used": [r.name for r in results if r.text], "irrelevant": [], "gaps": [], "story_spine": "အဖွင့်ချိတ်: မှတ်စုထဲက အံ့သြစရာအချက်ကို မေးခွန်းအဖြစ် စတင်ပါ။\nမေးခွန်း: အချက်အလက်တွေက ဘာကို အတည်ပြုသလဲ၊ ဘာကို မပြောနိုင်သေးသလဲ။\nရှင်းပြချက်အလှည့်များ: အကြောင်းအရာကို အဆင့်ဆင့် ရှင်းပြပြီး N001 စသည့် မှတ်စုများနှင့် ချိတ်ပါ။\nအကောင်းဆုံးဥပမာ: မှတ်တမ်းထဲက အထင်ရှားဆုံး ဥပမာကို အသေးစိတ်ပြပါ။\nအငြင်းပွားမှု: မတူညီသော အဓိပ္ပာယ်ဖွင့်ဆိုချက်များနှင့် ကန့်သတ်ချက်ကို ပြပါ။\nအဖွင့်အဆုံး: နားထောင်သူကို ပြန်မေးပြီး မဖြေရှင်းသေးသော မေးခွန်းဖြင့် ပိတ်ပါ။"}
 
 
 def analyze_uploads(root: Path, cfg: dict[str, Any], job_id: str, *, reanalyze: bool = False) -> dict[str, Any]:
@@ -217,7 +217,7 @@ def analyze_uploads(root: Path, cfg: dict[str, Any], job_id: str, *, reanalyze: 
         for chunk_no, start in enumerate(range(0, len(source.text), 1200), 1):
             chunk_lines += [f"## {row['id']} — အပိုင်း {chunk_no}", source.text[start:start + 1200], ""]
     (root / "upload_chunks.md").write_text("\n".join(chunk_lines), encoding="utf-8")
-    prompt = """You are preparing a Burmese research brief from uploaded text only. Return JSON with keys notes, used, irrelevant, gaps. notes is an array of objects with id N001..., finding, who_when (only if stated), source_id, page, evidence, tag. Tags: FINDING, MECHANISM, CONTROVERSY, EXAMPLE, HISTORY, OPEN_QUESTION, HOOK_IDEA, GENERAL. Do not invent names, dates, numbers, studies, quotes, or causes. Paraphrase; quote no more than 15 words. Mention irrelevant uploads and why. Use simple Burmese.\n""" + source_text
+    prompt = """You are preparing a Burmese research brief from uploaded text only. Return JSON with keys notes, used, irrelevant, gaps, story_spine. notes is an array of objects with id N001..., finding, who_when (only if stated), source_id, page, evidence, tag. Tags: FINDING, MECHANISM, CONTROVERSY, EXAMPLE, HISTORY, OPEN_QUESTION, HOOK_IDEA, GENERAL. story_spine must be a short Burmese outline with exactly these beats: hook, question, 3 to 5 turns of explanation, best example, controversy, open ending. Do not invent names, dates, numbers, studies, quotes, or causes. Paraphrase; quote no more than 15 words. Mention irrelevant uploads and why. Use simple Burmese.\n""" + source_text
     brief = None
     if source_rows:
         llm = LLM(JobStore(), config=cfg)
@@ -232,7 +232,13 @@ def analyze_uploads(root: Path, cfg: dict[str, Any], job_id: str, *, reanalyze: 
         note = note if isinstance(note, dict) else {}; lines += [f"## N{i:03d} — {note.get('tag', 'GENERAL')}", f"- အချက်: {note.get('finding', '')}", f"- ရင်းမြစ်: {note.get('source_id', '')} စာမျက်နှာ {note.get('page', '')}", f"- အထောက်အထား: {note.get('evidence', '')}", ""]
     lines += ["## အသုံးပြုထားသော uploads", ", ".join(brief.get("used", [])) or "မရှိပါ", "", "## GAPS", "\n".join(f"- {x}" for x in brief.get("gaps", [])) or "- မရှိပါ"]
     (root / "research_brief.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    facts = [{"id": f"F{i:03d}", "claim": n.get("finding", ""), "source_id": n.get("source_id", ""), "domain": "upload", "snippet": n.get("evidence", ""), "status": "SUPPORTED"} for i, n in enumerate(notes, 1) if isinstance(n, dict) and n.get("finding")]
+    spine = str(brief.get("story_spine", "")).strip()
+    spine_path = root / "story_spine.md"
+    # An existing spine is user-editable: never overwrite it on a later analysis.
+    if not spine_path.exists():
+        spine_path.write_text("# Story Spine\n\n" + (spine or "အဖွင့်ချိတ်၊ မေးခွန်း၊ ရှင်းပြချက်အလှည့်များ၊ ဥပမာ၊ အငြင်းပွားမှု၊ အဖွင့်အဆုံးကို ရေးပါ။") + "\n", encoding="utf-8")
+    brief["story_spine"] = spine_path.read_text(encoding="utf-8")
+    facts = [{"id": str(n.get("id") or f"F{i:03d}"), "claim": n.get("finding", ""), "source_id": n.get("source_id", ""), "domain": "upload", "snippet": n.get("evidence", ""), "status": "SUPPORTED"} for i, n in enumerate(notes, 1) if isinstance(n, dict) and n.get("finding")]
     (root / "facts.json").write_text(json.dumps({"facts": facts, "target_minutes": cfg.get("_minutes", 1), "effective_target_minutes": cfg.get("_minutes", 1)}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (root / "facts.md").write_text("# Facts\n\n" + "\n".join(f"## {f['id']} — {f['status']}\n- Claim: {f['claim']}\n- Source: {f['source_id']}\n- Evidence: {f['snippet']}\n" for f in facts), encoding="utf-8")
     (root / "sources.md").write_text("# Sources\n\n" + "\n".join(f"- {x['id']}: {x['title']} | {x['year']} | {x['file']}" for x in source_rows) + "\n", encoding="utf-8")
