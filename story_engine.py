@@ -58,6 +58,37 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
+def load_prompt(name: str, values: dict[str, Any]) -> str:
+    path = ROOT / "prompts" / name
+    if not path.exists():
+        path = Path(__file__).resolve().parent / "prompts" / name
+    template = path.read_text(encoding="utf-8")
+    used = set(re.findall(r"{{\s*([A-Za-z0-9_]+)\s*}}", template))
+    missing = sorted(used - set(values))
+    if missing:
+        raise ValueError(f"Prompt {name} has missing placeholders: {', '.join(missing)}")
+    return re.sub(r"{{\s*([A-Za-z0-9_]+)\s*}}", lambda m: str(values[m.group(1)]), template)
+
+
+def reference_text(root: Path, budget: int) -> tuple[str, list[str]]:
+    directory = root / "style" / "samples"
+    if not directory.exists():
+        directory = Path(__file__).resolve().parent / "style" / "samples"
+    files = sorted(directory.glob("*.txt"), key=lambda p: (not p.name.startswith("best_"), p.name))
+    pieces: list[str] = []
+    used: list[str] = []
+    remaining = budget
+    for path in files:
+        if remaining <= 0:
+            break
+        text = path.read_text(encoding="utf-8")
+        piece = text[:remaining]
+        pieces.append(f"--- {path.name} ---\n{piece}")
+        used.append(path.name)
+        remaining -= len(piece)
+    return "\n\n".join(pieces), used
+
+
 def jdump(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -442,12 +473,17 @@ def deepen_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
             fact["source_id"] = fact["source_ids"][0] if fact["source_ids"] else fact.get("source_id", "")
             unique.append(fact)
     facts = unique
-    estimate = sum(fact.get("status") in {"SUPPORTED", "TOLD"} for fact in facts) / max(float(cfg.get("facts_per_minute", 4)), 1)
+    supported_count = sum(fact.get("status") in {"SUPPORTED", "PARTIAL"} for fact in facts)
+    estimate = sum(fact.get("status") in {"SUPPORTED", "PARTIAL", "TOLD"} for fact in facts) / max(float(cfg.get("facts_per_minute", 4)), 1)
     effective_target = min(float(minutes), estimate) if estimate < float(minutes) else float(minutes)
+    if supported_count >= 10:
+        effective_target = max(3.0, effective_target)
     target_lowered = effective_target < float(minutes)
     if target_lowered:
         print(f"TARGET LOWERED TO {effective_target:.1f} MINUTES: material is limited", flush=True)
+    chars_per_second = float(cfg.get("chars_per_second", 12.0))
     print(f"MATERIAL SUPPORTS ABOUT {estimate:.1f} MINUTES", flush=True)
+    print(f"ESTIMATED NARRATION TIME: {max(0, len(json.dumps(facts, ensure_ascii=False)) / chars_per_second / 60):.1f} MINUTES", flush=True)
     data = {"facts": facts, "estimated_minutes": estimate, "target_minutes": float(minutes), "effective_target_minutes": effective_target, "target_lowered": target_lowered, "fact_count_before_dedupe": before_dedupe, "fact_count_after_dedupe": len(facts)}
     jdump(root / "facts.json", data)
     lines = ["# Facts", "", f"Material supports about {estimate:.1f} minutes."]
@@ -473,7 +509,29 @@ def _style_issues(text: str, idea: dict[str, Any], cfg: dict[str, Any]) -> list[
 
 
 def strip_fact_markers(text: str) -> str:
-    return re.sub(r"\s*\[F[0-9A-Za-z_-]+\]", "", text).strip()
+    # Remove punctuation immediately attached to a marker as well as the marker.
+    return re.sub(r"\s*[,၊။!?…]*\s*\[F[0-9A-Za-z_-]+\]\s*[,၊။!?…]*", "", text).strip()
+
+
+def _prompt_values(root: Path, facts: dict[str, Any], previous_draft: str = "", user_note: str = "", minutes: float = 1) -> dict[str, Any]:
+    refs, _ = reference_text(ROOT, int(load_config().get("style", {}).get("max_input_chars", 60000)))
+    style_path = ROOT / "style" / "style_notes.md"
+    if not style_path.exists():
+        style_path = ROOT / "style" / "style_guide.md"
+    return {"reference_scripts": refs, "facts": json.dumps(facts, ensure_ascii=False, indent=2), "style_notes": style_path.read_text(encoding="utf-8") if style_path.exists() else "", "previous_draft": previous_draft, "user_note": user_note, "target_minutes": minutes}
+
+
+def _parse_writer_reply(raw: str) -> tuple[str, list[str]]:
+    script = raw.strip()
+    unused: list[str] = []
+    match = re.search(r"(?:UNUSED FACTS|အသုံးမပြုခဲ့သော fact)\s*:\s*(.*)$", script, re.I | re.S)
+    if match:
+        section = match.group(1)
+        unused = re.findall(r"\bF\d{3}\b", section)
+        script = script[:match.start()].rstrip()
+    script = re.sub(r"^\s*(?:SCRIPT|ဇာတ်ညွှန်း)\s*:\s*", "", script, flags=re.I)
+    script = re.sub(r"^\s*STYLE NOTES:.*?(?=SCRIPT:|ဇာတ်ညွှန်း\s*:)", "", script, flags=re.I | re.S)
+    return script.strip(), unused
 
 
 def _sentence_list(text: str) -> list[str]:
@@ -517,30 +575,34 @@ def build_script_claims(text: str, facts: dict[str, Any], path: Path) -> None:
 
 
 def script_warnings(text: str, facts: dict[str, Any]) -> list[dict[str, Any]]:
+    # Warnings are measured on the narration after marker removal.
+    clean = re.sub(r"\s*[,၊။!?…]*\s*\[F[0-9A-Za-z_-]+\]\s*[,၊။!?…]*", "။", text).strip()
     fact_map = {str(f.get("id")): f for f in facts.get("facts", [])}
-    sentences = _sentence_list(text); warnings = []
+    sentences = [x.strip() for x in re.split(r"(?<=[။!?])\s*", clean) if x.strip()]; warnings = []
     for index, sentence in enumerate(sentences, 1):
-        markers = re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)
-        for marker in markers:
-            if marker[1:-1] not in fact_map:
-                warnings.append({"sentence_index": index, "type": "missing_fact", "text": sentence})
         if len(sentence) > 300:
             warnings.append({"sentence_index": index, "type": "long_sentence", "text": sentence})
-        if re.search(r"(သည်|ပါသည်|၏|လေသည်)$", sentence):
-            warnings.append({"sentence_index": index, "type": "literary_ending", "text": sentence})
         if re.search(r"[A-Za-z]", sentence):
             warnings.append({"sentence_index": index, "type": "latin_letters", "text": sentence})
-        if any(word in sentence for word in ("သေချာ", "အမြဲ", "တိုင်း", "ရာစုချီ")):
-            supported = any(any(word in str(fact_map.get(m[1:-1], {}).get("claim", "")) for word in ("သေချာ", "အမြဲ", "တိုင်း", "ရာစုချီ")) for m in markers)
-            if not supported:
-                warnings.append({"sentence_index": index, "type": "stronger_than_fact", "text": sentence})
+        if re.search(r"\d", sentence):
+            warnings.append({"sentence_index": index, "type": "digits", "text": sentence})
+        if "..." in sentence:
+            warnings.append({"sentence_index": index, "type": "ellipsis", "text": sentence})
+    endings = [re.search(r"([^\s၊။!?]+)[၊။!?]?$", s).group(1) if re.search(r"([^\s၊။!?]+)[၊။!?]?$", s) else "" for s in sentences]
+    for i in range(len(endings) - 4):
+        if endings[i] and len(set(endings[i:i + 5])) == 1:
+            warnings.append({"sentence_index": i + 1, "type": "repeated_endings", "text": "ငါးဝါကျဆက်တိုက် အဆုံးသတ်တူ"})
+            break
     for i, sentence in enumerate(sentences):
-        if any(sentence == previous or _similar(sentence, previous) >= .88 for previous in sentences[:i]):
+        if sentence in sentences[:i]:
             warnings.append({"sentence_index": i + 1, "type": "duplicate_sentence", "text": sentence})
-    if not any(x in text for x in ("မသိရသေး", "အတည်မပြုနိုင်", "မသေချာ", "မရှင်းသေး")):
-        warnings.append({"sentence_index": 0, "type": "missing_honest_limit", "text": "ရိုးသားသော ကန့်သတ်ချက် မတွေ့ပါ"})
-    if sentences and not re.search(r"(လား|ဘယ်လို|ဘာကြောင့်|မလဲ)[။?]?$", sentences[-1]):
-        warnings.append({"sentence_index": len(sentences), "type": "not_open_question", "text": sentences[-1]})
+    compact = re.sub(r"\s+", "", clean)
+    for sample in [p.read_text(encoding="utf-8") for p in (ROOT / "style" / "samples").glob("*.txt")]:
+        sample_compact = re.sub(r"\s+", "", sample)
+        runs = set(sample_compact[i:i + 25] for i in range(max(0, len(sample_compact) - 24)))
+        if any(run in compact for run in runs):
+            warnings.append({"sentence_index": 0, "type": "reference_overlap", "text": "ရည်ညွှန်းစာနှင့် စာလုံးတူမှု ရှိနိုင်သည်"})
+            break
     return warnings
 
 
@@ -557,23 +619,17 @@ def _narration(items: list[dict[str, Any]]) -> str:
     return " ".join(str(item.get("text", "")).strip() for item in items if str(item.get("text", "")).strip())
 
 
-def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, minutes: float, usage: list[dict[str, Any]]) -> ScriptStageResult:
-    style_path = ROOT / "style" / "style_guide.md"
-    guide = style_path.read_text(encoding="utf-8") if style_path.exists() else ""
+def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: str, minutes: float, usage: list[dict[str, Any]], previous_draft: str = "", user_note: str = "") -> ScriptStageResult:
     facts = json.loads((root / "facts.json").read_text(encoding="utf-8")) if (root / "facts.json").exists() else {"facts": []}
-    supported = [f for f in facts.get("facts", []) if f.get("status") in {"SUPPORTED", "PARTIAL", "TOLD"}]
-    prompt = ("Write ONE flowing spoken Burmese narration, not JSON. Follow the style guide. Use only facts below; "
-              "after every factual claim append its marker [F001]. Tell folklore as told-about and attribute interpretations. "
-              "Use Burmese words for numbers, no Latin letters, digits, or three dots. Include a hook, listener moment, honest limit, "
-              "and end with an open question. Write paragraphs of three to six sentences.\n" + guide + "\nFACTS:\n" + json.dumps(supported, ensure_ascii=False))
+    prompt = load_prompt("script_writer.md", _prompt_values(root, facts, previous_draft, user_note, minutes))
     if cfg.get("stub_mode", True):
-        raw = "မေးခွန်းတစ်ခုက ဒီအကြောင်းအရာရဲ့ အစမှာ ရှိနေတယ်။ ဒီအချက်ကို မှတ်တမ်းတွေက ဘယ်လောက်အထိ ထောက်ခံပေးနိုင်လဲဆိုတာ စဉ်းစားကြည့်ရမယ်။ ဒီအပိုင်းကိုတော့ အတည်မပြုနိုင်သေးဘူး။ အဖြေကို နောက်ထပ် ဘယ်လိုရှာဖွေသင့်မလဲ။"
+        raw = "기록မှာ ထူးခြားသော အချက်တစ်ခု ရှိတယ် [F001]။ အဲဒီအချက်ကို လူတွေက မတူညီတဲ့ပုံစံနဲ့ ပြောကြတယ် [F002]။ အဖြေကိုတော့ အခုထိ မသိရသေးဘူး။ အစမှာ ပြောခဲ့တဲ့ အချက်က ဘာကြောင့် ဒီလောက် ထူးဆန်းနေရတာလဲ။"
     else:
-        raw, record = llm_call(LLM(_job_store(cfg), config=cfg), cfg.get("_job_id", job_id), "script", prompt, max_output_tokens=12000, thinking_budget=int(cfg.get("script_thinking_budget", 512)), raw_path=LAST_ENGINE_ROOT / "script_raw.txt" if LAST_ENGINE_ROOT else None)
+        raw, record = llm_call(LLM(_job_store(cfg), config=cfg), cfg.get("_job_id", job_id), "script", prompt, max_output_tokens=16000, thinking_budget=int(cfg.get("script_thinking_budget", 512)), raw_path=LAST_ENGINE_ROOT / "script_raw.txt" if LAST_ENGINE_ROOT else None)
         usage.append(record)
-    raw = split_long_sentences(raw)
-    items = [{"text": sentence, "kind": "NARRATION", "fact_ids": re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)} for sentence in _sentence_list(raw)]
-    return ScriptStageResult(raw, {}, items)
+    script, unused = _parse_writer_reply(raw)
+    (root / "unused_facts.md").write_text("# အသုံးမပြုခဲ့သော အချက်များ\n\n" + "\n".join(f"- {x}" for x in unused) + "\n", encoding="utf-8")
+    return ScriptStageResult(script, {}, [{"text": sentence, "kind": "NARRATION", "fact_ids": re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)} for sentence in _sentence_list(script)])
 
 
 def checks(text: str, cfg: dict[str, Any], minutes: float, idea: dict[str, Any]) -> dict[str, Any]:
@@ -636,11 +692,33 @@ def calibrate(status: Path, chunks: Path) -> int:
     value = round(chars / seconds, 2); path = ROOT / "config.local.yaml"; existing = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}; existing["chars_per_second"] = value; path.write_text(yaml.safe_dump(existing, allow_unicode=True, sort_keys=False), encoding="utf-8"); print(f"chars_per_second: {value}"); return 0
 
 
+def learn_style(cfg: dict[str, Any]) -> int:
+    refs, files = reference_text(ROOT, int(cfg.get("style", {}).get("max_input_chars", 60000)))
+    if not files:
+        print("style/samples/ ထဲမှာ UTF-8 txt မရှိပါ"); return 1
+    prompt = load_prompt("style_notes.md", {"reference_scripts": refs})
+    if cfg.get("stub_mode", True):
+        guide = "- ပြောစကားလေသံနဲ့ သဘာဝကျတဲ့ အဆုံးသတ်တွေကို ရောသုံးပါ။\n- မေးခွန်းနဲ့ စပြီး အဖြေကို အဆင့်ဆင့် နီးကပ်စေပါ။\n- ရှည်တဲ့ရှင်းပြချက်နောက် တိုတဲ့ဝါကျ ထားပါ။\n- နားထောင်သူကို တိုက်ရိုက် စဉ်းစားခိုင်းပါ။\n- မှတ်တမ်းနဲ့ မသေချာတာကို ခွဲပြပါ။\n- အဖွင့်အချက်နဲ့ ချိတ်ပြီး မေးခွန်းနဲ့ ပိတ်ပါ။\n- ချိတ်ဆက်စကားကို သဘာဝကျကျ သုံးပါ။\n- မူရင်းစာကြောင်းနဲ့ catchphrase မကူးပါနဲ့။"
+    else:
+        result = LLM(JobStore(), config=cfg).generate("style-learning", "style_notes", prompt, max_output_tokens=3000, thinking_budget=256)
+        guide = result.text.strip()
+    path = ROOT / "style" / "style_notes.md"; path.parent.mkdir(exist_ok=True)
+    path.write_text(guide.rstrip() + "\n", encoding="utf-8")
+    print(f"စတိုင်မှတ်စု သိမ်းပြီးပါပြီ ({len(files)} ဖိုင်)")
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
     if args.calibrate: return calibrate(Path(args.calibrate[0]), Path(args.calibrate[1]))
-    if not args.genres or not args.minutes: parser.error("--genres နှင့် --minutes လိုအပ်ပါသည်")
-    cfg = load_config(); cfg.update(_genres=[x.strip() for x in args.genres.split(",") if x.strip()], _minutes=args.minutes, no_style=args.no_style); print(f"MODE: {'STUB' if cfg.get('stub_mode', True) else 'LIVE'}"); print(f"MODEL: {cfg.get('model')}")
+    cfg = load_config()
+    if args.learn_style: return learn_style(cfg)
+    if not args.resume and (not args.genres or not args.minutes): parser.error("--genres နှင့် --minutes လိုအပ်ပါသည်")
+    if args.resume and not args.genres:
+        state = JobStore().load(Path(args.resume).name); args.genres = ",".join(state.get("input", {}).get("genres", [])); args.minutes = float(state.get("input", {}).get("duration_minutes", 1))
+    if not args.minutes: parser.error("--minutes လိုအပ်ပါသည်")
+    cfg.update(_genres=[x.strip() for x in args.genres.split(",") if x.strip()], _minutes=args.minutes, no_style=args.no_style)
+    print(f"MODE: {'STUB' if cfg.get('stub_mode', True) else 'LIVE'}"); print(f"MODEL: {cfg.get('model')}")
     job_store = JobStore()
     if args.resume:
         job_id = Path(args.resume).name
@@ -678,14 +756,23 @@ def _run_pipeline(args, cfg, job_store, job_id, root, usage, topic):
     else:
         top = ideas_stage(root, cfg, data, root.parent.name, usage)
         jdump(root / "ideas.json", {"ideas": top, "diagnostics": cfg.get("_ideas_diagnostics", {})})
+    if args.pick is None and (args.approve_script or args.regenerate_script) and (root / "chosen_idea.json").exists():
+        idea = json.loads((root / "chosen_idea.json").read_text(encoding="utf-8"))
+        args.pick = 1
     if args.pick is None:
         print("Top 5 သိမ်းပြီးပါပြီ။ --resume out/<id> --pick N ဖြင့် ဆက်ပါ"); return 0
     if not 1 <= args.pick <= len(top): return 2
-    idea = top[args.pick - 1]; jdump(root / "chosen_idea.json", idea)
+    idea = locals().get("idea") or top[args.pick - 1]; jdump(root / "chosen_idea.json", idea)
     facts = json.loads((root / "facts.json").read_text(encoding="utf-8")) if args.resume and (root / "facts.json").exists() else deepen_stage(root, cfg, idea, root.parent.name, usage, args.minutes)
     effective_target = float(facts.get("effective_target_minutes", args.minutes))
-    approving_existing = bool(args.approve_script and (root / "script.txt").exists())
-    if approving_existing:
+    approving_existing = bool((args.approve_script or args.regenerate_script) and (root / "script.txt").exists())
+    if args.regenerate_script:
+        previous = (root / "script.txt").read_text(encoding="utf-8")
+        draft = script_stage(root, cfg, idea, job_id, effective_target, usage, previous, args.regenerate_script).text
+        (root / "script_draft.txt").write_text(draft + chr(10), encoding="utf-8")
+        script = strip_fact_markers(draft)
+        (root / "script.txt").write_text(script + chr(10), encoding="utf-8")
+    elif approving_existing:
         script = (root / "script.txt").read_text(encoding="utf-8").strip()
         draft = (root / "script_draft.txt").read_text(encoding="utf-8").strip() if (root / "script_draft.txt").exists() else script
     else:

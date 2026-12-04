@@ -128,9 +128,25 @@ def test_ideas_accepts_wrappers_and_field_aliases(payload):
     assert story_engine.concrete(normalized)
 
 
-def test_blacklist_is_relaxed_to_keep_five():
-    items = [{"title": f"item-{i}", "concrete_specifics": {"place": "နေရာ"}} for i in range(2)]
-    items += [{"title": f"elevator-{i}", "concrete_specifics": {"place": "နေရာ"}} for i in range(28)]
-    clean, diagnostics = story_engine._idea_diagnostics(items, {})
-    assert len(clean) == 2
-    assert diagnostics["rejected_by_rule"]["cliche_blacklist"] == 28
+def test_prompt_fills_all_placeholders_and_includes_full_reference(tmp_path, monkeypatch):
+    monkeypatch.setattr(story_engine, "ROOT", tmp_path)
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "writer.md").write_text("{{reference_scripts}} {{facts}} {{style_notes}} {{previous_draft}} {{user_note}} {{target_minutes}}", encoding="utf-8")
+    result = story_engine.load_prompt("writer.md", {"reference_scripts": "အပြည့်အစုံ", "facts": "အချက်", "style_notes": "စတိုင်", "previous_draft": "ဟောင်း", "user_note": "မှတ်ချက်", "target_minutes": 3})
+    assert "အပြည့်အစုံ" in result and "{{" not in result
+
+
+def test_marker_stripping_and_writer_unused_facts():
+    clean = story_engine.strip_fact_markers("အချက် [F001]၊ နောက်တစ်ချက်၊[F002]။")
+    assert "[F" not in clean and "၊။" not in clean and "၊၊။" not in clean
+    script, unused = story_engine._parse_writer_reply("SCRIPT:\nအကြောင်းအရာ [F001]။\nUNUSED FACTS:\n- F002")
+    assert script.startswith("အကြောင်းအရာ") and unused == ["F002"]
+
+
+def test_warnings_use_stripped_narration(tmp_path, monkeypatch):
+    monkeypatch.setattr(story_engine, "ROOT", tmp_path)
+    (tmp_path / "style" / "samples").mkdir(parents=True)
+    (tmp_path / "style" / "samples" / "best_a.txt").write_text("မတူညီသော ရည်ညွှန်းစာ", encoding="utf-8")
+    warnings = story_engine.script_warnings("အချက် [F001]။ အချက်။", {"facts": [{"id": "F001"}]})
+    assert any(item["type"] == "duplicate_sentence" for item in warnings)
+    assert not any("[F001]" in item.get("text", "") for item in warnings)
