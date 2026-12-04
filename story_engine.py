@@ -24,6 +24,7 @@ from app.jobs import JobStore
 from app.llm import LLM
 from app.settings import ROOT, settings
 from app.stages import research
+from app.upload_reader import analyze_uploads
 from style_tools import load_style, style_stats
 
 BLACKLIST = ["elevator", "whisper behind you", "haunted doll", "mirror ghost", *research.EXCLUDED_STORIES]
@@ -717,7 +718,7 @@ def learn_style(cfg: dict[str, Any]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--analyze-uploads", action="store_true"); parser.add_argument("--reanalyze", action="store_true"); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
     if args.calibrate: return calibrate(Path(args.calibrate[0]), Path(args.calibrate[1]))
     cfg = load_config()
     if args.learn_style: return learn_style(cfg)
@@ -745,6 +746,9 @@ def main() -> int:
     topic = None if args.topic.lower() == "auto" else args.topic
     cfg["_job_id"] = job_id
     cfg["_job_store"] = job_store
+    if args.analyze_uploads:
+        analyze_uploads(root, cfg, job_id, reanalyze=args.reanalyze)
+        return 0
     print("1/7 research")
     try:
         return _run_pipeline(args, cfg, job_store, job_id, root, usage, topic)

@@ -22,6 +22,9 @@ research:
   max_candidates: 3
   max_key_facts: 3
   summary_max_chars: 400
+  pdf_max_pages: 120
+  digest_char_budget: 400000
+  notes_per_minute: 5
 paths:
   jobs: jobs
 cost_per_million_input_tokens: 0.30
