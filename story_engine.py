@@ -521,17 +521,18 @@ def _prompt_values(root: Path, facts: dict[str, Any], previous_draft: str = "", 
     return {"reference_scripts": refs, "facts": json.dumps(facts, ensure_ascii=False, indent=2), "style_notes": style_path.read_text(encoding="utf-8") if style_path.exists() else "", "previous_draft": previous_draft, "user_note": user_note, "target_minutes": minutes}
 
 
-def _parse_writer_reply(raw: str) -> tuple[str, list[str]]:
-    script = raw.strip()
-    unused: list[str] = []
-    match = re.search(r"(?:UNUSED FACTS|အသုံးမပြုခဲ့သော fact)\s*:\s*(.*)$", script, re.I | re.S)
-    if match:
-        section = match.group(1)
-        unused = re.findall(r"\bF\d{3}\b", section)
-        script = script[:match.start()].rstrip()
-    script = re.sub(r"^\s*(?:SCRIPT|ဇာတ်ညွှန်း)\s*:\s*", "", script, flags=re.I)
-    script = re.sub(r"^\s*STYLE NOTES:.*?(?=SCRIPT:|ဇာတ်ညွှန်း\s*:)", "", script, flags=re.I | re.S)
-    return script.strip(), unused
+def _parse_writer_reply(raw: str) -> tuple[str, str, str, list[str]]:
+    headings = list(re.finditer(r"(?im)^\s*(BULLETS|SCRIPT|UNUSED)\s*:?\s*$", raw))
+    found = {match.group(1).upper() for match in headings}
+    missing = [name for name in ("BULLETS", "SCRIPT", "UNUSED") if name not in found]
+    sections: dict[str, str] = {}
+    for index, match in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(raw)
+        sections[match.group(1).upper()] = raw[match.end():end].strip()
+    script = sections.get("SCRIPT", "")
+    bullets = sections.get("BULLETS", "")
+    unused = sections.get("UNUSED", "")
+    return script, bullets, unused, missing
 
 
 def _sentence_list(text: str) -> list[str]:
@@ -627,9 +628,16 @@ def script_stage(root: Path, cfg: dict[str, Any], idea: dict[str, Any], job_id: 
     else:
         raw, record = llm_call(LLM(_job_store(cfg), config=cfg), cfg.get("_job_id", job_id), "script", prompt, max_output_tokens=16000, thinking_budget=int(cfg.get("script_thinking_budget", 512)), raw_path=LAST_ENGINE_ROOT / "script_raw.txt" if LAST_ENGINE_ROOT else None)
         usage.append(record)
-    script, unused = _parse_writer_reply(raw)
-    (root / "unused_facts.md").write_text("# အသုံးမပြုခဲ့သော အချက်များ\n\n" + "\n".join(f"- {x}" for x in unused) + "\n", encoding="utf-8")
-    return ScriptStageResult(script, {}, [{"text": sentence, "kind": "NARRATION", "fact_ids": re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)} for sentence in _sentence_list(script)])
+    script, bullets, unused, missing = _parse_writer_reply(raw)
+    if missing:
+        (root / "script_raw.txt").write_text(raw, encoding="utf-8")
+        print("WARNING: writer reply missing headings: " + ", ".join(missing), flush=True)
+        if "SCRIPT" in missing:
+            script = raw.strip()
+    (ROOT / "style").mkdir(exist_ok=True)
+    (ROOT / "style" / "style_bullets_last.md").write_text(bullets + "\n", encoding="utf-8")
+    (root / "unused_facts.md").write_text(unused + "\n", encoding="utf-8")
+    return ScriptStageResult(script.strip(), {}, [{"text": sentence, "kind": "NARRATION", "fact_ids": re.findall(r"\[F[0-9A-Za-z_-]+\]", sentence)} for sentence in _sentence_list(script)])
 
 
 def checks(text: str, cfg: dict[str, Any], minutes: float, idea: dict[str, Any]) -> dict[str, Any]:

@@ -139,8 +139,13 @@ def test_prompt_fills_all_placeholders_and_includes_full_reference(tmp_path, mon
 def test_marker_stripping_and_writer_unused_facts():
     clean = story_engine.strip_fact_markers("အချက် [F001]၊ နောက်တစ်ချက်၊[F002]။")
     assert "[F" not in clean and "၊။" not in clean and "၊၊။" not in clean
-    script, unused = story_engine._parse_writer_reply("SCRIPT:\nအကြောင်းအရာ [F001]။\nUNUSED FACTS:\n- F002")
-    assert script.startswith("အကြောင်းအရာ") and unused == ["F002"]
+    script, bullets, unused, missing = story_engine._parse_writer_reply("BULLETS:\n- လေသံ\nSCRIPT:\nအကြောင်းအရာ [F001]။\nUNUSED:\n- F002")
+    assert script.startswith("အကြောင်းအရာ") and "လေသံ" in bullets and "F002" in unused and not missing
+
+
+def test_writer_heading_parser_reports_missing_heading():
+    script, bullets, unused, missing = story_engine._parse_writer_reply("SCRIPT:\nဇာတ်လမ်း")
+    assert script == "ဇာတ်လမ်း" and bullets == "" and unused == "" and missing == ["BULLETS", "UNUSED"]
 
 
 def test_warnings_use_stripped_narration(tmp_path, monkeypatch):
