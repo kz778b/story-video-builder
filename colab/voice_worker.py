@@ -87,7 +87,7 @@ def run_job(job_dir: str | Path, synthesize_chunk: SynthesizeChunk, *, model_dir
     chunks_data = _read_json(job_dir / "chunks.json")
     source_chunks = chunks_data.get("chunks", [])
     voice = str(chunks_data.get("voice", "shoon"))
-    chunks = [{"id": str(item.get("id") or f"{index:03d}"), "text": str(item.get("text", ""))} for index, item in enumerate(source_chunks, 1)]
+    chunks = [{"id": str(item.get("id") or f"{index:03d}"), "sentence_id": str(item.get("sentence_id") or item.get("id") or f"s{index:03d}"), "text": str(item.get("text", ""))} for index, item in enumerate(source_chunks, 1)]
     known_ids = {item["id"] for item in chunks}
     regen_path = job_dir / "regen.json"
     regen = _read_json(regen_path)
@@ -132,10 +132,17 @@ def run_job(job_dir: str | Path, synthesize_chunk: SynthesizeChunk, *, model_dir
                 mp3_path = audio_dir / f"{chunk_id}_take{take:02d}.mp3"
                 _write_wav(wav_path, samples, sample_rate)
                 _encode_mp3(wav_path, mp3_path)
-            entry = {"id": chunk_id, "text": chunk["text"], "duration_seconds": round(len(samples) / sample_rate, 3), "seed": seed, "take": take, "file": str(mp3_path.relative_to(job_dir)), "state": "completed"}
+            entry = {"id": chunk_id, "sentence_id": chunk.get("sentence_id", chunk_id), "text": chunk["text"], "duration_seconds": round(len(samples) / sample_rate, 3), "seed": seed, "take": take, "file": str(mp3_path.relative_to(job_dir)), "state": "completed"}
             status_chunks = [item for item in status_chunks if item.get("id") != chunk_id] + [entry]
             _status(job_dir, "running", sorted(status_chunks, key=lambda item: item["id"]), setup_seconds, time.monotonic() - generation_started)
         status_chunks = sorted(status_chunks, key=lambda item: item["id"])
+        cursor = 0.0
+        for index, item in enumerate(status_chunks):
+            item["start_seconds"] = round(cursor, 3)
+            cursor += float(item.get("duration_seconds", 0))
+            item["pause_after_seconds"] = 0.2 if index < len(status_chunks) - 1 else 0.0
+            cursor += item["pause_after_seconds"]
+            item["end_seconds"] = round(cursor - item["pause_after_seconds"], 3)
         with tempfile.TemporaryDirectory(dir=audio_dir) as temporary:
             wav_parts = []
             pause = np.zeros(int(sample_rate * 0.2), dtype=np.float32)

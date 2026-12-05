@@ -24,6 +24,9 @@ Every run is a job under `jobs/<id>/`. Each completed stage saves both `<stage>.
 - The research stage uses a plain-text grounded search call followed by an ungrounded JSON conversion call. Empty model responses are errors, and every call logs finish reason, thought tokens, source count, and error type.
 - Job creation is asynchronous; the API returns immediately, progress is persisted in `job.json`, and `/api/jobs/{id}/cancel` requests cancellation.
 - Do not start the web server automatically; the user runs Uvicorn manually.
+- Scene planning and Flow import are offline/manual: `story_engine.py --resume out/<id> --plan-scenes` writes self-contained prompts under `engine/scenes/`; never call an image-generation API. Imported files are copied, never deleted.
+- Scene prompts must not mention aspect ratio and must end with `no text, no letters, no numbers, no watermark`; Burmese overlay text is rendered later.
+- Voice chunks are sentence-keyed (`s001`, `s002`, ...) and Colab `status.json` records measured duration plus start/end and pause metadata.
 
 ## Unicode
 

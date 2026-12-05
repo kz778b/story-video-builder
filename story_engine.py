@@ -713,16 +713,10 @@ def outputs(root: Path, text: str, minutes: float, cfg: dict[str, Any]) -> dict[
     with (root / "scenes.csv").open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["scene", "image_prompt", "motion_prompt", "narration"]); writer.writeheader(); writer.writerows(rows)
     voice = root / "voice_job"; voice.mkdir(exist_ok=True)
-    chunks = []; current = ""
-    for sentence in sentences:
-        pieces = [sentence]
-        if len(sentence) > 180:
-            pieces = [p.strip() for p in re.split(r"(?<=၊)", sentence) if p.strip()]
-        for piece in pieces:
-            if current and len(current) + len(piece) + 1 > 180: chunks.append(current); current = ""
-            current = (current + " " + piece).strip()
-    if current: chunks.append(current)
-    jdump(voice / "chunks.json", {"job_id": root.parent.name, "chunks": [{"id": f"{i:03d}", "text": x} for i, x in enumerate(chunks, 1)]})
+    chunks = []
+    for index, sentence in enumerate(sentences, 1):
+        chunks.append({"id": f"s{index:03d}", "sentence_id": f"s{index:03d}", "text": sentence})
+    jdump(voice / "chunks.json", {"job_id": root.parent.name, "chunks": chunks})
     jdump(voice / "request.json", {"job_id": root.parent.name, "minutes": minutes, "created_at": datetime.now().isoformat()})
     return {"image_count": len(rows), "chunk_count": len(chunks)}
 
@@ -750,10 +744,27 @@ def learn_style(cfg: dict[str, Any]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--analyze-uploads", action="store_true"); parser.add_argument("--reanalyze", action="store_true"); parser.add_argument("--write-script", action="store_true"); parser.add_argument("--regenerate-chapter", nargs=2, metavar=("N", "NOTE")); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--analyze-uploads", action="store_true"); parser.add_argument("--reanalyze", action="store_true"); parser.add_argument("--write-script", action="store_true"); parser.add_argument("--regenerate-chapter", nargs=2, metavar=("N", "NOTE")); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); parser.add_argument("--plan-scenes", action="store_true"); parser.add_argument("--redo-beats"); parser.add_argument("--import-images", metavar="FOLDER"); parser.add_argument("--preview-overlay", action="store_true"); args = parser.parse_args()
     if args.calibrate: return calibrate(Path(args.calibrate[0]), Path(args.calibrate[1]))
     cfg = load_config()
     if args.learn_style: return learn_style(cfg)
+    media_only = args.plan_scenes or args.redo_beats or args.import_images or args.preview_overlay
+    if media_only and args.resume:
+        media_root = (ROOT / args.resume / "engine") if not Path(args.resume).is_absolute() else Path(args.resume) / "engine"
+        if not media_root.exists(): media_root = Path(args.resume)
+        from scene_planner import plan, redo_beats, import_images
+        if args.plan_scenes:
+            result = plan(media_root, cfg)
+            print(f"Scene plan written: {len(result['beats'])} beats")
+        if args.redo_beats:
+            numbers=[int(x) for x in re.split(r"[, ]+", args.redo_beats) if x]
+            print(f"Redo prompts written: {redo_beats(media_root, numbers)}")
+        if args.import_images:
+            print(json.dumps(import_images(media_root, Path(args.import_images)), ensure_ascii=False))
+        if args.preview_overlay:
+            from overlay import preview_overlay
+            result=preview_overlay(media_root / "scenes"); print(f"Overlay method: {result['method']} ({'reliable' if result['reliable'] else 'unavailable'})")
+        return 0
     if not args.resume and (not args.genres or not args.minutes): parser.error("--genres နှင့် --minutes လိုအပ်ပါသည်")
     if args.resume and not args.genres:
         state = JobStore().load(Path(args.resume).name); args.genres = ",".join(state.get("input", {}).get("genres", [])); args.minutes = float(state.get("input", {}).get("duration_minutes", 1))

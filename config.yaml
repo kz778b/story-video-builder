@@ -29,6 +29,15 @@ paths:
   jobs: jobs
 cost_per_million_input_tokens: 0.30
 cost_per_million_output_tokens: 2.50
-style:
-  stats_tolerance: 0.35
-  max_input_chars: 60000
+scenes:
+  target_seconds: 4
+  min_seconds: 3
+  max_seconds: 6
+  mode: explainer
+chars_per_second: 12.0
+overlay:
+  size: 48
+  safe_margin: 48
+  outline_width: 3
+  fade_in_seconds: 0.15
+  fade_out_seconds: 0.20
