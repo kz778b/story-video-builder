@@ -27,6 +27,7 @@ Every run is a job under `jobs/<id>/`. Each completed stage saves both `<stage>.
 - Scene planning and Flow import are offline/manual: `story_engine.py --resume out/<id> --plan-scenes` writes self-contained prompts under `engine/scenes/`; never call an image-generation API. Imported files are copied, never deleted.
 - Scene prompts must not mention aspect ratio and must end with `no text, no letters, no numbers, no watermark`; Burmese overlay text is rendered later.
 - Voice chunks are sentence-keyed (`s001`, `s002`, ...) and Colab `status.json` records measured duration plus start/end and pause metadata.
+- The local browser UI exposes job script editing, scene planning, Flow prompt artifacts, image import, contact sheets, overlay previews, and video assembly through `/api/jobs/{id}/...`. Media operations reuse `scene_planner.py` and `overlay.py`; image folders are copied into the job and never deleted. Assembly uses imported beat images, measured voice timing when available, fallback beat estimates, ffmpeg, and Burmese overlays.
 
 ## Unicode
 

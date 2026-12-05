@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import json
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -7,8 +9,11 @@ from fastapi.staticfiles import StaticFiles
 
 from .jobs import JobStore
 from .llm import sanitize_error
+from .media import import_from, media_root, plan_scenes, preview, read_artifact, redo, scene_summary, ensure_script
+from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
+from .settings import settings
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
@@ -86,7 +91,88 @@ def get_stage(job_id: str, stage: str) -> dict:
         state = store.load(job_id); result = None
         try: result = store.stage_result(job_id, stage)
         except FileNotFoundError: pass
+        if stage == "script" and result:
+            result = {**result, "data": {**result.get("data", {}), "text": result.get("data", {}).get("narration", "")}}
         return {"status": state["stages"][stage], "result": result}
+    except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
+
+@app.get("/api/jobs/{job_id}/script")
+def get_script(job_id: str) -> dict:
+    try:
+        folder = store.path(job_id)
+        candidates = [folder / "script.txt", folder / "engine" / "script.txt"]
+        path = next((p for p in candidates if p.exists()), None)
+        if not path:
+            result = store.stage_result(job_id, "script")
+            text = result.get("data", {}).get("narration", "")
+            path = candidates[0]
+        else:
+            text = path.read_text(encoding="utf-8")
+        return {"text": text, "path": str(path.relative_to(folder))}
+    except FileNotFoundError as exc: raise HTTPException(404, "Script not found") from exc
+
+@app.put("/api/jobs/{job_id}/script")
+def save_script(job_id: str, payload: dict[str, Any]) -> dict:
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip(): raise HTTPException(422, "Script text is required")
+    try:
+        folder = store.path(job_id)
+        path = folder / "script.txt"
+        path.write_text(text.rstrip() + "\n", encoding="utf-8")
+        try:
+            result = store.stage_result(job_id, "script")
+            result["data"]["narration"] = text.rstrip()
+            store.save_stage(store.load(job_id), "script", result)
+        except FileNotFoundError: pass
+        return {"saved": True, "text": text.rstrip()}
+    except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
+
+@app.get("/api/jobs/{job_id}/scenes")
+def get_scenes(job_id: str) -> dict:
+    try: return scene_summary(media_root(store.path(job_id)))
+    except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
+
+@app.post("/api/jobs/{job_id}/scenes/plan")
+def run_scene_plan(job_id: str) -> dict:
+    try:
+        folder = store.path(job_id); root = media_root(folder)
+        script = get_script(job_id)["text"]
+        ensure_script(root, script)
+        return {"planned": True, **scene_summary(root), "result": plan_scenes(root, settings())}
+    except FileNotFoundError as exc: raise HTTPException(404, str(exc)) from exc
+    except Exception as exc: raise HTTPException(409, f"Scene planning failed: {type(exc).__name__}: {exc}") from exc
+
+@app.post("/api/jobs/{job_id}/scenes/redo")
+def redo_scene_prompts(job_id: str, payload: dict[str, Any]) -> dict:
+    try:
+        numbers = [int(x) for x in payload.get("beats", [])]
+        return redo(media_root(store.path(job_id)), numbers)
+    except FileNotFoundError as exc: raise HTTPException(404, str(exc)) from exc
+
+@app.post("/api/jobs/{job_id}/images/import")
+def import_job_images(job_id: str, payload: dict[str, Any]) -> dict:
+    try: return import_from(media_root(store.path(job_id)), str(payload.get("folder", "")))
+    except FileNotFoundError as exc: raise HTTPException(404, str(exc)) from exc
+    except Exception as exc: raise HTTPException(409, str(exc)) from exc
+
+@app.post("/api/jobs/{job_id}/overlay/preview")
+def preview_job_overlay(job_id: str) -> dict:
+    try: return preview(media_root(store.path(job_id)), settings())
+    except FileNotFoundError as exc: raise HTTPException(404, str(exc)) from exc
+
+@app.post("/api/jobs/{job_id}/assemble")
+def assemble_job(job_id: str) -> dict:
+    try:
+        result = assemble_video(media_root(store.path(job_id)))
+        return result
+    except FileNotFoundError as exc: raise HTTPException(404, str(exc)) from exc
+
+@app.get("/api/jobs/{job_id}/artifact/{artifact:path}")
+def get_artifact(job_id: str, artifact: str):
+    try:
+        folder = store.path(job_id); root = media_root(folder); path = (root / artifact).resolve()
+        if root.resolve() not in path.parents or not path.is_file(): raise HTTPException(404, "Artifact not found")
+        return FileResponse(path)
     except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
 
 @app.post("/api/jobs/{job_id}/cancel")
