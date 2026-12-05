@@ -32,12 +32,16 @@ class LLMResult:
 
 class Provider(Protocol):
     def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]: ...
+    def generate_vision(self, prompt: str, images: list[tuple[str, bytes]], **kwargs: Any) -> dict[str, Any]: ...
 
 class StubProvider:
     def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
         return {"text": "Stub response; no external model call was made.", "input_tokens": 0,
                 "output_tokens": 0, "finish_reason": "STOP", "thoughts_tokens": 0,
                 "sources": [], "grounding_used": False}
+
+    def generate_vision(self, prompt: str, images: list[tuple[str, bytes]], **kwargs: Any) -> dict[str, Any]:
+        return {"text": "A consistent simple stickman character with a round head, expressive eyes and mouth, thin dark outlines, a compact body, and clean articulated limbs. The character uses restrained flat colours with minimal shading and clear readable gestures. Keep proportions and line weight consistent across scenes; preserve the same face, body construction, and accessories whenever the character appears in every scene and pose.", "input_tokens": 0, "output_tokens": 0, "finish_reason": "STOP", "thoughts_tokens": 0, "sources": [], "grounding_used": False}
 
 class GeminiProvider:
     def __init__(self, model: str, api_key: str, timeout_seconds: float):
@@ -109,6 +113,21 @@ class GeminiProvider:
                 "prompt_feedback": str(feedback) if feedback else None, "sources": sources,
                 "grounding_used": bool(sources)}
 
+    def generate_vision(self, prompt: str, images: list[tuple[str, bytes]], **kwargs: Any) -> dict[str, Any]:
+        from google.genai import types
+        contents: list[Any] = [prompt]
+        contents.extend(types.Part.from_bytes(data=data, mime_type=mime) for mime, data in images)
+        client = self._client(kwargs.get("timeout_seconds"))
+        try:
+            response = client.models.generate_content(model=self.model, contents=contents, config=types.GenerateContentConfig(maxOutputTokens=kwargs.get("max_output_tokens", 1000)))
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close): close()
+        input_tokens, output_tokens, thoughts_tokens = self._usage(response)
+        candidates = getattr(response, "candidates", None) or []
+        finish = getattr(candidates[0], "finish_reason", None) if candidates else None
+        return {"text": getattr(response, "text", "") or "", "input_tokens": input_tokens, "output_tokens": output_tokens, "thoughts_tokens": thoughts_tokens, "finish_reason": str(finish) if finish is not None else None, "sources": [], "grounding_used": False}
+
     def generate_with_grounding(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
         try:
             result = self.generate(prompt, grounded=True, **kwargs)
@@ -135,6 +154,15 @@ class LLM:
     def __init__(self, store: JobStore, config: dict[str, Any] | None = None, provider: Provider | None = None):
         self.store, self.config = store, config or settings()
         self.provider = provider or provider_from_config(self.config)
+
+    def generate_vision(self, job_id: str, stage: str, prompt: str, images: list[tuple[str, bytes]], *, max_output_tokens: int = 1000) -> LLMResult:
+        started = time.monotonic()
+        payload = self.provider.generate_vision(prompt, images, max_output_tokens=max_output_tokens)
+        if not payload.get("text"):
+            raise RuntimeError("EmptyResponse: vision provider returned no text")
+        result = LLMResult(payload["text"], payload.get("input_tokens", 0), payload.get("output_tokens", 0), 1, self.config.get("provider", "stub") if not isinstance(self.provider, StubProvider) else "stub", self.config.get("model", "stub") if not isinstance(self.provider, StubProvider) else "stub", [], False, None, payload.get("finish_reason"), payload.get("thoughts_tokens", 0))
+        self._safe_log(job_id, stage, result, started)
+        return result
 
     def _log(self, job_id: str, stage: str, result: LLMResult, started: float) -> None:
         input_rate = float(self.config.get("cost_per_million_input_tokens", 0))

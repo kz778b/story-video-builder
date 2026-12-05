@@ -744,17 +744,26 @@ def learn_style(cfg: dict[str, Any]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--analyze-uploads", action="store_true"); parser.add_argument("--reanalyze", action="store_true"); parser.add_argument("--write-script", action="store_true"); parser.add_argument("--regenerate-chapter", nargs=2, metavar=("N", "NOTE")); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); parser.add_argument("--plan-scenes", action="store_true"); parser.add_argument("--redo-beats"); parser.add_argument("--import-images", metavar="FOLDER"); parser.add_argument("--preview-overlay", action="store_true"); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("--genres"); parser.add_argument("--minutes", type=float); parser.add_argument("--topic", default="auto"); parser.add_argument("--scouts", type=int, default=3); parser.add_argument("--pick", type=int); parser.add_argument("--resume"); parser.add_argument("--analyze-uploads", action="store_true"); parser.add_argument("--reanalyze", action="store_true"); parser.add_argument("--write-script", action="store_true"); parser.add_argument("--regenerate-chapter", nargs=2, metavar=("N", "NOTE")); parser.add_argument("--no-style", action="store_true"); parser.add_argument("--force", action="store_true"); parser.add_argument("--approve-script", action="store_true"); parser.add_argument("--regenerate-script", metavar="NOTE"); parser.add_argument("--learn-style", action="store_true"); parser.add_argument("--calibrate", nargs=2, metavar=("STATUS", "CHUNKS")); parser.add_argument("--plan-scenes", action="store_true"); parser.add_argument("--character-sheet", action="store_true"); parser.add_argument("--redo-character", action="store_true"); parser.add_argument("--redo-beats"); parser.add_argument("--import-images", metavar="FOLDER"); parser.add_argument("--preview-overlay", action="store_true"); args = parser.parse_args()
     if args.calibrate: return calibrate(Path(args.calibrate[0]), Path(args.calibrate[1]))
     cfg = load_config()
     if args.learn_style: return learn_style(cfg)
-    media_only = args.plan_scenes or args.redo_beats or args.import_images or args.preview_overlay
+    media_only = args.plan_scenes or args.character_sheet or args.redo_beats or args.import_images or args.preview_overlay
+    if args.character_sheet and not args.resume:
+        from scene_planner import character_sheet
+        cfg["root"] = ROOT
+        print(character_sheet(ROOT / "out", cfg, redo=args.redo_character))
+        if not (args.plan_scenes or args.redo_beats or args.import_images or args.preview_overlay):
+            return 0
     if media_only and args.resume:
         media_root = (ROOT / args.resume / "engine") if not Path(args.resume).is_absolute() else Path(args.resume) / "engine"
         if not media_root.exists(): media_root = Path(args.resume)
-        from scene_planner import plan, redo_beats, import_images
+        from scene_planner import plan, redo_beats, import_images, character_sheet
+        if args.character_sheet:
+            cfg["root"] = ROOT
+            print(character_sheet(media_root, cfg, redo=args.redo_character))
         if args.plan_scenes:
-            result = plan(media_root, cfg)
+            result = plan(media_root, cfg, redo_character=args.redo_character)
             print(f"Scene plan written: {len(result['beats'])} beats")
         if args.redo_beats:
             numbers=[int(x) for x in re.split(r"[, ]+", args.redo_beats) if x]

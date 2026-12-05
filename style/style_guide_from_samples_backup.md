@@ -1,0 +1,7 @@
+Wire a style guide into the script writer. Be economical touch only the files you must, no refactors, no live Gemini calls (tell me the exact command for any live run), do not start any server.
+
+I wrote stylestyle_guide.md myself in Burmese. Do NOT regenerate it and do NOT call Gemini to create a style guide. Samples are in stylesamples and must stay out of git.
+
+1. In make_story.py and in the web app's script stage, load stylestyle_guide.md if present and include it in the writer prompt with these rules write an ORIGINAL story from the chosen topic and sources; imitate only voice, pacing and structure; never reuse sentences, plots, names or catchphrases from stylesamples; natural spoken Burmese for narration; a hook in the first sentences; no moral lecture; mark what is documented, folklore, or invented.
+2. Local self-check after generation, no LLM compute average and median sentence length (split on ။), share of sentences of 40 characters or fewer, and ၊ per sentence. Compare with config.yaml values under script_style (avg_sentence_chars 99, median 80, short_share 0.22, comma_per_sentence 0.14, tolerance 25 percent). Also check overlap against every file in stylesamples remove spaces and flag any run of 25 or more identical consecutive characters. If the stats are outside tolerance or any overlap is found, make at most 2 rewrite requests that list exactly what to fix. Save the check result beside the script.
+3. Mocked-Gemini offline tests, run the tests, commit, and give me the exact commands in simple Burmese.

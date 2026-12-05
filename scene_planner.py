@@ -8,6 +8,32 @@ from typing import Any, Callable
 SCENE_TYPES = {"character_action", "body_diagram", "metaphor", "comparison_split", "timeline_steps", "stat_card", "map", "reveal"}
 NO_TEXT = "no text, no letters, no numbers, no watermark"
 
+
+def character_sheet(root: Path, config: dict[str, Any], *, redo: bool = False, llm: Any = None, job_id: str = "character-sheet") -> str:
+    path = Path(config.get("root", root.parent.parent)) / "style" / "character_sheet.md"
+    if path.exists() and not redo:
+        return path.read_text(encoding="utf-8").strip()
+    character_dir = path.parent / "character"
+    images = []
+    mime_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+    for image in sorted(character_dir.glob("*")):
+        if image.suffix.lower() in mime_map:
+            images.append((mime_map[image.suffix.lower()], image.read_bytes()))
+    if not images:
+        raise FileNotFoundError(f"No character reference images in {character_dir}")
+    if llm is None:
+        from app.jobs import JobStore
+        from app.llm import LLM
+        llm = LLM(JobStore(), config=config)
+    prompt = "Describe the stickman character shown in these reference images in English, 60 to 120 words. Include head, face, proportions, line thickness and colour, fills, accessories, and limb construction. Describe only visual continuity details."
+    text = llm.generate_vision(job_id, "character_sheet_vision", prompt, images).text.strip()
+    words = text.split()
+    if not 60 <= len(words) <= 120:
+        raise ValueError(f"Character sheet must contain 60-120 words, got {len(words)}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text + "\n", encoding="utf-8")
+    return text
+
 def clean_script(text: str) -> str:
     text = re.sub(r"\[[FN][0-9A-Za-z_-]+\]", "", text)
     return re.sub(r"\s+", " ", text).strip()
@@ -82,7 +108,10 @@ def plan(root: Path, config: dict[str, Any], generator: Callable[[str], str] | N
     sentences=sentence_records(script_path.read_text(encoding="utf-8"))
     cps=float(config.get("chars_per_second", 12.0)); mode=str(config.get("mode", "explainer"))
     style_root=Path(config.get("root", root.parent.parent)) / "style"
-    character=_read_or_generate(style_root / "character_sheet.md", redo_character, generator, "Describe this stickman reference image in precise English, 60 to 120 words. Include head, eyes, mouth, proportions, line thickness and colour, fills, accessories, and limb construction.")
+    if generator is None:
+        character = character_sheet(root, {**config, "root": style_root.parent}, redo=redo_character)
+    else:
+        character = _read_or_generate(style_root / "character_sheet.md", redo_character, generator, "Describe this stickman reference image in precise English, 60 to 120 words. Include head, eyes, mouth, proportions, line thickness and colour, fills, accessories, and limb construction.")
     default_style="Darker palette, long shadows, dim light, dramatic tension, still clean stickman style." if mode in {"mystery", "story"} else "Clean readable stickman explainer style, clear diagrams, historical visual cues, simple background, restrained palette and consistent line style."
     bible=_read_or_generate(root / "style_bible.md", redo_style, generator, f"Write a concise English style bible for a {mode} stickman video: background, line style, palette, lighting and recurring symbols.")
     if not bible.strip(): bible=default_style
