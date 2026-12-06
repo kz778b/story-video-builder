@@ -12,6 +12,10 @@ def test_create_job_and_get_status():
     response = client.post("/api/jobs", json={"genres": ["Folklore", "Adventure"], "duration_minutes": 4, "topic": "မင်္ဂလာပါ"})
     assert response.status_code == 202
     job = response.json()
+    script = client.get(f"/api/jobs/{job['id']}/script")
+    assert script.status_code == 200
+    assert set(script.json()) == {"text", "path", "exists"}
+    assert job["progress"] == {"current": 0, "total": 6, "message": "Queued"}
     import time
     for _ in range(100):
         job = client.get(f"/api/jobs/{job['id']}").json()

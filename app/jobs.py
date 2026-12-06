@@ -62,7 +62,7 @@ class JobStore:
             "id": job_id, "created_at": timestamp, "updated_at": timestamp,
             "input": inputs, "status": JobStatus.QUEUED.value, "current_stage": None,
             "approval": None, "error": None,
-            "progress": {"current": 0, "total": 0, "message": "queued"},
+            "progress": {"current": 0, "total": len(STAGES), "message": "Queued"},
             "cancel_requested": False,
             "stages": {stage: {"status": StageStatus.PENDING.value, "error": None} for stage in STAGES},
         }
@@ -107,10 +107,12 @@ class JobStore:
         with lock_for(job_id):
             state = self.load(job_id)
             state["cancel_requested"] = True
-            state["progress"] = {**state.get("progress", {}), "message": "cancel requested"}
+            progress = state.get("progress", {})
+            state["progress"] = {**progress, "message": "Cancellation requested"}
             if state.get("status") == "waiting_for_approval":
                 state["status"] = "failed"
                 state["error"] = "cancelled by user"
+                state["progress"] = {**state["progress"], "message": "Cancelled by user"}
             self.save(state)
             return state
 
