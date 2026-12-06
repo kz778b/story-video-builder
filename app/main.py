@@ -99,6 +99,41 @@ def get_stage(job_id: str, stage: str) -> dict:
         return {"status": state["stages"][stage], "result": result}
     except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
 
+@app.get("/api/jobs/{job_id}/ideas")
+def get_ideas(job_id: str) -> dict:
+    try:
+        result = store.stage_result(job_id, "ideas")
+    except FileNotFoundError:
+        try: store.path(job_id)
+        except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
+        return {"title": "", "genres": "", "ideas": [], "exists": False}
+    data = result.get("data", {}) if isinstance(result, dict) else {}
+    ideas = data.get("ideas", []) if isinstance(data, dict) else []
+    return {
+        "title": data.get("title", "") if isinstance(data, dict) else "",
+        "genres": data.get("genres", "") if isinstance(data, dict) else "",
+        "ideas": ideas if isinstance(ideas, list) else [],
+        "exists": True,
+    }
+
+@app.put("/api/jobs/{job_id}/ideas")
+def save_ideas(job_id: str, payload: dict[str, Any]) -> dict:
+    ideas = payload.get("ideas")
+    if not isinstance(ideas, list) or not all(isinstance(idea, str) and idea.strip() for idea in ideas):
+        raise HTTPException(422, "Ideas must be a non-empty list of text")
+    try:
+        state = store.load(job_id)
+        try:
+            result = store.stage_result(job_id, "ideas")
+        except FileNotFoundError:
+            result = {"stage": "ideas", "status": "completed", "summary": "", "data": {}}
+        data = result.setdefault("data", {})
+        data["ideas"] = [idea.strip() for idea in ideas]
+        if isinstance(payload.get("title"), str): data["title"] = payload["title"].strip()
+        store.save_stage(state, "ideas", result)
+        return {"saved": True, **get_ideas(job_id)}
+    except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
+
 @app.get("/api/jobs/{job_id}/script")
 def get_script(job_id: str) -> dict:
     try:
