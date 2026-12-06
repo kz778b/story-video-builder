@@ -43,15 +43,11 @@ function updateJobCard(card, job) {
   const rendered = document.createElement("div");
   rendered.innerHTML = renderJob(job);
   const freshCard = rendered.firstElementChild, manager = card.querySelector(":scope > .manager");
-  if (!freshCard.querySelector(":scope > .research")) card.querySelector(":scope > .research")?.remove();
-  [...freshCard.children].forEach(child => {
-    if (child.classList.contains("manager")) return;
-    const key = child.className.split(" ")[0] || child.tagName.toLowerCase();
-    const selector = child.className ? `:scope > .${CSS.escape(key)}` : `:scope > ${key}`;
-    const current = card.querySelector(selector);
-    if (current) current.remove();
-    card.insertBefore(child, manager);
-  });
+  const freshContent = [...freshCard.children].filter(child => !child.classList.contains("manager")).map(child => child.outerHTML).join("");
+  const currentContent = [...card.children].filter(child => !child.classList.contains("manager")).map(child => child.outerHTML).join("");
+  if (freshContent === currentContent) return;
+  [...card.children].filter(child => !child.classList.contains("manager")).forEach(child => child.remove());
+  [...freshCard.children].filter(child => !child.classList.contains("manager")).forEach(child => card.insertBefore(child, manager));
 }
 function syncJobs(jobs) {
   const wanted = new Set(jobs.map(job => job.id));
