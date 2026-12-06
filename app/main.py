@@ -103,19 +103,19 @@ def get_stage(job_id: str, stage: str) -> dict:
 def get_script(job_id: str) -> dict:
     try:
         folder = store.path(job_id)
-        candidates = [folder / "script.txt", folder / "engine" / "script.txt"]
-        path = next((candidate for candidate in candidates if candidate.is_file()), None)
-        if path:
-            text = path.read_text(encoding="utf-8")
-        else:
-            try:
-                result = store.stage_result(job_id, "script")
-            except FileNotFoundError:
-                return {"text": "", "path": None, "exists": False}
-            text = result.get("data", {}).get("narration", "")
-        return {"text": text, "path": str(path.relative_to(folder)) if path else None, "exists": path is not None}
     except FileNotFoundError as exc:
         raise HTTPException(404, "Job not found") from exc
+    candidates = [folder / "script.txt", folder / "engine" / "script.txt"]
+    path = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if path:
+        text = path.read_text(encoding="utf-8")
+        return {"text": text, "path": str(path.relative_to(folder)), "exists": True}
+    try:
+        result = store.stage_result(job_id, "script")
+    except FileNotFoundError:
+        return {"text": "", "path": None, "exists": False}
+    data = result.get("data", {})
+    return {"text": data.get("narration", ""), "path": None, "exists": "narration" in data}
 
 @app.put("/api/jobs/{job_id}/script")
 def save_script(job_id: str, payload: dict[str, Any]) -> dict:

@@ -39,12 +39,42 @@ async function loadManager(card) {
     manager.dataset.loading = "false";
   }
 }
+function updateJobCard(card, job) {
+  const rendered = document.createElement("div");
+  rendered.innerHTML = renderJob(job);
+  const freshCard = rendered.firstElementChild, manager = card.querySelector(":scope > .manager");
+  if (!freshCard.querySelector(":scope > .research")) card.querySelector(":scope > .research")?.remove();
+  [...freshCard.children].forEach(child => {
+    if (child.classList.contains("manager")) return;
+    const key = child.className.split(" ")[0] || child.tagName.toLowerCase();
+    const selector = child.className ? `:scope > .${CSS.escape(key)}` : `:scope > ${key}`;
+    const current = card.querySelector(selector);
+    if (current) current.remove();
+    card.insertBefore(child, manager);
+  });
+}
+function syncJobs(jobs) {
+  const wanted = new Set(jobs.map(job => job.id));
+  [...jobsEl.querySelectorAll(":scope > [data-job-id]")].forEach(card => {
+    if (!wanted.has(card.dataset.jobId)) card.remove();
+  });
+  const empty = jobsEl.querySelector(":scope > .empty");
+  if (jobs.length && empty) empty.remove();
+  if (!jobs.length && !jobsEl.querySelector(":scope > .empty")) jobsEl.innerHTML = "<p class='empty'>No jobs yet.</p>";
+  for (const job of jobs) {
+    let card = jobsEl.querySelector(`[data-job-id="${CSS.escape(job.id)}"]`);
+    if (card) updateJobCard(card, job);
+    else {
+      jobsEl.insertAdjacentHTML("beforeend", renderJob(job));
+      card = jobsEl.querySelector(`[data-job-id="${CSS.escape(job.id)}"]`);
+    }
+    jobsEl.appendChild(card);
+  }
+}
 async function refresh() {
   try {
-    [...jobsEl.querySelectorAll("[data-job-id]")].forEach(card => { const manager = card.querySelector(".manager"); if (!manager.hidden) managerStates.set(card.dataset.jobId, snapshotManager(manager)); });
     const jobs = await api("/api/jobs");
-    jobsEl.innerHTML = jobs.length ? jobs.map(renderJob).join("") : "<p class='empty'>No jobs yet.</p>";
-    for (const [id, snapshot] of managerStates) { const manager = jobsEl.querySelector(`[data-job-id="${CSS.escape(id)}"] .manager`); if (manager) restoreManager(manager, snapshot); }
+    syncJobs(jobs);
   } catch (error) { jobsEl.innerHTML = `<p class="error">${esc(error.message)}</p>`; }
 }
 document.querySelector("#job-form").addEventListener("submit", async event => { event.preventDefault(); createButton.disabled = true; messageEl.textContent = "Queued…"; try { const genres = [...document.querySelector("#genres").selectedOptions].map(o => o.value); await api("/api/jobs", {method: "POST", body: JSON.stringify({genres, duration_minutes: Number(document.querySelector("#duration").value), topic: document.querySelector("#topic").value || null})}); messageEl.textContent = "Job started"; await refresh(); } catch (error) { messageEl.textContent = error.message; } finally { createButton.disabled = false; } });
