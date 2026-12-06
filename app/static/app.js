@@ -2,15 +2,16 @@ const stages = ["research", "ideas", "script", "image_prompts", "voice", "assemb
 const labels = {research: "Research", ideas: "Ideas", script: "Script", image_prompts: "Image prompts", voice: "Voice", assemble: "Assemble"};
 const jobsEl = document.querySelector("#jobs"), messageEl = document.querySelector("#form-message"), createButton = document.querySelector("#job-form button");
 const managerStates = new Map();
+let isRefreshing = false;
 async function api(url, options = {}) { const response = await fetch(url, {headers: {"Content-Type": "application/json"}, ...options}); const data = await response.json(); if (!response.ok) throw new Error(data.detail || "Request failed"); return data; }
 function esc(value) { const div = document.createElement("div"); div.textContent = value ?? ""; return div.innerHTML; }
 function artifact(id, name, label) { return `<a class="link" target="_blank" href="/api/jobs/${id}/artifact/${name}">${label}</a>`; }
 function renderJob(job) {
   const progress = job.progress || {}, percent = progress.total ? Math.round((progress.current / progress.total) * 100) : (job.status === "completed" ? 100 : 0);
-  const stageHtml = stages.map(stage => { const item = job.stages[stage]; const action = job.approval?.stage === stage && !job.approval.approved ? `<button data-approve="${stage}">Approve</button>` : item.status === "failed" ? `<button data-resume="${stage}" class="secondary">Resume</button>` : ""; return `<div class="stage"><span>${labels[stage]}</span><strong class="${item.status}">${item.status.replaceAll("_", " ")}</strong>${action}</div>`; }).join("");
+  const stageHtml = stages.map(stage => { const item = job.stages[stage]; const action = job.approval?.stage === stage && !job.approval.approved ? `<button data-approve="${stage}">Approve</button>` : item.status === "failed" ? `<button data-resume="${stage}" class="secondary">Resume</button>` : ""; return `<div class="stage-chip"><span>${labels[stage]}</span><strong class="${item.status}">${item.status.replaceAll("_", " ")}</strong>${action}</div>`; }).join("");
   const cancel = ["queued", "running"].includes(job.status) ? `<button data-cancel class="secondary">Cancel</button>` : "";
   const research = job.research_summary ? `<div class="research"><strong>Research summary</strong><p>${esc(job.research_summary)}</p><ul>${(job.research_scouts || []).map(s => `<li>${esc(s.title || "No result")} <span class="tag">${esc(s.label)}</span></li>`).join("")}</ul></div>` : "";
-  return `<article class="job" data-job-id="${job.id}"><div class="job-top"><div><h3>${esc(job.input.topic || "Untitled story")}</h3><p>${esc(job.input.genres.join(", "))} · ${job.input.duration_minutes} min</p></div><span class="pill">${job.status.replaceAll("_", " ")}</span></div><div class="progress"><div style="width:${percent}%"></div></div><small>${esc(progress.message || "")} ${progress.total ? `(${progress.current}/${progress.total})` : ""}</small>${research}<div class="stages">${stageHtml}</div><div class="job-actions"><button data-open>Manage</button>${cancel}${job.error ? `<p class="error">${esc(job.error)}</p>` : ""}</div><div class="manager" hidden></div></article>`;
+  return `<article class="job" data-job-id="${job.id}"><div class="job-body"><div class="job-top"><div><h3>${esc(job.input.topic || "Untitled story")}</h3><p>${esc(job.input.genres.join(", "))} · ${job.input.duration_minutes} min</p></div><span class="pill">${job.status.replaceAll("_", " ")}</span></div><div class="progress"><div style="width:${percent}%"></div></div><small>${esc(progress.message || "")} ${progress.total ? `(${progress.current}/${progress.total})` : ""}</small>${research}<div class="stages-strip">${stageHtml}</div><div class="job-actions"><button data-open>Manage</button>${cancel}${job.error ? `<p class="error">${esc(job.error)}</p>` : ""}</div></div><div class="manager" hidden></div></article>`;
 }
 function snapshotManager(manager) {
   return {html: manager.innerHTML, fields: [...manager.querySelectorAll("input, textarea, select")].map(input => ({value: input.value, checked: input.checked}))};
@@ -42,36 +43,33 @@ async function loadManager(card) {
 function updateJobCard(card, job) {
   const rendered = document.createElement("div");
   rendered.innerHTML = renderJob(job);
-  const freshCard = rendered.firstElementChild, manager = card.querySelector(":scope > .manager");
-  const freshContent = [...freshCard.children].filter(child => !child.classList.contains("manager")).map(child => child.outerHTML).join("");
-  const currentContent = [...card.children].filter(child => !child.classList.contains("manager")).map(child => child.outerHTML).join("");
-  if (freshContent === currentContent) return;
-  [...card.children].filter(child => !child.classList.contains("manager")).forEach(child => child.remove());
-  [...freshCard.children].filter(child => !child.classList.contains("manager")).forEach(child => card.insertBefore(child, manager));
+  const freshBody = rendered.firstElementChild.querySelector(".job-body");
+  const currentBody = card.querySelector(":scope > .job-body");
+  if (currentBody && currentBody.innerHTML === freshBody.innerHTML) return;
+  if (currentBody) currentBody.innerHTML = freshBody.innerHTML;
 }
 function syncJobs(jobs) {
   const wanted = new Set(jobs.map(job => job.id));
-  [...jobsEl.querySelectorAll(":scope > [data-job-id]")].forEach(card => {
+  [...jobsEl.querySelectorAll(":scope > .job")].forEach(card => {
     if (!wanted.has(card.dataset.jobId)) card.remove();
   });
   const empty = jobsEl.querySelector(":scope > .empty");
   if (jobs.length && empty) empty.remove();
   if (!jobs.length && !jobsEl.querySelector(":scope > .empty")) jobsEl.innerHTML = "<p class='empty'>No jobs yet.</p>";
   for (const job of jobs) {
-    let card = jobsEl.querySelector(`[data-job-id="${CSS.escape(job.id)}"]`);
+    const card = jobsEl.querySelector(`[data-job-id="${CSS.escape(job.id)}"]`);
     if (card) updateJobCard(card, job);
-    else {
-      jobsEl.insertAdjacentHTML("beforeend", renderJob(job));
-      card = jobsEl.querySelector(`[data-job-id="${CSS.escape(job.id)}"]`);
-    }
-    jobsEl.appendChild(card);
+    else jobsEl.insertAdjacentHTML("beforeend", renderJob(job));
   }
 }
 async function refresh() {
+  if (isRefreshing) return;
+  isRefreshing = true;
   try {
     const jobs = await api("/api/jobs");
     syncJobs(jobs);
-  } catch (error) { jobsEl.innerHTML = `<p class="error">${esc(error.message)}</p>`; }
+  } catch (error) { console.error("Job refresh failed", error); }
+  finally { isRefreshing = false; }
 }
 document.querySelector("#job-form").addEventListener("submit", async event => { event.preventDefault(); createButton.disabled = true; messageEl.textContent = "Queued…"; try { const genres = [...document.querySelector("#genres").selectedOptions].map(o => o.value); await api("/api/jobs", {method: "POST", body: JSON.stringify({genres, duration_minutes: Number(document.querySelector("#duration").value), topic: document.querySelector("#topic").value || null})}); messageEl.textContent = "Job started"; await refresh(); } catch (error) { messageEl.textContent = error.message; } finally { createButton.disabled = false; } });
 document.querySelector("#refresh").addEventListener("click", refresh);
