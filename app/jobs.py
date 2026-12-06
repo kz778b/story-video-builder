@@ -84,6 +84,15 @@ class JobStore:
         state["updated_at"] = now()
         write_json(self.path(state["id"]) / "job.json", state)
 
+    def update_progress(self, state: dict[str, Any], current: int, message: str, total: int | None = None) -> None:
+        progress = state.get("progress", {})
+        state["progress"] = {
+            "current": current,
+            "total": total if total is not None else progress.get("total", len(STAGES)),
+            "message": message,
+        }
+        self.save(state)
+
     def list(self) -> list[dict[str, Any]]:
         items = []
         for path in sorted(self.base.iterdir(), reverse=True):

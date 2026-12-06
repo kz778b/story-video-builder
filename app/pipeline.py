@@ -42,14 +42,14 @@ class Pipeline:
                     state = self.store.load(job_id)
                     state["status"] = "failed"
                     state["error"] = "cancelled by user"
-                    self.store.save(state)
+                    self.store.update_progress(state, state.get("progress", {}).get("current", 0), "cancelled by user", len(STAGES))
                     return state
                 self._run_one(state, stage)
                 state = self.store.load(job_id)
                 if state.get("cancel_requested"):
                     state["status"] = JobStatus.FAILED.value
                     state["error"] = "cancelled by user"
-                    self.store.save(state)
+                    self.store.update_progress(state, state.get("progress", {}).get("current", 0), "cancelled by user", len(STAGES))
                     return state
                 if stage in GATES:
                     state["status"] = JobStatus.WAITING.value
@@ -57,12 +57,12 @@ class Pipeline:
                     state["approval"] = {"stage": stage, "approved": False,
                                           "artifact_version": state["stages"][stage]["artifact_version"]}
                     state["stages"][stage]["approved"] = False
-                    self.store.save(state)
+                    self.store.update_progress(state, STAGES.index(stage) + 1, f"Waiting for approval: {stage}", len(STAGES))
                     return state
                 stage = self._next_pending(state)
             state["status"] = JobStatus.COMPLETED.value
             state["current_stage"] = None
-            self.store.save(state)
+            self.store.update_progress(state, len(STAGES), "finished", len(STAGES))
             return state
 
     def _run_one(self, state: dict[str, Any], stage: str) -> None:
@@ -78,7 +78,7 @@ class Pipeline:
         state["error"] = None
         state["cancel_requested"] = self.store.load(state["id"]).get("cancel_requested", state.get("cancel_requested", False))
         state["stages"][stage] = {"status": StageStatus.RUNNING.value, "error": None}
-        self.store.save(state)
+        self.store.update_progress(state, index, f"Running: {stage}", len(STAGES))
         try:
             previous = self._previous(state["id"], stage)
             result = RUNNERS[stage](state, previous)
@@ -86,12 +86,12 @@ class Pipeline:
             digest = hashlib.sha256(str(result).encode("utf-8")).hexdigest()[:16]
             state["stages"][stage] = {"status": StageStatus.COMPLETED.value,
                                        "artifact_version": digest, "error": None}
-            self.store.save(state)
+            self.store.update_progress(state, index + 1, f"Completed: {stage}", len(STAGES))
         except Exception as exc:
             state["status"] = JobStatus.FAILED.value
             state["error"] = f"{stage}: {type(exc).__name__}"
             state["stages"][stage] = {"status": StageStatus.FAILED.value, "error": str(exc)}
-            self.store.save(state)
+            self.store.update_progress(state, index, f"Failed: {stage}", len(STAGES))
             raise
 
     def approve(self, job_id: str, stage: str) -> dict[str, Any]:

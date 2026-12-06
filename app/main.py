@@ -36,12 +36,15 @@ def run_job(job_id: str) -> None:
         state = store.load(job_id)
         state["status"] = "failed"
         state["error"] = "stage timeout exceeded"
-        store.save(state)
+        store.update_progress(state, state.get("progress", {}).get("current", 0), "failed: stage timeout exceeded", len(STAGES))
     except Exception as exc:
         state = store.load(job_id)
         state["status"] = "failed"
         state["error"] = state.get("error") or f"{type(exc).__name__}: {sanitize_error(str(exc))}"
-        store.save(state)
+        if state.get("progress", {}).get("message", "").startswith("Running:"):
+            store.update_progress(state, state.get("progress", {}).get("current", 0), f"failed: {state['current_stage'] or 'job'}", len(STAGES))
+        else:
+            store.save(state)
 
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
