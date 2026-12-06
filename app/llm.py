@@ -12,6 +12,17 @@ def sanitize_error(message: str) -> str:
     return message[:300]
 
 
+def explain_provider_error(message: str) -> str:
+    safe = sanitize_error(message)
+    if "User location is not supported for the API use" in safe:
+        return (
+            "Gemini API က လက်ရှိအသုံးပြုနေသော နေရာဒေသကို မထောက်ပံ့ပါ။ "
+            "ထောက်ပံ့သောဒေသရှိ Google project/API key သုံးပါ၊ သို့မဟုတ် offline စမ်းသပ်ရန် "
+            "stub_mode: true ပြောင်းပါ။"
+        )
+    return safe
+
+
 @dataclass
 class LLMResult:
     text: str
@@ -146,7 +157,11 @@ def provider_from_config(config: dict[str, Any]) -> Provider:
     if config.get("provider") == "gemini":
         key = config.get("gemini_api_key")
         if not key:
-            raise RuntimeError("GEMINI_API_KEY is required when stub_mode is false")
+            raise RuntimeError(
+                "GEMINI_API_KEY မတွေ့ပါ။ stub_mode: false ဖြစ်သောကြောင့် "
+                ".env ထဲတွင် GEMINI_API_KEY ထည့်ပါ၊ သို့မဟုတ် offline စမ်းသပ်ရန် "
+                "stub_mode: true ပြောင်းပါ။"
+            )
         return GeminiProvider(config["model"], key, float(config.get("timeout_seconds", 90)))
     raise RuntimeError(f"Unsupported LLM provider: {config.get('provider')}")
 
@@ -241,6 +256,9 @@ class LLM:
                     if timeout_seconds:
                         timeout_seconds = timeout_seconds * 2
                     time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
-        failure = RuntimeError(f"LLM provider failed after {max_attempts} attempts")
+        failure = RuntimeError(
+            f"LLM provider failed after {max_attempts} attempts: "
+            f"{explain_provider_error(str(last_error)) if last_error else 'unknown provider error'}"
+        )
         failure.partial_text = getattr(last_error, "partial_text", "")
         raise failure from last_error

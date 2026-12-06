@@ -2,6 +2,7 @@ import hashlib
 from typing import Any, Callable
 
 from .jobs import JobStore, lock_for, now
+from .llm import sanitize_error
 from .models import GATES, STAGES, JobStatus, StageStatus
 from .stages import assemble, ideas, image_prompts, research, script, voice
 
@@ -88,9 +89,10 @@ class Pipeline:
                                        "artifact_version": digest, "error": None}
             self.store.update_progress(state, index + 1, f"Completed: {stage}", len(STAGES))
         except Exception as exc:
+            safe_error = sanitize_error(str(exc))
             state["status"] = JobStatus.FAILED.value
-            state["error"] = f"{stage}: {type(exc).__name__}"
-            state["stages"][stage] = {"status": StageStatus.FAILED.value, "error": str(exc)}
+            state["error"] = f"{stage}: {type(exc).__name__}: {safe_error}"
+            state["stages"][stage] = {"status": StageStatus.FAILED.value, "error": safe_error}
             self.store.update_progress(state, index, f"Failed: {stage}", len(STAGES))
             raise
 
@@ -99,20 +101,34 @@ class Pipeline:
             raise PipelineError("Only ideas and script are approval gates")
         with lock_for(job_id):
             state = self.store.load(job_id)
-            approval = state.get("approval") or {}
-            if approval.get("stage") != stage or not approval.get("artifact_version"):
+            stages = state.get("stages")
+            if not isinstance(stages, dict):
+                raise PipelineError("Invalid job state: stages are missing")
+            stage_state = stages.get(stage)
+            if not isinstance(stage_state, dict):
+                raise PipelineError(f"Invalid job state: {stage} stage is missing")
+            approval = state.get("approval")
+            if not isinstance(approval, dict) or approval.get("stage") != stage:
                 raise PipelineError("This stage is not waiting for approval")
-            if approval["artifact_version"] != state["stages"][stage].get("artifact_version"):
+            artifact_version = approval.get("artifact_version")
+            if not artifact_version:
+                raise PipelineError("This stage has no valid artifact to approve")
+            if artifact_version != stage_state.get("artifact_version"):
                 raise PipelineError("Approval is stale for the current artifact")
             state["approval"]["approved"] = True
-            state["stages"][stage]["approved"] = True
+            stage_state["approved"] = True
             self.store.save(state)
             next_index = STAGES.index(stage) + 1
             if next_index >= len(STAGES):
                 return state
             state["approval"] = None
             self.store.save(state)
-        return self.run_until_gate(job_id, STAGES[next_index])
+        try:
+            return self.run_until_gate(job_id, STAGES[next_index])
+        except Exception as exc:
+            raise PipelineError(
+                f"Could not continue after approving {stage}: {sanitize_error(str(exc))}"
+            ) from exc
 
     def resume(self, job_id: str, stage: str) -> dict[str, Any]:
         if stage not in STAGES:

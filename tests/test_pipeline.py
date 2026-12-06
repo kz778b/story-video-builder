@@ -42,3 +42,14 @@ def test_unknown_gate_rejected(tmp_path):
     _, pipeline, job_id = make_pipeline(tmp_path)
     with pytest.raises(PipelineError):
         pipeline.approve(job_id, "research")
+
+
+def test_approval_rejects_missing_state_without_key_error(tmp_path):
+    store, pipeline, job_id = make_pipeline(tmp_path)
+    state = store.load(job_id)
+    state["approval"] = {"stage": "ideas", "artifact_version": "version"}
+    state["stages"].pop("ideas")
+    store.save(state)
+
+    with pytest.raises(PipelineError, match="ideas stage is missing"):
+        pipeline.approve(job_id, "ideas")
