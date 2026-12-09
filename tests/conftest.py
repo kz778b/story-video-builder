@@ -12,3 +12,5 @@ def force_offline_mode(monkeypatch):
     monkeypatch.setattr(research, "settings", lambda: offline)
     from app.stages import script
     monkeypatch.setattr(script, "settings", lambda: offline)
+    from app.stages import voice
+    monkeypatch.setattr(voice, "settings", lambda: offline)

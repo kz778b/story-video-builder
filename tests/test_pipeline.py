@@ -5,7 +5,7 @@ from app.pipeline import Pipeline, PipelineError
 
 def make_pipeline(tmp_path: Path):
     store = JobStore(tmp_path)
-    state = store.create({"genres": ["Adventure", "Folklore"], "duration_minutes": 5, "topic": "မျှော်လင့်ချက်"})
+    state = store.create({"genres": ["Adventure", "Folklore"], "duration_minutes": 5, "topic": "မျှော်လင့်ချက်", "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
     return store, Pipeline(store), state["id"]
 
 def test_pipeline_stops_at_both_approval_gates(tmp_path):

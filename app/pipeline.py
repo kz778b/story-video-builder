@@ -82,7 +82,11 @@ class Pipeline:
         self.store.update_progress(state, index, f"Running: {stage}", len(STAGES))
         try:
             previous = self._previous(state["id"], stage)
-            result = RUNNERS[stage](state, previous)
+            state["_job_folder"] = str(self.store.path(state["id"]))
+            try:
+                result = RUNNERS[stage](state, previous)
+            finally:
+                state.pop("_job_folder", None)
             self.store.save_stage(state, stage, result)
             digest = hashlib.sha256(str(result).encode("utf-8")).hexdigest()[:16]
             state["stages"][stage] = {"status": StageStatus.COMPLETED.value,

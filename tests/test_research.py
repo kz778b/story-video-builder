@@ -8,7 +8,7 @@ from app.stages import research
 def test_stub_research_returns_eight_offline_scouts(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(research, "settings", lambda: {"stub_mode": True, "max_scouts": 8})
     store = JobStore(tmp_path)
-    state = store.create({"genres": ["folklore", "local beliefs"], "duration_minutes": 5, "topic": "မိုးရေ"})
+    state = store.create({"genres": ["folklore", "local beliefs"], "duration_minutes": 5, "topic": "မိုးရေ", "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
     result = research.run(state, {})
     scouts = result["data"]["scouts"]
     assert result["stub"] is True
@@ -31,7 +31,7 @@ def test_vertex_redirect_is_resolved_and_domains_are_kept():
 
 def test_real_research_retries_without_sources_and_marks_unverified(tmp_path: Path, monkeypatch):
     store = JobStore(tmp_path)
-    state = store.create({"genres": ["folklore"], "duration_minutes": 5, "topic": "ဒေသခံယုံကြည်မှု"})
+    state = store.create({"genres": ["folklore"], "duration_minutes": 5, "topic": "ဒေသခံယုံကြည်မှု", "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
     config = {"stub_mode": False, "provider": "gemini", "model": "gemini-3.8-flash",
               "max_scouts": 1, "research": {"concurrency": 1}, "retry": {"max_attempts": 1}}
     monkeypatch.setattr(research, "settings", lambda: config)
@@ -70,7 +70,7 @@ def test_real_research_retries_without_sources_and_marks_unverified(tmp_path: Pa
 
 def test_memory_only_claims_are_flagged(tmp_path: Path):
     store = JobStore(tmp_path)
-    state = store.create({"genres": ["folklore"], "duration_minutes": 1, "topic": None})
+    state = store.create({"genres": ["folklore"], "duration_minutes": 1, "topic": None, "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
     result = research._parse_response(
         '{"candidates":[{"title":"စမ်းသပ်","key_facts":[{"claim":"မှတ်ဉာဏ်မှသာ","evidence_status":"memory_only"}],"label":"documented_fact"}]}',
         "folklore and local beliefs", [], False, 0, True,

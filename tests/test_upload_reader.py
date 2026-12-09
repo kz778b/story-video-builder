@@ -25,7 +25,7 @@ class FakeLLM:
 
 def make_root(tmp_path: Path):
     store = JobStore(tmp_path / "jobs")
-    state = store.create({"genres": ["documentary"], "duration_minutes": 3, "topic": "test"})
+    state = store.create({"genres": ["documentary"], "duration_minutes": 3, "topic": "test", "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
     root = tmp_path / "out" / state["id"] / "engine"
     (root.parent / "uploads").mkdir(parents=True)
     root.mkdir(parents=True)

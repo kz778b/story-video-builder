@@ -23,6 +23,7 @@ class CreateJobRequest(BaseModel):
     genres: list[str] = Field(min_length=1)
     duration_minutes: float = Field(gt=0, le=180)
     topic: str | None = Field(default=None, max_length=500)
+    script: str = Field(min_length=1)
 
     @field_validator("genres")
     @classmethod
@@ -31,6 +32,14 @@ class CreateJobRequest(BaseModel):
         if not cleaned:
             raise ValueError("Select at least one genre")
         return list(dict.fromkeys(cleaned))
+
+    @field_validator("script")
+    @classmethod
+    def clean_script(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Please paste your story script")
+        return cleaned
 
 class JobState(BaseModel):
     id: str

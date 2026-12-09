@@ -155,8 +155,23 @@ class JobStore:
                         markdown += "\n"
                     markdown += "\n"
         else:
-            for key, value in result.get("data", {}).items():
-                markdown += f"## {key.replace('_', ' ').title()}\n\n{value}\n\n"
+            data = result.get("data", {})
+            if stage == "script":
+                markdown += f"## Narration\n\n{data.get('narration', '')}\n\n"
+                direction = data.get("voice_direction", {})
+                pacing = direction.get("pacing", {}) if isinstance(direction, dict) else {}
+                markdown += "## Voice direction\n\n"
+                markdown += f"- Mood: {direction.get('overall_mood', '')}\n"
+                markdown += f"- Tone: {direction.get('voice_tone', '')}\n"
+                markdown += f"- Pacing: {pacing.get('overall', '')} ({pacing.get('words_per_minute', '')} words per minute)\n"
+                markdown += f"- Pause notes: {pacing.get('pause_notes', '')}\n"
+                markdown += "- Emphasis: " + "; ".join(str(item) for item in direction.get("emphasis", [])) + "\n\n"
+                for key, value in data.items():
+                    if key not in {"narration", "voice_direction"}:
+                        markdown += f"## {key.replace('_', ' ').title()}\n\n{value}\n\n"
+            else:
+                for key, value in data.items():
+                    markdown += f"## {key.replace('_', ' ').title()}\n\n{value}\n\n"
         atomic_write(folder / f"{stage}.md", markdown)
 
     def save_partial_research(self, job_id: str, index: int, result: dict[str, Any]) -> None:

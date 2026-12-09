@@ -36,7 +36,7 @@ class FakeLiveLLM:
 
 def test_live_engine_stages_do_not_use_demo_text(tmp_path: Path, monkeypatch):
     store = story_engine.JobStore(tmp_path / "jobs")
-    state = store.create({"genres": ["folklore"], "duration_minutes": 1, "topic": "စမ်းသပ်"})
+    state = store.create({"genres": ["folklore"], "duration_minutes": 1, "topic": "စမ်းသပ်", "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
     cfg = {"stub_mode": False, "provider": "gemini", "model": "test", "_job_id": state["id"], "words_per_minute": 145, "seconds_per_image": 6}
     monkeypatch.setattr(story_engine, "JobStore", lambda _=None: store)
     monkeypatch.setattr(story_engine, "LLM", FakeLiveLLM)
@@ -99,7 +99,7 @@ def test_main_resume_pick_runs_live_pipeline_and_writes_raw_replies(tmp_path, mo
 
 def test_live_malformed_json_retries_once_and_fails_in_burmese(tmp_path: Path):
     store = story_engine.JobStore(tmp_path / "jobs")
-    state = store.create({"genres": ["folklore"], "duration_minutes": 1, "topic": "စမ်းသပ်"})
+    state = store.create({"genres": ["folklore"], "duration_minutes": 1, "topic": "စမ်းသပ်", "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
 
     class Malformed(FakeLiveLLM):
         def generate(self, job_id, stage, prompt, **kwargs):

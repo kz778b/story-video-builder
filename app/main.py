@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .jobs import JobStore
+from .jobs import JobStore, lock_for, now
 from .llm import sanitize_error
 from .media import import_from, media_root, plan_scenes, preview, read_artifact, redo, scene_summary, ensure_script
 from .stages.assemble import assemble_video
@@ -157,15 +157,24 @@ def save_script(job_id: str, payload: dict[str, Any]) -> dict:
     text = payload.get("text")
     if not isinstance(text, str) or not text.strip(): raise HTTPException(422, "Script text is required")
     try:
-        folder = store.path(job_id)
-        path = folder / "script.txt"
-        path.write_text(text.rstrip() + "\n", encoding="utf-8")
-        try:
-            result = store.stage_result(job_id, "script")
-            result["data"]["narration"] = text.rstrip()
-            store.save_stage(store.load(job_id), "script", result)
-        except FileNotFoundError: pass
-        return {"saved": True, "text": text.rstrip()}
+        with lock_for(job_id):
+            folder = store.path(job_id)
+            path = folder / "script.txt"
+            edited_text = text.rstrip()
+            path.write_text(edited_text + "\n", encoding="utf-8")
+            try:
+                result = store.stage_result(job_id, "script")
+                result["data"]["narration"] = edited_text
+                store.save_stage(store.load(job_id), "script", result)
+            except FileNotFoundError: pass
+            state = store.load(job_id)
+            state_input = state.setdefault("input", {})
+            if "script_original" not in state_input:
+                state_input["script_original"] = state_input.get("script", "")
+            state_input["script"] = edited_text
+            state_input["script_edited_at"] = now()
+            store.save(state)
+        return {"saved": True, "text": edited_text}
     except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
 
 @app.get("/api/jobs/{job_id}/scenes")

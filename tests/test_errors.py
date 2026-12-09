@@ -13,7 +13,7 @@ def test_production_scout_preserves_safe_error(tmp_path):
     from app.stages import research
 
     store = JobStore(tmp_path)
-    job = store.create({"genres": ["folklore"], "duration_minutes": 1, "topic": None})
+    job = store.create({"genres": ["folklore"], "duration_minutes": 1, "topic": None, "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
 
     class BrokenLLM:
         def generate(self, *args, **kwargs):
