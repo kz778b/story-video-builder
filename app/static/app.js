@@ -1,5 +1,5 @@
-const stages = ["research", "ideas", "script", "image_prompts", "voice", "assemble"];
-const labels = {research: "Research", ideas: "Ideas", script: "Script", image_prompts: "Image prompts", voice: "Voice", assemble: "Assemble"};
+const stages = ["voice", "image_prompts", "assemble"];
+const labels = {voice: "Voice", image_prompts: "Image prompts", assemble: "Assemble"};
 const jobsEl = document.querySelector("#jobs"), messageEl = document.querySelector("#form-message"), createButton = document.querySelector("#job-form button");
 const jobsToggle = document.createElement("button");
 jobsToggle.type = "button";
@@ -17,9 +17,9 @@ function renderJob(job) {
   const progress = job.progress || {}, percent = progress.total ? Math.round((progress.current / progress.total) * 100) : (job.status === "completed" ? 100 : 0);
   const stageHtml = stages.map(stage => { const item = job.stages[stage]; const action = job.approval?.stage === stage && !job.approval.approved ? `<button data-approve="${stage}">Approve</button>` : item.status === "failed" ? `<button data-resume="${stage}" class="secondary">Resume</button>` : ""; return `<div class="stage-chip"><span>${labels[stage]}</span><strong class="${item.status}">${item.status.replaceAll("_", " ")}</strong>${action}</div>`; }).join("");
   const cancel = ["queued", "running"].includes(job.status) ? `<button data-cancel class="secondary">Cancel</button>` : "";
-  const progressMessage = progress.message === "queued" && ["completed", "waiting_for_approval"].includes(job.status) ? job.status === "waiting_for_approval" ? `${labels[job.approval?.stage] || "Stage"} waiting for approval` : "Completed" : progress.message || "";
-  const research = job.research_summary ? `<div class="research"><strong>Research summary</strong><p>${esc(job.research_summary)}</p></div>` : "";
-  return `<article class="job" data-job-id="${job.id}"><div class="job-body"><div class="job-top"><div><h3>${esc(job.input.topic || "Untitled story")}</h3><p>${esc(job.input.genres.join(", "))} · ${job.input.duration_minutes} min</p></div><span class="pill">${job.status.replaceAll("_", " ")}</span></div><div class="progress"><div style="width:${percent}%"></div></div><small>${esc(progressMessage)} ${progress.total ? `(${progress.current}/${progress.total})` : ""}</small>${research}<div class="stages-strip">${stageHtml}</div><div class="job-actions"><button data-open>Manage</button>${cancel}${job.error ? `<p class="error">${esc(job.error)}</p>` : ""}</div></div><div class="manager" hidden></div></article>`;
+  const progressMessage = progress.message === "queued" && ["completed", "waiting_for_approval"].includes(job.status) ? job.status === "waiting_for_approval" ? (job.approval?.stage === "voice" ? "chunks.json ထွက်ပြီးပါပြီ။ Google Drive/Colab မှာ အသံထုတ်ပြီးမှ Continue လုပ်ပါ။" : `${labels[job.approval?.stage] || "Stage"} waiting for approval`) : "Completed" : progress.message || "";
+  const downloadChunks = job.voice_chunks_exists ? `<a class="button secondary" href="/api/jobs/${job.id}/voice/chunks/download">Download chunks.json</a>` : "";
+  return `<article class="job" data-job-id="${job.id}"><div class="job-body"><div class="job-top"><div><h3>${esc(job.input.topic || "Untitled story")}</h3><p>${esc(job.input.genres.join(", "))} · ${job.input.duration_minutes} min</p></div><span class="pill">${job.status.replaceAll("_", " ")}</span></div><div class="progress"><div style="width:${percent}%"></div></div><small>${esc(progressMessage)} ${progress.total ? `(${progress.current}/${progress.total})` : ""}</small><div class="stages-strip">${stageHtml}</div><div class="job-actions"><button data-open>Manage</button>${downloadChunks}${cancel}${job.error ? `<p class="error">${esc(job.error)}</p>` : ""}</div></div><div class="manager" hidden></div></article>`;
 }
 function snapshotManager(manager) {
   return {html: manager.innerHTML, fields: [...manager.querySelectorAll("input, textarea, select")].map(input => ({value: input.value, checked: input.checked}))};
@@ -29,10 +29,9 @@ function restoreManager(manager, snapshot) {
   [...manager.querySelectorAll("input, textarea, select")].forEach((input, index) => { const saved = snapshot.fields[index]; if (!saved) return; input.value = saved.value; if ("checked" in input) input.checked = saved.checked; });
   manager.hidden = false;
 }
-function managerHtml(id, script, ideas, scenes) {
+function managerHtml(id, script, scenes) {
   const sceneText = scenes.exists ? `${scenes.beats.length} beats ready. ` + artifact(id, "scenes/flow_prompts_paste.txt", "Flow paste") + " · " + artifact(id, "scenes/flow_prompts_numbered.txt", "Numbered") + " · " + artifact(id, "scenes/scenes.md", "scenes.md") : "No scene plan yet.";
-  const ideaText = (ideas.ideas || []).map(idea => typeof idea === "string" ? idea : JSON.stringify(idea, null, 2)).join("\n");
-  return `<div class="manager-grid"><section><h4>Ideas</h4><label>Title<input data-ideas-title value="${esc(ideas.title)}"></label><label>Story ideas<textarea data-ideas placeholder="One idea per line">${esc(ideaText)}</textarea></label><button data-save-ideas>Save ideas</button><span class="message" data-ideas-message></span></section><section><h4>Burmese script</h4><textarea data-script>${esc(script.text)}</textarea><button data-save-script>Save script</button><span class="message" data-save-message></span></section><section><h4>Scenes and Flow</h4><div class="button-row"><button data-plan>Plan scenes</button><button data-redo class="secondary">Redo beats</button></div><input data-beats placeholder="Beat numbers: 2,4"><div data-scenes>${sceneText}</div><label>Image folder path<input data-folder placeholder="C:/path/to/images"></label><button data-import>Import images</button><span class="message" data-media-message></span><div class="button-row"><button data-overlay>Preview overlays</button><button data-assemble>Assemble video</button></div><div data-media-links></div></section></div>`;
+  return `<div class="manager-grid"><section><h4>Burmese script</h4><textarea data-script>${esc(script.text)}</textarea><button data-save-script>Save script</button><span class="message" data-save-message></span></section><section><h4>Scenes and Flow</h4><div class="button-row"><button data-plan>Plan scenes</button><button data-redo class="secondary">Redo beats</button></div><input data-beats placeholder="Beat numbers: 2,4"><div data-scenes>${sceneText}</div><label>Image folder path<input data-folder placeholder="C:/path/to/images"></label><button data-import>Import images</button><span class="message" data-media-message></span><div class="button-row"><button data-overlay>Preview overlays</button><button data-assemble>Assemble video</button></div><div data-media-links></div></section></div>`;
 }
 async function loadManager(card) {
   const id = card.dataset.jobId, manager = card.querySelector(".manager");
@@ -40,13 +39,12 @@ async function loadManager(card) {
   manager.hidden = false;
   manager.dataset.loading = "true";
   try {
-    const results = await Promise.allSettled([api(`/api/jobs/${id}/script`), api(`/api/jobs/${id}/ideas`), api(`/api/jobs/${id}/scenes`)]);
-    const [scriptResult, ideasResult, scenesResult] = results;
+    const results = await Promise.allSettled([api(`/api/jobs/${id}/script`), api(`/api/jobs/${id}/scenes`)]);
+    const [scriptResult, scenesResult] = results;
     const script = scriptResult.status === "fulfilled" ? scriptResult.value : {text: ""};
-    const ideas = ideasResult.status === "fulfilled" ? ideasResult.value : {title: "", ideas: []};
     const scenes = scenesResult.status === "fulfilled" ? scenesResult.value : {exists: false, beats: []};
     const snapshot = managerStates.get(id);
-    manager.innerHTML = managerHtml(id, script, ideas, scenes);
+    manager.innerHTML = managerHtml(id, script, scenes);
     if (snapshot) restoreManager(manager, {...snapshot, html: manager.innerHTML});
     managerStates.set(id, snapshotManager(manager));
   } finally {

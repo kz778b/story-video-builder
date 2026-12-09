@@ -64,12 +64,7 @@ def create_job(request: CreateJobRequest) -> dict:
 def list_jobs() -> list[dict]:
     jobs = store.list()
     for job in jobs:
-        try:
-            research = store.stage_result(job["id"], "research")
-            job["research_summary"] = research.get("summary", "")
-            job["research_scouts"] = [{"title": scout.get("title", ""), "label": scout.get("label", "uncertain")} for scout in research.get("data", {}).get("scouts", [])]
-        except FileNotFoundError:
-            job["research_summary"], job["research_scouts"] = None, []
+        job["voice_chunks_exists"] = (store.path(job["id"]) / "voice_job" / "chunks.json").is_file()
     return jobs
 
 @app.get("/api/jobs/{job_id}")
@@ -216,6 +211,22 @@ def assemble_job(job_id: str) -> dict:
         result = assemble_video(media_root(store.path(job_id)))
         return result
     except FileNotFoundError as exc: raise HTTPException(404, str(exc)) from exc
+
+@app.get("/api/jobs/{job_id}/voice/chunks/download")
+def download_voice_chunks(job_id: str):
+    try:
+        folder = store.path(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job not found") from exc
+    path = (folder / "voice_job" / "chunks.json").resolve()
+    if path.parent != (folder / "voice_job").resolve() or not path.is_file():
+        raise HTTPException(404, "chunks.json not found")
+    return FileResponse(
+        path,
+        media_type="application/json",
+        filename=f"chunks-{job_id}.json",
+        content_disposition_type="attachment",
+    )
 
 @app.get("/api/jobs/{job_id}/artifact/{artifact:path}")
 def get_artifact(job_id: str, artifact: str):

@@ -15,7 +15,7 @@ def test_create_job_and_get_status():
     script = client.get(f"/api/jobs/{job['id']}/script")
     assert script.status_code == 200
     assert set(script.json()) == {"text", "path", "exists"}
-    assert job["progress"] == {"current": 0, "total": 6, "message": "Queued"}
+    assert job["progress"] == {"current": 0, "total": 3, "message": "Queued"}
     import time
     for _ in range(100):
         job = client.get(f"/api/jobs/{job['id']}").json()
@@ -23,7 +23,7 @@ def test_create_job_and_get_status():
             break
         time.sleep(0.02)
     assert job["status"] == "waiting_for_approval"
-    assert job["approval"]["stage"] == "ideas"
+    assert job["approval"]["stage"] == "voice"
     detail = client.get(f"/api/jobs/{job['id']}")
     assert detail.status_code == 200
     assert detail.json()["input"]["topic"] == "မင်္ဂလာပါ"

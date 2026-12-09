@@ -2,8 +2,8 @@ from enum import StrEnum
 from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
-STAGES = ["research", "ideas", "script", "image_prompts", "voice", "assemble"]
-GATES = {"ideas", "script"}
+STAGES = ["voice", "image_prompts", "assemble"]
+GATES = {"voice"}
 
 class StageStatus(StrEnum):
     PENDING = "pending"

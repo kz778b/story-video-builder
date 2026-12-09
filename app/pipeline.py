@@ -4,10 +4,9 @@ from typing import Any, Callable
 from .jobs import JobStore, lock_for, now
 from .llm import sanitize_error
 from .models import GATES, STAGES, JobStatus, StageStatus
-from .stages import assemble, ideas, image_prompts, research, script, voice
+from .stages import assemble, image_prompts, voice
 
 RUNNERS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
-    "research": research.run, "ideas": ideas.run, "script": script.run,
     "image_prompts": image_prompts.run, "voice": voice.run, "assemble": assemble.run,
 }
 
@@ -102,7 +101,7 @@ class Pipeline:
 
     def approve(self, job_id: str, stage: str) -> dict[str, Any]:
         if stage not in GATES:
-            raise PipelineError("Only ideas and script are approval gates")
+            raise PipelineError("Only voice is an approval gate")
         with lock_for(job_id):
             state = self.store.load(job_id)
             stages = state.get("stages")
