@@ -1,9 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
+import math
+import os
+import re
+import tempfile
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -21,6 +25,108 @@ app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 store = JobStore()
 pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
+
+JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_NARRATION_BYTES = 200 * 1024 * 1024
+MAX_STATUS_BYTES = 50 * 1024 * 1024
+
+
+def _job_folder(job_id: str) -> Path:
+    """Resolve a job folder while blocking path traversal and missing jobs."""
+    if not JOB_ID_PATTERN.fullmatch(job_id):
+        raise FileNotFoundError(job_id)
+    return store.path(job_id)
+
+
+def _voice_fields(folder: Path) -> dict[str, bool]:
+    voice_dir = folder / "voice_job"
+    narration_exists = (voice_dir / "narration.mp3").is_file()
+    voice_status_exists = (voice_dir / "status.json").is_file()
+    return {
+        "narration_exists": narration_exists,
+        "voice_status_exists": voice_status_exists,
+        "voice_result_ready": narration_exists and voice_status_exists,
+    }
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _validate_voice_status(raw: bytes) -> dict[str, Any]:
+    """Validate the status.json shape written by colab/voice_worker.py."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(422, "status.json ကို UTF-8 အဖြစ် ဖတ်၍ မရပါ။") from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(422, "status.json သည် မှန်ကန်သော JSON မဟုတ်ပါ။") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(422, "status.json ၏ အပေါ်ဆုံးအဆင့်သည် object ဖြစ်ရပါမည်။")
+    chunks = data.get("chunks")
+    if not isinstance(chunks, list):
+        raise HTTPException(422, "status.json တွင် chunks စာရင်း မပါဝင်ပါ။")
+    if not chunks:
+        raise HTTPException(422, "status.json ၏ chunks စာရင်း ဗလာဖြစ်နေပါသည်။")
+    for index, chunk in enumerate(chunks, 1):
+        if not isinstance(chunk, dict):
+            raise HTTPException(422, f"status.json ရှိ chunk {index} သည် object မဟုတ်ပါ။")
+        if not isinstance(chunk.get("sentence_id"), str) or not chunk["sentence_id"].strip():
+            raise HTTPException(422, f"status.json ရှိ chunk {index} တွင် sentence_id မပါဝင်ပါ။")
+        for field in ("duration_seconds", "start_seconds", "end_seconds", "pause_after_seconds"):
+            if not _is_number(chunk.get(field)):
+                raise HTTPException(422, f"status.json ရှိ chunk {index} တွင် {field} မမှန်ပါ။")
+        if (float(chunk["duration_seconds"]) < 0 or float(chunk["start_seconds"]) < 0
+                or float(chunk["pause_after_seconds"]) < 0
+                or float(chunk["end_seconds"]) < float(chunk["start_seconds"])):
+            raise HTTPException(422, f"status.json ရှိ chunk {index} ၏ timing data မမှန်ပါ။")
+    return data
+
+
+def _parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str, bytes]]:
+    """Parse the two-field multipart upload used by the browser form."""
+    match = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type or "")
+    boundary = (match.group(1) or match.group(2)).strip() if match else ""
+    if not boundary or len(boundary) > 70:
+        raise HTTPException(422, "ဖိုင်တင်ပုံစံ မမှန်ပါ။")
+    delimiter = b"--" + boundary.encode("utf-8")
+    parts: dict[str, tuple[str, bytes]] = {}
+    for raw in body.split(delimiter)[1:]:
+        if raw.startswith(b"--"):
+            break
+        if raw.startswith(b"\r\n"):
+            raw = raw[2:]
+        head, separator, data = raw.partition(b"\r\n\r\n")
+        if not separator:
+            continue
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        headers = head.decode("utf-8", "replace")
+        disposition = re.search(r'Content-Disposition:[^\r\n]*?;\s*name="([^"]+)"', headers, re.IGNORECASE)
+        if not disposition:
+            continue
+        name = disposition.group(1)
+        filename_match = re.search(r'filename="([^"]*)"', headers, re.IGNORECASE)
+        if name in parts:
+            raise HTTPException(422, "တူညီသော ဖိုင်နာမည် နှစ်ခု ပါဝင်နေပါသည်။")
+        parts[name] = (filename_match.group(1) if filename_match else "", data)
+    return parts
 
 def run_job(job_id: str) -> None:
     try:
@@ -65,11 +171,15 @@ def list_jobs() -> list[dict]:
     jobs = store.list()
     for job in jobs:
         job["voice_chunks_exists"] = (store.path(job["id"]) / "voice_job" / "chunks.json").is_file()
+        job.update(_voice_fields(store.path(job["id"])))
     return jobs
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict:
-    try: return store.load(job_id)
+    try:
+        state = store.load(job_id)
+        state.update(_voice_fields(store.path(job_id)))
+        return state
     except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
 
 @app.delete("/api/jobs/{job_id}", status_code=204)
@@ -227,6 +337,59 @@ def download_voice_chunks(job_id: str):
         filename=f"chunks-{job_id}.json",
         content_disposition_type="attachment",
     )
+
+@app.post("/api/jobs/{job_id}/voice/upload")
+async def upload_voice_result(job_id: str, request: Request) -> dict:
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    body_limit = MAX_NARRATION_BYTES + MAX_STATUS_BYTES + 1024 * 1024
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_size = int(declared)
+        except ValueError as exc:
+            raise HTTPException(422, "ဖိုင်တင်ပုံစံ မမှန်ပါ။") from exc
+        if declared_size > body_limit:
+            raise HTTPException(422, "တင်သော ဖိုင်အရွယ်အစား ကြီးလွန်းနေပါသည်။")
+    body = await request.body()
+    if len(body) > body_limit:
+        raise HTTPException(422, "တင်သော ဖိုင်အရွယ်အစား ကြီးလွန်းနေပါသည်။")
+    parts = _parse_multipart(body, request.headers.get("content-type", ""))
+    if "narration" not in parts:
+        raise HTTPException(422, "narration.mp3 ဖိုင် မပါပါ။")
+    if "status" not in parts:
+        raise HTTPException(422, "status.json ဖိုင် မပါပါ။")
+    narration_name, narration_bytes = parts["narration"]
+    if Path(narration_name).suffix.lower() != ".mp3":
+        raise HTTPException(422, "narration.mp3 ဖိုင်သည် .mp3 extension ဖြစ်ရပါမည်။")
+    if not narration_bytes:
+        raise HTTPException(422, "narration.mp3 ဖိုင် ဗလာဖြစ်နေပါသည်။")
+    if len(narration_bytes) > MAX_NARRATION_BYTES:
+        raise HTTPException(422, "narration.mp3 ဖိုင် 200 MB ထက် ကြီးနေပါသည်။")
+    _, status_bytes = parts["status"]
+    if not status_bytes:
+        raise HTTPException(422, "status.json ဖိုင် ဗလာဖြစ်နေပါသည်။")
+    if len(status_bytes) > MAX_STATUS_BYTES:
+        raise HTTPException(422, "status.json ဖိုင် ကြီးလွန်းနေပါသည်။")
+    _validate_voice_status(status_bytes)
+    voice_dir = folder / "voice_job"
+    with lock_for(job_id):
+        _atomic_write_bytes(voice_dir / "narration.mp3", narration_bytes)
+        _atomic_write_bytes(voice_dir / "status.json", status_bytes)
+    return {"saved": True, "files": ["voice_job/narration.mp3", "voice_job/status.json"], **_voice_fields(folder)}
+
+@app.get("/api/jobs/{job_id}/voice/narration")
+def get_voice_narration(job_id: str):
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    path = (folder / "voice_job" / "narration.mp3").resolve()
+    if path.parent != (folder / "voice_job").resolve() or not path.is_file():
+        raise HTTPException(404, "narration.mp3 မတွေ့ပါ။")
+    return FileResponse(path, media_type="audio/mpeg", filename="narration.mp3", content_disposition_type="inline")
 
 @app.get("/api/jobs/{job_id}/artifact/{artifact:path}")
 def get_artifact(job_id: str, artifact: str):
