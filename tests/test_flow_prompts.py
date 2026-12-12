@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from app.flow_prompts import BATCH_SIZE, build_flow_prompts_for_job
+from app.flow_prompts import BATCH_SIZE, build_flow_prompts_for_job, read_flow_prompts_for_job
 
 
 def bible():
@@ -40,6 +40,39 @@ class FakeAdapter:
         marker = prompt.split("BEATS = ", 1)[1]
         rows = json.loads(marker)
         return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": f"Show the scene for beat {row['beat']}"} for row in rows]})}
+
+
+def test_reader_uses_published_mode_not_global_stub_default(tmp_path):
+    folder = make_job(tmp_path, 2)
+    adapter = FakeAdapter()
+    build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False, "model": "live-model"})
+
+    live_view = read_flow_prompts_for_job(folder, config={"stub_mode": True, "model": "stub-model"})
+    assert live_view["ready"] is True
+    assert live_view["mode"] == "live"
+    assert live_view["model"] == "live-model"
+
+    build_flow_prompts_for_job(folder, config={"stub_mode": True, "model": "stub-model"})
+    stub_view = read_flow_prompts_for_job(folder, config={"stub_mode": False, "model": "live-model"})
+    assert stub_view["ready"] is True
+    assert stub_view["mode"] == "stub"
+    assert stub_view["model"] == "stub-model"
+
+
+def test_reader_rejects_stale_or_partial_published_output(tmp_path):
+    folder = make_job(tmp_path, 2)
+    build_flow_prompts_for_job(folder, config={"stub_mode": True, "model": "stub-model"})
+    path = folder / "voice_job" / "flow_prompts.json"
+    artifact = json.loads(path.read_text(encoding="utf-8"))
+    artifact["mode"] = "live"
+    path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+    assert read_flow_prompts_for_job(folder, config={"stub_mode": True})["ready"] is False
+
+    artifact["mode"] = "stub"
+    artifact["batches"][0]["status"] = "in_progress"
+    path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+    partial_view = read_flow_prompts_for_job(folder, config={"stub_mode": True})
+    assert partial_view["ready"] is False
 
 
 class RecordingAdapter(FakeAdapter):

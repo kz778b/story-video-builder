@@ -396,23 +396,34 @@ def read_flow_prompts_for_job(job_folder: Path, *, config: dict[str, Any] | None
     folder = Path(job_folder)
     script, genres, job, beats, bible = _input(folder)
     config = dict(config or settings())
-    mode_name = mode or ("live" if not config.get("stub_mode", True) else "stub")
-    model = str(config.get("model", "gemini-2.5-flash" if mode_name == "live" else "stub"))
-    key = _cache_key(script, genres, beats, bible, model, mode_name)
     output = folder / "voice_job" / OUTPUT_NAME
     try:
         artifact = read_json(output)
     except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
         return {"ready": False, "error": "Flow prompt output is missing or invalid."}
-    if not isinstance(artifact, dict) or artifact.get("cache_key") != key or artifact.get("mode") != mode_name:
+    if not isinstance(artifact, dict):
+        return {"ready": False, "error": "Flow prompt output is missing or invalid."}
+    artifact_mode = artifact.get("mode")
+    if artifact_mode not in {"live", "stub"}:
+        return {"ready": False, "error": "Flow prompt output has no valid generation mode."}
+    artifact_model = artifact.get("model")
+    if not isinstance(artifact_model, str) or not artifact_model.strip():
+        return {"ready": False, "error": "Flow prompt output has no valid model metadata."}
+    # Read the mode/model from the published artifact, not the global default.
+    # This keeps a valid job-scoped live result visible without making reads
+    # trigger generation or relabeling an existing stub result.
+    mode_name = artifact_mode
+    model = artifact_model
+    key = _cache_key(script, genres, beats, bible, model, mode_name)
+    if artifact.get("cache_key") != key:
         return {"ready": False, "error": "Flow prompt output is stale for the current inputs or mode."}
     expected = [item["beat"] for item in beats["beats"]]
     batches = artifact.get("batches")
-    if (artifact.get("completed_batches") != len(batches) or len(batches) != (len(expected) + BATCH_SIZE - 1) // BATCH_SIZE
-            or any(batch.get("status") != "completed" for batch in batches)):
+    if not isinstance(batches, list) or (artifact.get("completed_batches") != len(batches) or len(batches) != (len(expected) + BATCH_SIZE - 1) // BATCH_SIZE
+            or any(not isinstance(batch, dict) or batch.get("status") != "completed" for batch in batches)):
         return {"ready": False, "error": "Flow prompt output is incomplete."}
-    prompts = [item for batch in batches for item in batch.get("prompts", [])]
-    if [item.get("beat") for item in prompts] != expected or any(not isinstance(item.get("prompt"), str) or not item["prompt"].strip() for item in prompts):
+    prompts = [item for batch in batches for item in batch.get("prompts", []) if isinstance(batch.get("prompts"), list)]
+    if [item.get("beat") for item in prompts] != expected or any(not isinstance(item, dict) or not isinstance(item.get("prompt"), str) or not item["prompt"].strip() for item in prompts):
         return {"ready": False, "error": "Flow prompt output does not match the current beats."}
     entries = []
     for beat, item in zip(beats["beats"], prompts):
