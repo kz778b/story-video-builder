@@ -11,7 +11,8 @@ def bible():
         "story_summary": "A visual story.",
         "style": {"id": "A1", "selection_reason_my": "ရှင်းလင်းစွာ မြင်နိုင်ရန် ရွေးထားသည်။", "palette": "black and white", "lighting": "clear light", "background": "sparse backgrounds"},
         "characters": [{"id": "char-001", "appearance_en": "A round-headed explorer.", "script_facts": "An explorer appears.", "design_choices": "A hat stabilizes the silhouette."}],
-        "scenes": [{"id": "scene-001", "order": 1, "location": "room", "character_ids": ["char-001"], "visual_event": "The explorer observes the room."}],
+        "locations": [{"id": "loc-room", "name": "room", "features_en": [], "script_facts": "The story uses a room.", "design_choices": "No extra furnishings were invented."}],
+        "scenes": [{"id": "scene-001", "order": 1, "location": "room", "location_id": "loc-room", "character_ids": ["char-001"], "visual_event": "The explorer observes the room."}],
         "props": [],
     }
 
@@ -38,7 +39,7 @@ class FakeAdapter:
             raise RuntimeError("synthetic provider failure")
         marker = prompt.split("BEATS = ", 1)[1]
         rows = json.loads(marker)
-        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "prompt": f"Prompt for beat {row['beat']}; no text, no letters, no numbers, no watermark"} for row in rows]})}
+        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "content": f"Show the scene for beat {row['beat']}"} for row in rows]})}
 
 
 class RecordingAdapter(FakeAdapter):
@@ -61,8 +62,8 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     guide["characters"][0]["appearance_en"] = "A traveller with a distinctive red scarf and round hat."
     guide["props"] = [{"id": "prop-key", "name": "key", "appearance_en": "A small old brass key.", "script_facts": "The story includes a key.", "design_choices": "The brass shape stays stable."}]
     guide["scenes"] = [
-        {"id": "scene-001", "order": 1, "location": "room", "character_ids": ["char-001"], "visual_event": "The traveller studies the key."},
-        {"id": "scene-002", "order": 2, "location": "table", "character_ids": [], "visual_event": "The key rests alone on the table."},
+        {"id": "scene-001", "order": 1, "location": "room", "location_id": "loc-room", "character_ids": ["char-001"], "visual_event": "The traveller studies the key."},
+        {"id": "scene-002", "order": 2, "location": "table", "location_id": "loc-room", "character_ids": [], "visual_event": "The key rests alone on the table."},
     ]
     (folder / "job.json").write_text(json.dumps({"id": folder.name, "input": {"script": "beat 1 beat 2", "genres": ["mystery"]}}, ensure_ascii=False), encoding="utf-8")
     beats = json.loads((folder / "voice_job" / "beats.json").read_text(encoding="utf-8"))
@@ -75,7 +76,13 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     class MinimalAdapter:
         def generate(self, prompt, **kwargs):
             rows = _rows_from_request(prompt)
-            return {"text": json.dumps({"prompts": [{"beat": row["beat"], "prompt": "Show the described event."} for row in rows]})}
+            decisions = []
+            for row in rows:
+                if row["beat"] == 2:
+                    decisions.append({"beat": 2, "shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["prop-key"], "content": "The important object rests alone on the table."})
+                else:
+                    decisions.append({"beat": row["beat"], "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "content": "The traveller studies the room."})
+            return {"text": json.dumps({"prompts": [dict({"beat": row["beat"], "scene_id": f"scene-{row['beat']:03d}", "visible_location_feature_ids": []}, **decision) for row, decision in zip(rows, decisions)]})}
 
     build_flow_prompts_for_job(folder, adapter=MinimalAdapter(), config={"stub_mode": False})
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
@@ -108,7 +115,7 @@ class RepeatedBoundaryAdapter(RecordingAdapter):
         prompts = []
         for row in rows:
             text = "repeat shot" if (self.calls == 1 and row["beat"] >= 18) or (row["beat"] == 21) else f"unique shot {row['beat']}"
-            prompts.append({"beat": row["beat"], "prompt": text})
+            prompts.append({"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "content": text})
         return {"text": json.dumps({"prompts": prompts})}
 
 
@@ -133,7 +140,7 @@ class RetryAdapter(RecordingAdapter):
         rows = _rows_from_request(prompt)
         if self.calls in self.invalid_calls:
             return {"text": '{"prompts": [{"beat": 999, "prompt": "invalid"}]}' }
-        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "prompt": f"valid shot {row['beat']}"} for row in rows]})}
+        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "content": f"valid shot {row['beat']}"} for row in rows]})}
 
 
 def test_invalid_second_batch_retries_once_only(tmp_path):
@@ -159,6 +166,158 @@ def test_exhausted_retry_then_resume_does_not_regenerate_batch_one(tmp_path):
     result = build_flow_prompts_for_job(folder, adapter=resumed, config=config)
     assert resumed.calls == 1
     assert result["completed_batches"] == 2
+
+
+
+
+def _four_beat_fixture(tmp_path):
+    folder = make_job(tmp_path, 4)
+    texts = [
+        "The traveller arrives at the old house.",
+        "The traveller hesitates at the closed door.",
+        "The traveller pushes the door with both hands.",
+        "The old key lies on the ground beside the door.",
+    ]
+    (folder / "job.json").write_text(json.dumps({"id": folder.name, "input": {"script": " ".join(texts), "genres": ["mystery"]}}), encoding="utf-8")
+    beats = json.loads((folder / "voice_job" / "beats.json").read_text(encoding="utf-8"))
+    for item, text in zip(beats["beats"], texts):
+        item["text"] = text
+    (folder / "voice_job" / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    guide = bible()
+    guide["characters"][0]["id"] = "traveller"
+    guide["characters"][0]["appearance_en"] = "A traveller with a distinctive scarf and round hat."
+    guide["props"] = [{"id": "key", "name": "old key", "appearance_en": "A small old brass key.", "script_facts": "The story includes a key.", "design_choices": "The brass shape stays consistent."}]
+    guide["locations"] = [{"id": "loc-house", "name": "old house", "features_en": ["A red door."], "script_facts": "The story names the old house.", "design_choices": "The red door is the visual anchor."}]
+    guide["scenes"] = [{"id": f"scene-{index:03d}", "order": index, "location": "old house", "location_id": "loc-house", "character_ids": ["traveller"] if index < 4 else [], "visual_event": text} for index, text in enumerate(texts, 1)]
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    return folder, texts
+
+
+class VisibilityAdapter:
+    def __init__(self, decisions):
+        self.decisions = decisions
+        self.calls = 0
+
+    def generate(self, prompt, **kwargs):
+        self.calls += 1
+        rows = _rows_from_request(prompt)
+        return {"text": json.dumps({"prompts": [dict({"beat": row["beat"], "scene_id": f"scene-{row['beat']:03d}", "visible_location_feature_ids": []}, **decision) for row, decision in zip(rows, [self.decisions[row["beat"]] for row in rows])]})}
+
+
+def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
+    folder, _ = _four_beat_fixture(tmp_path)
+    adapter = VisibilityAdapter({
+        1: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "content": "The traveller arrives at the old house."},
+        2: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "content": "The traveller hesitates at the closed door."},
+        3: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "content": "The traveller pushes the closed door with both hands."},
+        4: {"shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["key"], "content": "The old key lies on the ground beside the door."},
+    })
+    result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
+    prompts = [item["prompt"] for item in result["batches"][0]["prompts"]]
+
+    assert "key" not in prompts[0].lower() and "key" not in prompts[1].lower() and "key" not in prompts[2].lower()
+    assert "exclude the traveller" not in " ".join(prompts[:3]).lower()
+    assert "hesitates" in prompts[1]
+    assert "both hands" in prompts[2]
+    assert "old key" in prompts[3]
+    assert "Visible stick figure character details" not in prompts[3]
+    assert "Nobody visible" in prompts[3]
+
+
+def test_empty_environment_shot_has_no_implicit_entities(tmp_path):
+    folder, _ = _four_beat_fixture(tmp_path)
+    adapter = VisibilityAdapter({
+        1: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "content": "The empty hallway is silent."},
+        2: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "content": "The empty hallway remains still."},
+        3: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "content": "The closed doorway fills the frame."},
+        4: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "content": "The bare ground lies beside the door."},
+    })
+    result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
+    assert all("old key" not in item["prompt"].lower() for item in result["batches"][0]["prompts"])
+    assert all("Environment-only shot" in item["prompt"] for item in result["batches"][0]["prompts"])
+
+
+def test_contradictory_object_visibility_retries_and_never_completes(tmp_path):
+    folder, _ = _four_beat_fixture(tmp_path)
+    contradictory = {index: {"shot_type": "object", "visible_character_ids": ["traveller"], "visible_prop_ids": ["key"], "content": "The key is shown."} for index in range(1, 5)}
+    adapter = VisibilityAdapter(contradictory)
+    with pytest.raises(ValueError, match="object shot has conflicting visibility"):
+        build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
+    assert adapter.calls == 2
+    saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
+    assert saved["completed_batches"] == 0
+
+
+
+
+def test_location_features_survive_closeup_return_and_batch_boundary(tmp_path):
+    folder = make_job(tmp_path, 21)
+    guide = bible()
+    guide["locations"] = [
+        {"id": "loc-station-a", "name": "station", "features_en": ["A blue clock above the ticket window."], "script_facts": "The first station has a clock.", "design_choices": "The blue clock is a stable visual anchor."},
+        {"id": "loc-station-b", "name": "station", "features_en": ["A row of luggage lockers."], "script_facts": "The second station is distinct.", "design_choices": "The lockers distinguish this place."},
+    ]
+    guide["scenes"] = [
+        {"id": "scene-001", "order": 1, "location": "station", "location_id": "loc-station-a", "character_ids": ["char-001"], "visual_event": "The guard enters the first station."},
+        *[{"id": f"scene-{index:03d}", "order": index, "location": "station", "location_id": "loc-station-b", "character_ids": [], "visual_event": f"Intervening event {index}."} for index in range(2, 21)],
+        {"id": "scene-021", "order": 21, "location": "station", "location_id": "loc-station-a", "character_ids": ["char-001"], "visual_event": "The guard returns to the first station."},
+    ]
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+
+    class LocationAdapter(RecordingAdapter):
+        def generate(self, prompt, **kwargs):
+            self.requests.append(prompt)
+            self.calls += 1
+            rows = _rows_from_request(prompt)
+            decisions = []
+            for row in rows:
+                number = row["beat"]
+                scene_id = f"scene-{number:03d}"
+                if number in {1, 21}:
+                    features = [f"{scene_id}:0"]
+                    content = "The guard is at the station with the blue clock above the ticket window."
+                elif number == 2:
+                    features = []
+                    content = "A tight close-up of the guard's hands on a ticket."
+                else:
+                    features = []
+                    content = f"Intervening event {number}."
+                decisions.append({"beat": number, "scene_id": scene_id, "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": features, "content": content})
+            return {"text": json.dumps({"prompts": decisions})}
+
+    adapter = LocationAdapter()
+    result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
+    saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
+    prompts = {item["beat"]: item["prompt"] for batch in saved["batches"] for item in batch["prompts"]}
+    assert "A blue clock above the ticket window." in prompts[1]
+    assert "A blue clock above the ticket window." not in prompts[2]
+    assert "A blue clock above the ticket window." not in prompts[10]
+    assert "A blue clock above the ticket window." in prompts[21]
+    assert "A row of luggage lockers." not in prompts[1]
+    assert len(saved["batches"]) == 2
+    assert result["completed_batches"] == 2
+
+
+def test_location_scene_and_cross_location_feature_selections_are_rejected(tmp_path):
+    folder = make_job(tmp_path, 1)
+    guide = bible()
+    guide["locations"] = [
+        {"id": "loc-a", "name": "station", "features_en": ["A clock."], "script_facts": "A station exists.", "design_choices": "The clock anchors it."},
+        {"id": "loc-b", "name": "station", "features_en": ["A locker."], "script_facts": "Another station exists.", "design_choices": "The locker distinguishes it."},
+    ]
+    guide["scenes"] = [{"id": "scene-001", "order": 1, "location": "station", "location_id": "loc-a", "character_ids": ["char-001"], "visual_event": "The guard enters."}]
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+
+    class BadLocationAdapter:
+        def __init__(self, scene_id, feature_id): self.scene_id, self.feature_id, self.calls = scene_id, feature_id, 0
+        def generate(self, prompt, **kwargs):
+            self.calls += 1
+            return {"text": json.dumps({"prompts": [{"beat": 1, "scene_id": self.scene_id, "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [self.feature_id], "content": "The guard enters."}]})}
+
+    with pytest.raises(ValueError, match="unknown scene"):
+        build_flow_prompts_for_job(folder, adapter=BadLocationAdapter("scene-missing", "scene-missing:0"), config={"stub_mode": False})
+    with pytest.raises(ValueError, match="unknown location feature"):
+        build_flow_prompts_for_job(folder, adapter=BadLocationAdapter("scene-001", "scene-001:1"), config={"stub_mode": False})
 
 
 def test_stub_writes_batches_of_twenty_without_adapter_calls(tmp_path):

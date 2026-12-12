@@ -19,6 +19,10 @@ def make_job(tmp_path: Path, script: str = "A quiet object waits in a room.", ge
 def live_payload(style="A1"):
     return {
         "story_summary": "A quiet visual story about a room and an object.",
+        "locations": [{
+            "id": "loc-room", "name": "quiet room", "features_en": ["A plain table by the wall."],
+            "script_facts": "The story uses a quiet room.", "design_choices": "The sparse table keeps the setting readable.",
+        }],
         "style": {
             "id": style,
             "selection_reason_my": "ရှင်းလင်းစွာ မြင်နိုင်ရန် ရိုးရှင်းသော စတိုင်ကို ရွေးထားသည်။",
@@ -31,10 +35,10 @@ def live_payload(style="A1"):
             "script_facts": "The script names an explorer.", "design_choices": "The hat keeps the silhouette stable.",
         }],
         "scenes": [{
-            "id": "scene-001", "order": 1, "location": "quiet room",
+            "id": "scene-001", "order": 1, "location": "quiet room", "location_id": "loc-room",
             "character_ids": ["char-001"], "visual_event": "The explorer notices the room.",
         }, {
-            "id": "scene-002", "order": 2, "location": "same room",
+            "id": "scene-002", "order": 2, "location": "same room", "location_id": "loc-room",
             "character_ids": [], "visual_event": "The important object rests alone on a table.",
         }],
         "props": [{
@@ -49,12 +53,96 @@ class FakeAdapter:
         self.response = response or live_payload()
         self.error = error
         self.calls = 0
+        self.schemas = []
 
     def generate(self, prompt, **kwargs):
         self.calls += 1
+        self.schemas.append(kwargs.get("response_schema"))
         if self.error:
             raise self.error
         return {"text": json.dumps(self.response, ensure_ascii=False)}
+
+
+def _assert_arrays_have_item_schemas(schema, path="$:"):
+    assert isinstance(schema, dict)
+    if schema.get("type") == "array":
+        assert isinstance(schema.get("items"), dict), path
+        assert schema["items"].get("type") in {"string", "integer", "number", "boolean", "object", "array"}, path
+        _assert_arrays_have_item_schemas(schema["items"], path + ".items")
+    for key, value in schema.get("properties", {}).items():
+        _assert_arrays_have_item_schemas(value, path + "." + key)
+
+
+def test_outgoing_response_schema_defines_all_array_items(tmp_path):
+    folder = make_job(tmp_path)
+    adapter = FakeAdapter()
+
+    build_story_bible_for_job(folder, adapter=adapter, config={"stub_mode": False, "model": "fake-model"})
+
+    assert adapter.calls == 1
+    assert len(adapter.schemas) == 1
+    _assert_arrays_have_item_schemas(adapter.schemas[0])
+    assert adapter.schemas[0]["properties"]["characters"]["items"]["properties"]["appearance_en"]["type"] == "string"
+    assert adapter.schemas[0]["properties"]["scenes"]["items"]["properties"]["character_ids"]["items"]["type"] == "string"
+
+
+
+
+def test_locations_preserve_return_identity_and_features(tmp_path):
+    folder = make_job(tmp_path, script="The watchman enters the archive. The watchman leaves. The watchman returns to the archive.")
+    response = live_payload()
+    response["locations"] = [{
+        "id": "loc-archive", "name": "archive room", "features_en": ["A long index desk.", "Two tall windows."],
+        "script_facts": "The story names the archive room.", "design_choices": "The desk and windows make the room recognizable.",
+    }]
+    response["scenes"] = [
+        {"id": "scene-001", "order": 1, "location": "archive room", "location_id": "loc-archive", "character_ids": ["char-001"], "visual_event": "The watchman enters the archive."},
+        {"id": "scene-002", "order": 2, "location": "archive room", "location_id": "loc-archive", "character_ids": [], "visual_event": "The watchman leaves the archive."},
+        {"id": "scene-003", "order": 3, "location": "archive room", "location_id": "loc-archive", "character_ids": ["char-001"], "visual_event": "The watchman returns to the archive."},
+    ]
+    result = build_story_bible_for_job(folder, adapter=FakeAdapter(response), config={"stub_mode": False, "model": "fake-model"})
+    assert result["locations"][0]["features_en"] == ["A long index desk.", "Two tall windows."]
+    assert [scene["location_id"] for scene in result["scenes"]] == ["loc-archive", "loc-archive", "loc-archive"]
+
+
+def test_same_generic_name_can_have_distinct_location_ids(tmp_path):
+    folder = make_job(tmp_path)
+    response = live_payload()
+    response["locations"] = [
+        {"id": "loc-office-a", "name": "office", "features_en": ["North-facing windows."], "script_facts": "The first office is named.", "design_choices": "North windows distinguish it."},
+        {"id": "loc-office-b", "name": "office", "features_en": ["A tiled floor."], "script_facts": "The second office is named.", "design_choices": "The tiled floor distinguishes it."},
+    ]
+    response["scenes"] = [
+        {"id": "scene-001", "order": 1, "location": "office", "location_id": "loc-office-a", "character_ids": ["char-001"], "visual_event": "The explorer enters the first office."},
+        {"id": "scene-002", "order": 2, "location": "office", "location_id": "loc-office-b", "character_ids": ["char-001"], "visual_event": "The explorer enters the second office."},
+    ]
+    result = build_story_bible_for_job(folder, adapter=FakeAdapter(response), config={"stub_mode": False, "model": "fake-model"})
+    assert [scene["location_id"] for scene in result["scenes"]] == ["loc-office-a", "loc-office-b"]
+
+
+def test_unknown_and_duplicate_location_references_are_rejected(tmp_path):
+    folder = make_job(tmp_path)
+    unknown = live_payload()
+    unknown["scenes"][0]["location_id"] = "loc-missing"
+    with pytest.raises(ValueError, match="unknown location"):
+        build_story_bible_for_job(folder, adapter=FakeAdapter(unknown), config={"stub_mode": False})
+
+    duplicate = live_payload()
+    duplicate["locations"].append(dict(duplicate["locations"][0]))
+    with pytest.raises(ValueError, match="duplicate location id"):
+        build_story_bible_for_job(folder, adapter=FakeAdapter(duplicate), config={"stub_mode": False})
+
+
+def test_location_schema_version_invalidates_existing_cache(tmp_path):
+    folder = make_job(tmp_path)
+    adapter = FakeAdapter()
+    first = build_story_bible_for_job(folder, adapter=adapter, config={"stub_mode": False, "model": "fake-model"})
+    assert first["prompt_version"] == "h2-story-bible-v2"
+    saved = json.loads((folder / "voice_job" / "story_bible.json").read_text(encoding="utf-8"))
+    saved["prompt_version"] = "h2-story-bible-v1"
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    build_story_bible_for_job(folder, adapter=adapter, config={"stub_mode": False, "model": "fake-model"})
+    assert adapter.calls == 2
 
 
 def test_live_generation_calls_once_and_supports_object_only_scene(tmp_path):
