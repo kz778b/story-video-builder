@@ -391,6 +391,41 @@ def _cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dic
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def read_flow_prompts_for_job(job_folder: Path, *, config: dict[str, Any] | None = None, mode: str | None = None) -> dict[str, Any]:
+    """Return a complete, current prompt view joined to validated beat timings."""
+    folder = Path(job_folder)
+    script, genres, job, beats, bible = _input(folder)
+    config = dict(config or settings())
+    mode_name = mode or ("live" if not config.get("stub_mode", True) else "stub")
+    model = str(config.get("model", "gemini-2.5-flash" if mode_name == "live" else "stub"))
+    key = _cache_key(script, genres, beats, bible, model, mode_name)
+    output = folder / "voice_job" / OUTPUT_NAME
+    try:
+        artifact = read_json(output)
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        return {"ready": False, "error": "Flow prompt output is missing or invalid."}
+    if not isinstance(artifact, dict) or artifact.get("cache_key") != key or artifact.get("mode") != mode_name:
+        return {"ready": False, "error": "Flow prompt output is stale for the current inputs or mode."}
+    expected = [item["beat"] for item in beats["beats"]]
+    batches = artifact.get("batches")
+    if (artifact.get("completed_batches") != len(batches) or len(batches) != (len(expected) + BATCH_SIZE - 1) // BATCH_SIZE
+            or any(batch.get("status") != "completed" for batch in batches)):
+        return {"ready": False, "error": "Flow prompt output is incomplete."}
+    prompts = [item for batch in batches for item in batch.get("prompts", [])]
+    if [item.get("beat") for item in prompts] != expected or any(not isinstance(item.get("prompt"), str) or not item["prompt"].strip() for item in prompts):
+        return {"ready": False, "error": "Flow prompt output does not match the current beats."}
+    entries = []
+    for beat, item in zip(beats["beats"], prompts):
+        entries.append({"beat": beat["beat"], "start_seconds": beat["start_seconds"], "end_seconds": beat["end_seconds"], "text": beat["text"], "prompt": item["prompt"]})
+    return {"ready": True, "mode": mode_name, "model": model, "total_beats": len(entries), "entries": entries}
+
+
+def export_flow_prompts(view: dict[str, Any]) -> str:
+    if not view.get("ready"):
+        raise ValueError(view.get("error") or "Flow prompt output is not ready.")
+    return "\n".join(f"{index}. {entry['prompt']}" for index, entry in enumerate(view["entries"], 1)) + "\n"
+
+
 def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                                config: dict[str, Any] | None = None,
                                mode: str | None = None) -> dict[str, Any]:
@@ -473,7 +508,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                     "visible_character_ids": [],
                     "visible_prop_ids": [],
                     "prop_state_changes": [],
-                    "content": f"Show the visual event implied by this narration beat without adding events: {beat['text']}",
+                    "content": f"Offline sample visual description unavailable for beat {beat['beat']}; use the narration beat as editorial reference only.",
                 }
                 prompt = _finalize_prompt(decision, bible, prop_state)
                 prompts.append({"beat": beat["beat"], "prompt": prompt, "shot_type": decision["shot_type"]})

@@ -116,9 +116,50 @@ class JobStore:
             self.save(state)
             return state
 
-    def delete(self, job_id: str) -> None:
+    def exists(self, job_id: str) -> bool:
+        try:
+            self.path(job_id)
+            return True
+        except FileNotFoundError:
+            return False
+
+    def deletion_requested(self, job_id: str) -> bool:
+        try:
+            return (self.path(job_id) / ".delete_requested").is_file()
+        except FileNotFoundError:
+            return False
+
+    def request_deletion(self, job_id: str) -> None:
         folder = self.path(job_id)
+        atomic_write(folder / ".delete_requested", "delete\n")
+        atomic_write(folder / ".cancel_requested", "cancel\n")
+
+    def finish_deletion(self, job_id: str) -> bool:
+        with lock_for(job_id):
+            if not self.deletion_requested(job_id):
+                return False
+            self._delete_locked(job_id, force=True)
+            return True
+
+
+    def delete(self, job_id: str) -> None:
+        """Delete one inactive job directory while holding its job lock."""
+        with lock_for(job_id):
+            self._delete_locked(job_id)
+
+    def _delete_locked(self, job_id: str, force: bool = False) -> None:
         import shutil
+        if not isinstance(job_id, str) or not job_id or Path(job_id).name != job_id or job_id in {".", ".."}:
+            raise FileNotFoundError(job_id)
+        base = self.base.resolve()
+        folder = self.base / job_id
+        if folder.parent.resolve() != base or folder.resolve() == base:
+            raise FileNotFoundError(job_id)
+        if folder.is_symlink() or getattr(folder, "is_junction", lambda: False)() or not folder.is_dir() or not (folder / "job.json").is_file():
+            raise FileNotFoundError(job_id)
+        state = read_json(folder / "job.json")
+        if not force and state.get("status") in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
+            raise RuntimeError("ဤ job သည် လက်ရှိလုပ်ဆောင်နေသေးသောကြောင့် ဖျက်၍မရပါ။")
         shutil.rmtree(folder)
 
     def save_stage(self, state: dict[str, Any], stage: str, result: dict[str, Any]) -> None:

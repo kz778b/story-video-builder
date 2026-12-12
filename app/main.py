@@ -5,6 +5,7 @@ import math
 import os
 import re
 import tempfile
+from threading import Lock
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -14,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from .jobs import JobStore, lock_for, now
 from .llm import sanitize_error
 from .media import import_from, media_root, plan_scenes, preview, read_artifact, redo, scene_summary, ensure_script
+from .flow_prompts import export_flow_prompts, read_flow_prompts_for_job
 from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
@@ -25,6 +27,8 @@ app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 store = JobStore()
 pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
+_ACTIVE_JOBS: set[str] = set()
+_ACTIVE_JOBS_LOCK = Lock()
 
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_NARRATION_BYTES = 200 * 1024 * 1024
@@ -47,6 +51,14 @@ def _voice_fields(folder: Path) -> dict[str, bool]:
         "voice_status_exists": voice_status_exists,
         "voice_result_ready": narration_exists and voice_status_exists,
     }
+
+
+def _flow_fields(folder: Path) -> dict[str, Any]:
+    try:
+        view = read_flow_prompts_for_job(folder, config=settings())
+    except (FileNotFoundError, ValueError, OSError):
+        return {"flow_prompts_ready": False, "flow_prompts": None}
+    return {"flow_prompts_ready": bool(view.get("ready")), "flow_prompts": view if view.get("ready") else {"error": view.get("error", "Flow prompts are not ready.")}}
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -128,13 +140,37 @@ def _parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str, byt
         parts[name] = (filename_match.group(1) if filename_match else "", data)
     return parts
 
+def _finish_owned_job(job_id: str) -> None:
+    with _ACTIVE_JOBS_LOCK:
+        _ACTIVE_JOBS.discard(job_id)
+    try:
+        store.finish_deletion(job_id)
+    except FileNotFoundError:
+        pass
+
+
 def run_job(job_id: str) -> None:
+    with _ACTIVE_JOBS_LOCK:
+        if not store.exists(job_id):
+            return
+        if store.deletion_requested(job_id):
+            try:
+                store.finish_deletion(job_id)
+            except FileNotFoundError:
+                pass
+            return
+        _ACTIVE_JOBS.add(job_id)
+    deferred_cleanup = False
     try:
         timeout = float(__import__("app.settings", fromlist=["settings"]).settings().get("stage_timeout_seconds", 600))
         stage_worker = ThreadPoolExecutor(max_workers=1)
         future = stage_worker.submit(pipeline.run_until_gate, job_id)
         try:
             future.result(timeout=timeout)
+        except TimeoutError:
+            deferred_cleanup = True
+            future.add_done_callback(lambda _future: _finish_owned_job(job_id))
+            raise
         finally:
             stage_worker.shutdown(wait=False, cancel_futures=True)
     except TimeoutError:
@@ -151,6 +187,9 @@ def run_job(job_id: str) -> None:
             store.update_progress(state, state.get("progress", {}).get("current", 0), f"failed: {state['current_stage'] or 'job'}", len(STAGES))
         else:
             store.save(state)
+    finally:
+        if not deferred_cleanup:
+            _finish_owned_job(job_id)
 
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
@@ -172,6 +211,8 @@ def list_jobs() -> list[dict]:
     for job in jobs:
         job["voice_chunks_exists"] = (store.path(job["id"]) / "voice_job" / "chunks.json").is_file()
         job.update(_voice_fields(store.path(job["id"])))
+        job.update(_flow_fields(store.path(job["id"])))
+        job["deletion_requested"] = (store.path(job["id"]) / ".delete_requested").is_file()
     return jobs
 
 @app.get("/api/jobs/{job_id}")
@@ -179,18 +220,29 @@ def get_job(job_id: str) -> dict:
     try:
         state = store.load(job_id)
         state.update(_voice_fields(store.path(job_id)))
+        state.update(_flow_fields(store.path(job_id)))
         return state
     except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
 
-@app.delete("/api/jobs/{job_id}", status_code=204)
-def delete_job(job_id: str) -> None:
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str) -> dict[str, Any]:
     try:
         state = store.load(job_id)
-        if state["status"] in {"queued", "running"}:
-            raise HTTPException(409, "Cannot delete a queued or running job")
+        status = state.get("status")
+        if status in {"queued", "running"}:
+            with _ACTIVE_JOBS_LOCK:
+                active = job_id in _ACTIVE_JOBS
+            if not active:
+                store.delete(job_id)
+                return {"deleted": True, "pending": False}
+            store.request_deletion(job_id)
+            return {"deleted": False, "pending": True, "message": "ရပ်ပြီး ဖျက်နေသည်…"}
         store.delete(job_id)
+        return {"deleted": True, "pending": False}
     except FileNotFoundError as exc:
-        raise HTTPException(404, "Job not found") from exc
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 @app.get("/api/jobs/{job_id}/stages/{stage}")
 def get_stage(job_id: str, stage: str) -> dict:
@@ -322,6 +374,19 @@ def assemble_job(job_id: str) -> dict:
         return result
     except FileNotFoundError as exc: raise HTTPException(404, str(exc)) from exc
 
+@app.get("/api/jobs/{job_id}/flow-prompts.txt")
+def download_flow_prompts(job_id: str):
+    try:
+        folder = _job_folder(job_id)
+        view = read_flow_prompts_for_job(folder, config=settings())
+        if not view.get("ready"):
+            raise HTTPException(404, view.get("error", "Flow prompts are not ready."))
+        payload = export_flow_prompts(view).encode("utf-8")
+        path = folder / "voice_job" / ".flow-prompts-download.txt"
+        path.write_bytes(payload)
+        return FileResponse(path, media_type="text/plain; charset=utf-8", filename=f"flow-prompts-{job_id}.txt", content_disposition_type="attachment")
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job not found") from exc
 @app.get("/api/jobs/{job_id}/voice/chunks/download")
 def download_voice_chunks(job_id: str):
     try:
@@ -337,6 +402,7 @@ def download_voice_chunks(job_id: str):
         filename=f"chunks-{job_id}.json",
         content_disposition_type="attachment",
     )
+
 
 @app.post("/api/jobs/{job_id}/voice/upload")
 async def upload_voice_result(job_id: str, request: Request) -> dict:

@@ -36,8 +36,12 @@ class Pipeline:
     def run_until_gate(self, job_id: str, start_stage: str | None = None) -> dict[str, Any]:
         with lock_for(job_id):
             state = self.store.load(job_id)
+            if self.store.deletion_requested(job_id):
+                return state
             stage = start_stage or self._next_pending(state)
             while stage:
+                if self.store.deletion_requested(job_id):
+                    return self.store.load(job_id)
                 if self.store.load(job_id).get("cancel_requested"):
                     state = self.store.load(job_id)
                     state["status"] = "failed"
@@ -73,6 +77,8 @@ class Pipeline:
             raise PipelineError("Prerequisite stages are not complete")
         if any(prior in GATES and not state["stages"][prior].get("approved", False) for prior in STAGES[:index]):
             raise PipelineError("Approval is required before continuing")
+        if self.store.deletion_requested(state["id"]):
+            raise PipelineError("ဤ job ကို ဖျက်ရန် တောင်းဆိုထားပြီးဖြစ်သောကြောင့် ဆက်လက်လုပ်ဆောင်၍မရပါ။")
         state["status"] = JobStatus.RUNNING.value
         state["current_stage"] = stage
         state["error"] = None
@@ -86,6 +92,8 @@ class Pipeline:
                 result = RUNNERS[stage](state, previous)
             finally:
                 state.pop("_job_folder", None)
+            if self.store.deletion_requested(state["id"]):
+                return
             self.store.save_stage(state, stage, result)
             digest = hashlib.sha256(str(result).encode("utf-8")).hexdigest()[:16]
             state["stages"][stage] = {"status": StageStatus.COMPLETED.value,
@@ -104,6 +112,8 @@ class Pipeline:
             raise PipelineError("Only voice is an approval gate")
         with lock_for(job_id):
             state = self.store.load(job_id)
+            if self.store.deletion_requested(job_id):
+                raise PipelineError("ဤ job ကို ဖျက်ရန် တောင်းဆိုထားပြီးဖြစ်သောကြောင့် ဆက်လက်လုပ်ဆောင်၍မရပါ။")
             stages = state.get("stages")
             if not isinstance(stages, dict):
                 raise PipelineError("Invalid job state: stages are missing")
@@ -138,6 +148,8 @@ class Pipeline:
             raise PipelineError(f"Unknown stage: {stage}")
         with lock_for(job_id):
             state = self.store.load(job_id)
+            if self.store.deletion_requested(job_id):
+                raise PipelineError("ဤ job ကို ဖျက်ရန် တောင်းဆိုထားပြီးဖြစ်သောကြောင့် ဆက်လက်လုပ်ဆောင်၍မရပါ။")
             if state["stages"][stage]["status"] not in {StageStatus.FAILED.value, StageStatus.RUNNING.value}:
                 raise PipelineError("Only failed or interrupted stages can be resumed")
             self._run_one(state, stage)
