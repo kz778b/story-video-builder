@@ -39,7 +39,7 @@ class FakeAdapter:
             raise RuntimeError("synthetic provider failure")
         marker = prompt.split("BEATS = ", 1)[1]
         rows = json.loads(marker)
-        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "content": f"Show the scene for beat {row['beat']}"} for row in rows]})}
+        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": f"Show the scene for beat {row['beat']}"} for row in rows]})}
 
 
 class RecordingAdapter(FakeAdapter):
@@ -79,9 +79,9 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
             decisions = []
             for row in rows:
                 if row["beat"] == 2:
-                    decisions.append({"beat": 2, "shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["prop-key"], "content": "The important object rests alone on the table."})
+                    decisions.append({"beat": 2, "shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["prop-key"], "prop_state_changes": [], "content": "The important object rests alone on the table."})
                 else:
-                    decisions.append({"beat": row["beat"], "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "content": "The traveller studies the room."})
+                    decisions.append({"beat": row["beat"], "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "prop_state_changes": [], "content": "The traveller studies the room."})
             return {"text": json.dumps({"prompts": [dict({"beat": row["beat"], "scene_id": f"scene-{row['beat']:03d}", "visible_location_feature_ids": []}, **decision) for row, decision in zip(rows, decisions)]})}
 
     build_flow_prompts_for_job(folder, adapter=MinimalAdapter(), config={"stub_mode": False})
@@ -103,7 +103,7 @@ def test_second_batch_receives_exactly_last_three_accepted_beats(tmp_path):
     build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
 
     assert len(adapter.requests) == 2
-    continuity = json.loads(adapter.requests[1].split("CONTINUITY_LAST_THREE_ACCEPTED = ", 1)[1].split("\nBEATS", 1)[0])
+    continuity = json.loads(adapter.requests[1].split("CONTINUITY_LAST_THREE_ACCEPTED = ", 1)[1].split("\nACCEPTED_PROP_STATE", 1)[0])
     assert [item["beat"] for item in continuity] == [18, 19, 20]
 
 
@@ -115,7 +115,7 @@ class RepeatedBoundaryAdapter(RecordingAdapter):
         prompts = []
         for row in rows:
             text = "repeat shot" if (self.calls == 1 and row["beat"] >= 18) or (row["beat"] == 21) else f"unique shot {row['beat']}"
-            prompts.append({"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "content": text})
+            prompts.append({"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": text})
         return {"text": json.dumps({"prompts": prompts})}
 
 
@@ -140,7 +140,7 @@ class RetryAdapter(RecordingAdapter):
         rows = _rows_from_request(prompt)
         if self.calls in self.invalid_calls:
             return {"text": '{"prompts": [{"beat": 999, "prompt": "invalid"}]}' }
-        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "content": f"valid shot {row['beat']}"} for row in rows]})}
+        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": f"valid shot {row['beat']}"} for row in rows]})}
 
 
 def test_invalid_second_batch_retries_once_only(tmp_path):
@@ -207,10 +207,10 @@ class VisibilityAdapter:
 def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
     folder, _ = _four_beat_fixture(tmp_path)
     adapter = VisibilityAdapter({
-        1: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "content": "The traveller arrives at the old house."},
-        2: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "content": "The traveller hesitates at the closed door."},
-        3: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "content": "The traveller pushes the closed door with both hands."},
-        4: {"shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["key"], "content": "The old key lies on the ground beside the door."},
+        1: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "prop_state_changes": [], "content": "The traveller arrives at the old house."},
+        2: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "prop_state_changes": [], "content": "The traveller hesitates at the closed door."},
+        3: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "prop_state_changes": [], "content": "The traveller pushes the closed door with both hands."},
+        4: {"shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The old key lies on the ground beside the door."},
     })
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
     prompts = [item["prompt"] for item in result["batches"][0]["prompts"]]
@@ -227,10 +227,10 @@ def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
 def test_empty_environment_shot_has_no_implicit_entities(tmp_path):
     folder, _ = _four_beat_fixture(tmp_path)
     adapter = VisibilityAdapter({
-        1: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "content": "The empty hallway is silent."},
-        2: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "content": "The empty hallway remains still."},
-        3: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "content": "The closed doorway fills the frame."},
-        4: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "content": "The bare ground lies beside the door."},
+        1: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The empty hallway is silent."},
+        2: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The empty hallway remains still."},
+        3: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The closed doorway fills the frame."},
+        4: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The bare ground lies beside the door."},
     })
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
     assert all("old key" not in item["prompt"].lower() for item in result["batches"][0]["prompts"])
@@ -239,7 +239,7 @@ def test_empty_environment_shot_has_no_implicit_entities(tmp_path):
 
 def test_contradictory_object_visibility_retries_and_never_completes(tmp_path):
     folder, _ = _four_beat_fixture(tmp_path)
-    contradictory = {index: {"shot_type": "object", "visible_character_ids": ["traveller"], "visible_prop_ids": ["key"], "content": "The key is shown."} for index in range(1, 5)}
+    contradictory = {index: {"shot_type": "object", "visible_character_ids": ["traveller"], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The key is shown."} for index in range(1, 5)}
     adapter = VisibilityAdapter(contradictory)
     with pytest.raises(ValueError, match="object shot has conflicting visibility"):
         build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
@@ -282,7 +282,7 @@ def test_location_features_survive_closeup_return_and_batch_boundary(tmp_path):
                 else:
                     features = []
                     content = f"Intervening event {number}."
-                decisions.append({"beat": number, "scene_id": scene_id, "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": features, "content": content})
+                decisions.append({"beat": number, "scene_id": scene_id, "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": features, "prop_state_changes": [], "content": content})
             return {"text": json.dumps({"prompts": decisions})}
 
     adapter = LocationAdapter()

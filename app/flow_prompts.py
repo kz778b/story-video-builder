@@ -19,7 +19,7 @@ from .llm import LLM
 from .story_bible import STYLE_PRESETS, _validate as validate_story_bible
 from .settings import settings
 
-PROMPT_VERSION = "h3-flow-prompts-v4"
+PROMPT_VERSION = "h3-flow-prompts-v5"
 BATCH_SIZE = 20
 OUTPUT_NAME = "flow_prompts.json"
 
@@ -31,7 +31,7 @@ FLOW_RESPONSE_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {
                 "type": "object",
-                "required": ["beat", "scene_id", "shot_type", "visible_character_ids", "visible_prop_ids", "visible_location_feature_ids", "content"],
+                "required": ["beat", "scene_id", "shot_type", "visible_character_ids", "visible_prop_ids", "visible_location_feature_ids", "prop_state_changes", "content"],
                 "properties": {
                     "beat": {"type": "integer"},
                     "scene_id": {"type": "string"},
@@ -39,6 +39,8 @@ FLOW_RESPONSE_SCHEMA: dict[str, Any] = {
                     "visible_character_ids": {"type": "array", "items": {"type": "string"}},
                     "visible_prop_ids": {"type": "array", "items": {"type": "string"}},
                     "visible_location_feature_ids": {"type": "array", "items": {"type": "string"}},
+                    "prop_state_changes": {"type": "array", "items": {"type": "object", "required": ["prop_id", "properties"], "properties": {"prop_id": {"type": "string"}, "properties": {"type": "array", "items": {"type": "object", "required": ["name", "value"], "properties": {"name": {"type": "string"}, "value": {"type": "string"}}}}}}},
+                    "prop_state_changes": [],
                     "content": {"type": "string"},
                 },
             },
@@ -206,11 +208,61 @@ def _validate_visibility(item: dict[str, Any], beat: dict[str, Any], bible: dict
     unselected_prop = _mentions_unselected(content, set(prop_ids), bible["props"], "name")
     if unselected_prop:
         raise ValueError(f"beat {beat['beat']} content mentions unselected prop {unselected_prop}")
-    return {"scene_id": scene_id, "location_id": scene["location_id"], "visible_location_feature_ids": feature_ids, "shot_type": shot_type, "visible_character_ids": character_ids, "visible_prop_ids": prop_ids, "content": content.strip()}
+    return {"scene_id": scene_id, "location_id": scene["location_id"], "visible_location_feature_ids": feature_ids, "shot_type": shot_type, "visible_character_ids": character_ids, "visible_prop_ids": prop_ids, "prop_state_changes": _validate_prop_changes(item.get("prop_state_changes"), bible, beat["beat"]), "content": content.strip()}
 
 
-def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any]) -> str:
+def _validate_prop_changes(changes: Any, bible: dict[str, Any], beat: int) -> list[dict[str, Any]]:
+    if not isinstance(changes, list):
+        raise ValueError(f"beat {beat} prop_state_changes must be a list")
+    known = {item["id"] for item in bible["props"]}
+    result = []
+    for change in changes:
+        if not isinstance(change, dict) or not isinstance(change.get("prop_id"), str) or change["prop_id"] not in known:
+            raise ValueError(f"beat {beat} references an unknown prop state ID")
+        properties = change.get("properties")
+        if not isinstance(properties, list) or not properties:
+            raise ValueError(f"beat {beat} prop state properties are missing")
+        names = set()
+        values = []
+        for item in properties:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip() or not isinstance(item.get("value"), str) or not item["value"].strip():
+                raise ValueError(f"beat {beat} has malformed prop state")
+            if item["name"] in names:
+                raise ValueError(f"beat {beat} has conflicting prop state updates")
+            names.add(item["name"]); values.append({"name": item["name"], "value": item["value"]})
+        result.append({"prop_id": change["prop_id"], "properties": values})
+    return result
+
+
+def _apply_prop_changes(state: dict[str, list[dict[str, str]]], changes: list[dict[str, Any]]) -> dict[str, list[dict[str, str]]]:
+    updated = {key: [dict(item) for item in value] for key, value in state.items()}
+    for change in changes:
+        current = {item["name"]: item["value"] for item in updated.get(change["prop_id"], [])}
+        current.update({item["name"]: item["value"] for item in change["properties"]})
+        updated[change["prop_id"]] = [{"name": name, "value": current[name]} for name in sorted(current)]
+    return updated
+
+
+def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any], prop_state: dict[str, list[dict[str, str]]]) -> str:
     characters = {item["id"]: item for item in bible["characters"]}
+    props = {item["id"]: item for item in bible["props"]}
+    locations = {item["id"]: item for item in bible["locations"]}
+    location = locations[decision["location_id"]]
+    visible_features = [location["features_en"][int(identifier.rsplit(":", 1)[1])] for identifier in decision["visible_location_feature_ids"]]
+    location_text = f"Location: {location['name']}. Visible defining features: {'; '.join(visible_features)}." if visible_features else f"Location: {location['name']}."
+    if decision["shot_type"] == "character":
+        details = " ".join(_monochrome_details(characters[identifier]["appearance_en"], bible["style"]["id"]) for identifier in decision["visible_character_ids"])
+        subject = f"Visible stick figure character details: {details}."
+    elif decision["shot_type"] == "object":
+        details = "; ".join(f"{props[identifier]['name']}: {props[identifier]['appearance_en'].rstrip(' .')}" for identifier in decision["visible_prop_ids"])
+        states = "; ".join(f"{item['name']}: {item['value']}" for identifier in decision["visible_prop_ids"] for item in prop_state.get(identifier, []))
+        state_text = f" Established state: {states}." if states else ""
+        subject = f"Object-only shot. Show only these visible objects: {details}.{state_text} Nobody visible, no hands, and no other person."
+    else:
+        subject = "Environment-only shot. Show the setting with no visible characters, props, hands, or people."
+    content = decision["content"].strip().rstrip(" .")
+    return f"{_style_header(bible)} {location_text} {subject} {content}. no text, no letters, no numbers, no watermark"
+
     props = {item["id"]: item for item in bible["props"]}
     locations = {item["id"]: item for item in bible["locations"]}
     location = locations[decision["location_id"]]
@@ -258,7 +310,7 @@ def _validate_repeated_shots(prompts: list[dict[str, Any]], prior: list[dict[str
         keys = keys[-3:]
 
 
-def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: list[str], continuity: list[dict[str, Any]] | None = None, feedback: str | None = None) -> str:
+def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: list[str], continuity: list[dict[str, Any]] | None = None, prop_state: dict[str, list[dict[str, str]]] | None = None, feedback: str | None = None) -> str:
     style = bible["style"]
     context = {
         "style": style,
@@ -270,6 +322,7 @@ def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: li
     }
     rows = [{"beat": item["beat"], "text": item["text"]} for item in beats]
     continuity = continuity or []
+    prop_state = prop_state or {}
     retry = f"\nValidation feedback to correct only this batch: {feedback}" if feedback else ""
     return f"""Choose a coherent visibility decision and scene-specific content for each supplied narration beat.
 Return JSON only as {{"prompts":[{{"beat": number, "scene_id": string, "shot_type": "character|object|environment", "visible_character_ids": [string], "visible_prop_ids": [string], "visible_location_feature_ids": [string], "content": string}}]}}.
@@ -281,6 +334,7 @@ Content must describe only the current scene event and must not include style, f
 Do not mention unselected characters or props in content. Preserve each beat's event and do not invent or reveal later events.
 VISUAL_GUIDE = {json.dumps(context, ensure_ascii=False)}
 CONTINUITY_LAST_THREE_ACCEPTED = {json.dumps(continuity, ensure_ascii=False)}
+ACCEPTED_PROP_STATE = {json.dumps(prop_state, ensure_ascii=False)}
 BEATS = {json.dumps(rows, ensure_ascii=False)}{retry}"""
 
 
@@ -363,6 +417,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
         for batch in existing.get("batches", []):
             if isinstance(batch, dict) and batch.get("status") == "completed":
                 completed[int(batch["batch"])] = batch
+    prop_state: dict[str, list[dict[str, str]]] = {}
     batches: list[dict[str, Any]] = []
     for start in range(0, total, BATCH_SIZE):
         batch_number = start // BATCH_SIZE + 1
@@ -370,6 +425,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
         requested = [item["beat"] for item in selected]
         if batch_number in completed and [p.get("beat") for p in completed[batch_number].get("prompts", [])] == requested:
             batches.append(completed[batch_number])
+            prop_state = {key: [dict(item) for item in value] for key, value in completed[batch_number].get("state_after", {}).items()}
             continue
         state = {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
                  "mode": mode_name, "model": model, "total_beats": total,
@@ -379,7 +435,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             if adapter is None:
                 raise RuntimeError("live Flow prompt generation requires an adapter")
             continuity = _continuity_context(batches, {item["beat"]: item for item in beats["beats"]})
-            request_prompt = _batch_prompt(selected, bible, genres, continuity)
+            request_prompt = _batch_prompt(selected, bible, genres, continuity, prop_state)
             prompts = None
             feedback = None
             for attempt in range(2):
@@ -387,19 +443,23 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                     raw = _call(adapter, job["id"], request_prompt)
                     supplied = _validate_batch(_parse_json(raw), requested, bible)
                     finalized = []
+                    batch_state = {key: [dict(item) for item in value] for key, value in prop_state.items()}
                     for beat, item in zip(selected, supplied):
+                        item["prop_state_changes"] = _validate_prop_changes(item["prop_state_changes"], bible, beat["beat"])
+                        batch_state = _apply_prop_changes(batch_state, item["prop_state_changes"])
                         decision = _validate_visibility(item, beat, bible)
-                        prompt = _finalize_prompt(decision, bible)
-                        finalized.append({"beat": item["beat"], "prompt": prompt, "shot_type": decision["shot_type"]})
+                        prompt = _finalize_prompt(decision, bible, batch_state)
+                        finalized.append({"beat": item["beat"], "prompt": prompt, "shot_type": decision["shot_type"], "prop_state_changes": item["prop_state_changes"]})
                     prior = [item for batch in batches for item in batch.get("prompts", [])]
                     _validate_repeated_shots(finalized, prior)
                     prompts = finalized
+                    next_state = batch_state
                     break
                 except ValueError as exc:
                     if attempt == 1:
                         raise
                     feedback = str(exc)
-                    request_prompt = _batch_prompt(selected, bible, genres, continuity, feedback)
+                    request_prompt = _batch_prompt(selected, bible, genres, continuity, prop_state, feedback)
             if prompts is None:
                 raise ValueError("Flow prompt batch was not accepted")
         else:
@@ -412,14 +472,17 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                     "shot_type": "environment",
                     "visible_character_ids": [],
                     "visible_prop_ids": [],
+                    "prop_state_changes": [],
                     "content": f"Show the visual event implied by this narration beat without adding events: {beat['text']}",
                 }
-                prompt = _finalize_prompt(decision, bible)
+                prompt = _finalize_prompt(decision, bible, prop_state)
                 prompts.append({"beat": beat["beat"], "prompt": prompt, "shot_type": decision["shot_type"]})
             prior = [item for batch in batches for item in batch.get("prompts", [])]
             _validate_repeated_shots(prompts, prior)
+        if live:
+            prop_state = next_state
         batches.append({"batch": batch_number, "start_beat": requested[0], "end_beat": requested[-1],
-                        "status": "completed", "prompts": prompts})
+                        "status": "completed", "prompts": prompts, "state_after": prop_state})
         write_json(output, {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
                             "mode": mode_name, "model": model, "total_beats": total,
                             "completed_batches": len(batches), "batches": batches})
