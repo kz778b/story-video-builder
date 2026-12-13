@@ -40,7 +40,6 @@ FLOW_RESPONSE_SCHEMA: dict[str, Any] = {
                     "visible_prop_ids": {"type": "array", "items": {"type": "string"}},
                     "visible_location_feature_ids": {"type": "array", "items": {"type": "string"}},
                     "prop_state_changes": {"type": "array", "items": {"type": "object", "required": ["prop_id", "properties"], "properties": {"prop_id": {"type": "string"}, "properties": {"type": "array", "items": {"type": "object", "required": ["name", "value"], "properties": {"name": {"type": "string"}, "value": {"type": "string"}}}}}}},
-                    "prop_state_changes": [],
                     "content": {"type": "string"},
                 },
             },

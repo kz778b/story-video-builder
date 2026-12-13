@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from app.flow_prompts import BATCH_SIZE, build_flow_prompts_for_job, read_flow_prompts_for_job
+from app.flow_prompts import BATCH_SIZE, FLOW_RESPONSE_SCHEMA, build_flow_prompts_for_job, read_flow_prompts_for_job
+from app.story_bible import RESPONSE_SCHEMA
 
 
 def bible():
@@ -87,6 +88,22 @@ class RecordingAdapter(FakeAdapter):
 
 def _rows_from_request(prompt):
     return json.loads(prompt.split("BEATS = ", 1)[1].split("\n", 1)[0])
+
+
+def test_gemini_sdk_prepares_h2_and_h3_schemas_without_transport():
+    pytest.importorskip("google.genai")
+    from google.genai import types
+    from google.genai import _transformers
+
+    for schema in (RESPONSE_SCHEMA, FLOW_RESPONSE_SCHEMA):
+        config = types.GenerateContentConfig(
+            responseMimeType="application/json",
+            responseSchema=schema,
+            maxOutputTokens=8000,
+            thinkingConfig=types.ThinkingConfig(thinkingBudget=0),
+        )
+        converted = _transformers.t_schema(None, config.response_schema)
+        assert converted is not None
 
 
 def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
