@@ -13,9 +13,11 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .jobs import JobStore, lock_for, now
-from .llm import sanitize_error
-from .media import import_from, media_root, plan_scenes, preview, read_artifact, redo, scene_summary, ensure_script
-from .flow_prompts import export_flow_prompts, read_flow_prompts_for_job
+from .llm import LLM, sanitize_error
+from .media import import_from, media_root, mp3_duration_seconds, plan_scenes, preview, read_artifact, redo, scene_summary, ensure_script
+from .flow_prompts import export_flow_prompts, live_flow_status, read_flow_prompts_for_job, read_review_draft_for_job
+from .story_bible import PRESET_VERSION as STYLE_PRESET_VERSION
+from .story_bible import PRESENTATION_STYLES, STYLE_PRESETS, build_story_bible_for_job, style_card_description
 from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
@@ -29,6 +31,25 @@ pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
 _ACTIVE_JOBS: set[str] = set()
 _ACTIVE_JOBS_LOCK = Lock()
+_LIVE_FLOW_RUNNING: set[str] = set()
+_LIVE_FLOW_STATUS: dict[str, dict[str, Any]] = {}
+_LIVE_FLOW_LOCK = Lock()
+_DELETE_ALL_LOCK = Lock()
+
+
+def _live_flow_snapshot(job_id: str) -> dict[str, Any] | None:
+    with _LIVE_FLOW_LOCK:
+        status = _LIVE_FLOW_STATUS.get(job_id)
+        return dict(status) if status else None
+
+
+def _set_live_flow_status(job_id: str, **updates: Any) -> None:
+    with _LIVE_FLOW_LOCK:
+        status = {"running": False, "state": "idle", "message_my": "", "updated_at": now()}
+        status.update(_LIVE_FLOW_STATUS.get(job_id, {}))
+        status.update(updates)
+        status["updated_at"] = now()
+        _LIVE_FLOW_STATUS[job_id] = status
 
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_NARRATION_BYTES = 200 * 1024 * 1024
@@ -42,23 +63,155 @@ def _job_folder(job_id: str) -> Path:
     return store.path(job_id)
 
 
-def _voice_fields(folder: Path) -> dict[str, bool]:
+_MP3_DURATION_CACHE: dict[tuple[str, int, int], float | None] = {}
+_MP3_DURATION_CACHE_LOCK = Lock()
+
+
+def _measured_mp3_seconds(path: Path) -> float | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    with _MP3_DURATION_CACHE_LOCK:
+        if key in _MP3_DURATION_CACHE:
+            return _MP3_DURATION_CACHE[key]
+    measured = mp3_duration_seconds(path)
+    with _MP3_DURATION_CACHE_LOCK:
+        _MP3_DURATION_CACHE[key] = measured
+    return measured
+
+
+def _format_mm_ss(seconds: float) -> str:
+    whole = int(round(seconds))
+    hours, remainder = divmod(whole, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def _timing_seconds(folder: Path) -> float | None:
+    """Timeline length from voice status.json chunks (never presented as an
+    MP3 measurement; status.json stays the beat-timing source)."""
+    try:
+        data = json.loads((folder / "voice_job" / "status.json").read_text(encoding="utf-8"))
+        chunks = data.get("chunks") if isinstance(data, dict) else None
+        if not isinstance(chunks, list) or not chunks:
+            return None
+        ends = [float(chunk["end_seconds"]) for chunk in chunks
+                if isinstance(chunk, dict) and _is_number(chunk.get("end_seconds"))]
+        return round(max(ends), 3) if ends else None
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _voice_fields(folder: Path) -> dict[str, Any]:
     voice_dir = folder / "voice_job"
-    narration_exists = (voice_dir / "narration.mp3").is_file()
+    narration_path = voice_dir / "narration.mp3"
+    narration_exists = narration_path.is_file()
     voice_status_exists = (voice_dir / "status.json").is_file()
+    duration_seconds: float | None = None
+    duration_source: str | None = None
+    if narration_exists:
+        duration_seconds = _measured_mp3_seconds(narration_path)
+        duration_source = "mp3" if duration_seconds is not None else None
+    if duration_seconds is None and voice_status_exists:
+        duration_seconds = _timing_seconds(folder)
+        duration_source = "timing" if duration_seconds is not None else None
+    if duration_source == "mp3":
+        duration_label_my = f"MP3 duration {_format_mm_ss(duration_seconds)} ({duration_seconds:.1f}s)"
+    elif duration_source == "timing":
+        duration_label_my = f"Timing duration {_format_mm_ss(duration_seconds)} ({duration_seconds:.1f}s)"
+    else:
+        duration_label_my = "Duration မသိရသေးပါ"
+    inferred_genres: list[str] = []
+    try:
+        bible = json.loads((voice_dir / "story_bible.json").read_text(encoding="utf-8"))
+        raw_inferred = bible.get("inferred_genres") if isinstance(bible, dict) else None
+        if isinstance(raw_inferred, list):
+            inferred_genres = [item.strip() for item in raw_inferred if isinstance(item, str) and item.strip()][:3]
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        pass
     return {
         "narration_exists": narration_exists,
         "voice_status_exists": voice_status_exists,
         "voice_result_ready": narration_exists and voice_status_exists,
+        "duration_seconds": duration_seconds,
+        "duration_source": duration_source,
+        "duration_label_my": duration_label_my,
+        "inferred_genres": inferred_genres,
     }
 
 
 def _flow_fields(folder: Path) -> dict[str, Any]:
+    config = settings()
     try:
-        view = read_flow_prompts_for_job(folder, config=settings())
+        official = read_flow_prompts_for_job(folder, config=config)
     except (FileNotFoundError, ValueError, OSError):
-        return {"flow_prompts_ready": False, "flow_prompts": None}
-    return {"flow_prompts_ready": bool(view.get("ready")), "flow_prompts": view if view.get("ready") else {"error": view.get("error", "Flow prompts are not ready.")}}
+        official = {"ready": False, "error": "Flow prompt output is missing or invalid."}
+    job_id = folder.name
+    # Snapshot before computing the (comparatively slow) live status, so a
+    # worker finishing in between yields running+fresh data (next poll is
+    # consistent) rather than complete+stale data in the same response.
+    snapshot = _live_flow_snapshot(job_id)
+    try:
+        live_status = live_flow_status(folder, config=config)
+    except Exception:
+        live_status = {}
+    draft = live_status.get("draft") if isinstance(live_status.get("draft"), dict) else None
+    running = bool(snapshot and snapshot.get("running"))
+    official_ready = bool(official.get("ready"))
+    official_live = official_ready and official.get("mode") == "live"
+    if official_live:
+        view: dict[str, Any] = {**official, "source": "official", "draft_ready": False}
+        ready = True
+    elif draft and draft.get("draft_ready") and draft.get("entries"):
+        view = {**draft, "ready": False, "source": "review_draft"}
+        ready = False
+    elif official_ready:
+        view = {**official, "source": "official", "draft_ready": False}
+        ready = True
+    else:
+        view = {"error": official.get("error", "Flow prompts are not ready.")}
+        ready = False
+    total_beats = int(live_status.get("total_beats") or view.get("total_beats") or 0)
+    total_batches = int(live_status.get("total_batches") or 0)
+    remaining = int(live_status.get("remaining_batches") or 0)
+    available = int(live_status.get("available_beats") or 0)
+    visible = bool(live_status.get("beats_available")) and not official_live and remaining > 0
+    if running:
+        label = "ထုတ်လုပ်နေသည်…"
+    elif remaining < total_batches or (draft and draft.get("entries")):
+        label = "ကျန်တဲ့ Prompt များ ဆက်ထုတ်ရန်"
+    else:
+        label = "Gemini နဲ့ Prompt အစစ်ထုတ်ရန်"
+    selected_style = live_status.get("selected_style_id") if live_status.get("selected_style_id") in STYLE_PRESETS else None
+    if selected_style is None:
+        # live_flow_status short-circuits before beats exist (e.g. a just-created
+        # job whose style came from the create form); the saved per-job
+        # preference in job.json is still authoritative for display.
+        try:
+            saved_style = json.loads((folder / "job.json").read_text(encoding="utf-8")).get("flow_style")
+            if isinstance(saved_style, dict) and saved_style.get("preset_id") in STYLE_PRESETS:
+                selected_style = saved_style["preset_id"]
+        except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+            pass
+    generated_style = live_status.get("generated_style_id") or view.get("style_id")
+    if generated_style not in STYLE_PRESETS:
+        generated_style = None
+    return {
+        "flow_prompts_ready": ready,
+        "flow_prompts": view if (ready or view.get("draft_ready") or "error" in view) else {"error": view.get("error", "Flow prompts are not ready.")},
+        "flow_live_status": snapshot,
+        "flow_style_options": [{"id": preset_id, "description": style_card_description(preset_id), "selected": preset_id == selected_style}
+                               for preset_id in STYLE_PRESETS],
+        "flow_selected_style": selected_style,
+        "flow_generated_style": generated_style,
+        "flow_live_action": {"visible": visible, "label_my": label if visible else "", "running": running,
+                             "remaining_batches": remaining, "total_batches": total_batches,
+                             "available_beats": available, "total_beats": total_beats,
+                             "selected_style_id": selected_style, "generated_style_id": generated_style,
+                             "h2_needed": bool(live_status.get("h2_needed")), "model": live_status.get("model")},
+    }
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -191,6 +344,84 @@ def run_job(job_id: str) -> None:
         if not deferred_cleanup:
             _finish_owned_job(job_id)
 
+def _make_live_adapter(folder: Path, config: dict[str, Any]) -> Any:
+    return LLM(JobStore(folder.parent), config=config)
+
+
+def _live_flow_error_my(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    lowered = text.lower()
+    if "429" in lowered or "quota" in lowered or "resource_exhausted" in lowered or "rate limit" in lowered:
+        return "Gemini quota/rate limit ပြဿနာကြောင့် ရပ်သွားပါသည်။ အနည်းငယ်စောင့်ပြီး ပြန်ကြိုးစားပါ။ ရပြီးသား live draft များ ပျက်မသွားပါ။"
+    if "not supported for the api use" in lowered or "user location is not supported" in lowered:
+        return "လက်ရှိ network နေရာမှ Gemini API ကို သုံးမရပါ။ Gemini ပံ့ပိုးသော နိုင်ငံ/region မှ server သို့မဟုတ် network ဖြင့် ထပ်စမ်းပါ။ ရပြီးသား live draft များ ပျက်မသွားပါ။"
+    if "not valid json" in lowered or "no text" in lowered or "returned no text" in lowered or "could not be parsed" in lowered:
+        return "Gemini မှ ဖတ်မရသော အဖြေ ပြန်လာသဖြင့် ရပ်သွားပါသည်။ ရပြီးသား live draft များ ပျက်မသွားပါ။"
+    return f"Gemini live prompt ထုတ်လုပ်မှု မအောင်မြင်ပါ။ ရပြီးသား live draft များ ပျက်မသွားပါ။ ({sanitize_error(str(exc))[:160]})"
+
+
+def _run_live_flow(job_id: str) -> None:
+    """Background live H2 (if needed) + H3 review-draft generation for one job.
+
+    Job-scoped live override only: global settings/files are never mutated.
+    Retries are zero; a flagged batch stops this run with its draft saved.
+    """
+    try:
+        folder = store.path(job_id)
+    except FileNotFoundError:
+        with _LIVE_FLOW_LOCK:
+            _LIVE_FLOW_RUNNING.discard(job_id)
+        return
+    try:
+        if store.deletion_requested(job_id):
+            _set_live_flow_status(job_id, running=False, state="deleted", message_my="Job ဖျက်ရန် တောင်းဆိုထားပြီးဖြစ်သည်။")
+            return
+        config = dict(settings())
+        config["stub_mode"] = False
+        config["provider"] = config.get("provider") or "gemini"
+        if not config.get("model"):
+            config["model"] = "gemini-2.5-flash"
+        config["flow_validation_retries"] = 0
+        adapter = _make_live_adapter(folder, config)
+        saved_style = store.load(job_id).get("flow_style")
+        selected_style = saved_style.get("preset_id") if isinstance(saved_style, dict) and saved_style.get("preset_id") in STYLE_PRESETS else None
+        build_story_bible_for_job(folder, adapter=adapter, config=config, mode="live", style_preset=selected_style)
+        if store.deletion_requested(job_id):
+            _set_live_flow_status(job_id, running=False, state="deleted", message_my="Job ဖျက်ရန် တောင်းဆိုထားပြီးဖြစ်သည်။")
+            return
+        from .flow_prompts import build_flow_prompts_for_job
+        try:
+            result = build_flow_prompts_for_job(folder, adapter=adapter, config=config, continue_from_review_draft=True)
+        except ValueError as exc:
+            message = str(exc)
+            lowered = message.lower()
+            if any(marker in lowered for marker in ("not valid json", "no text", "returned no text", "prompts list")):
+                _set_live_flow_status(job_id, running=False, state="error", message_my=_live_flow_error_my(exc))
+            else:
+                _set_live_flow_status(job_id, running=False, state="needs_review",
+                                      message_my=f"Live prompt draft သိမ်းပြီးပါပြီ။ ပြန်စစ်ရန် entry ပါဝင်သည် — {sanitize_error(message)[:200]}. အောက်က draft ထဲမှ entry ကို ကြည့်ပြီး Copy လုပ်ပါ။")
+            return
+        if result.get("review_draft_complete"):
+            _set_live_flow_status(job_id, running=False, state="draft_complete",
+                                  message_my="Live prompt draft အားလုံး ရပါပြီ။ (Official validated output အဖြစ် မထုတ်သေးပါ — draft ထဲမှ prompt များကို Flow တွင် ကူးသုံးနိုင်ပါသည်။)")
+        else:
+            _set_live_flow_status(job_id, running=False, state="needs_review",
+                                  message_my="Live prompt draft အချို့ ရပါပြီ။ ကျန်တဲ့ batches များကို ဆက်ထုတ်ရန် ခလုတ်ကို ထပ်နှိပ်ပါ။")
+    except Exception as exc:  # quota / network / provider failures: progress stays on disk
+        _set_live_flow_status(job_id, running=False, state="error", message_my=_live_flow_error_my(exc))
+    finally:
+        with _LIVE_FLOW_LOCK:
+            _LIVE_FLOW_RUNNING.discard(job_id)
+            current = _LIVE_FLOW_STATUS.get(job_id, {})
+            current["running"] = False
+            current["updated_at"] = now()
+            _LIVE_FLOW_STATUS[job_id] = current
+        try:
+            store.finish_deletion(job_id)
+        except Exception:
+            pass
+
+
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(ROOT / "static" / "index.html")
@@ -201,7 +432,26 @@ def health() -> dict[str, str]:
 
 @app.post("/api/jobs", status_code=202)
 def create_job(request: CreateJobRequest) -> dict:
-    state = store.create(request.model_dump())
+    payload = request.model_dump()
+    style_id = payload.pop("style_id", None)  # per-job preference, not a job input
+    presentation = payload.pop("presentation", None)  # mapped below; not a job input
+    # New jobs have exactly two presentation choices: Theory -> B1,
+    # History -> A5. The choice is required, validated here, and stored via
+    # the existing per-job flow_style field (never a second style field).
+    mapped_style = None
+    if presentation is not None:
+        if presentation not in PRESENTATION_STYLES:
+            raise HTTPException(422, "မှန်ကန်သော presentation ကို ရွေးချယ်ပါ (theory သို့မဟုတ် history)။")
+        mapped_style = PRESENTATION_STYLES[presentation]
+    if style_id is not None and style_id not in PRESENTATION_STYLES.values():
+        raise HTTPException(422, "job အသစ်အတွက် Theory (B1) သို့မဟုတ် History (A5) style ကိုသာ ရွေးချယ်နိုင်ပါသည်။")
+    if mapped_style is not None and style_id is not None and mapped_style != style_id:
+        raise HTTPException(422, "Presentation နှင့် style မကိုက်ညီပါ — Theory နှင့် B1၊ History နှင့် A5 ဖြစ်ရပါမည်။")
+    chosen_style = style_id or mapped_style
+    if chosen_style is None:
+        raise HTTPException(422, "တင်ဆက်မှု ပုံစံကို ရွေးချယ်ပါ — Theory (B1) သို့မဟုတ် History (A5)။")
+    state = store.create(payload)
+    store.save_flow_style(state["id"], chosen_style, STYLE_PRESET_VERSION)
     WORKERS.submit(run_job, state["id"])
     return store.load(state["id"])
 
@@ -215,6 +465,77 @@ def list_jobs() -> list[dict]:
         job["deletion_requested"] = (store.path(job["id"]) / ".delete_requested").is_file()
     return jobs
 
+def _delete_one_job(job_id: str) -> dict[str, Any]:
+    """Delete exactly one job folder, or mark it pending if a writer is active.
+
+    Never touches the store root or any other job. A stale queued/running
+    status with no active worker in this process is normalized to failed
+    first, so such a job does not become permanently undeletable.
+    """
+    if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id):
+        return {"id": job_id, "status": "failed", "message": "Job ID မမှန်ကန်ပါ။"}
+    try:
+        state = store.load(job_id)
+    except FileNotFoundError:
+        return {"id": job_id, "status": "failed", "message": "Job မတွေ့ပါ။"}
+    except Exception as exc:
+        return {"id": job_id, "status": "failed", "message": sanitize_error(str(exc))[:200]}
+    with _LIVE_FLOW_LOCK:
+        live_running = job_id in _LIVE_FLOW_RUNNING
+    with _ACTIVE_JOBS_LOCK:
+        pipeline_active = job_id in _ACTIVE_JOBS
+    if live_running or pipeline_active:
+        try:
+            store.request_deletion(job_id)
+            return {"id": job_id, "status": "pending", "message": "လုပ်ဆောင်နေသောကြောင့် ပြီးဆုံးသည်နှင့် ဖျက်ရန် တောင်းဆိုထားပါသည်။"}
+        except Exception as exc:
+            return {"id": job_id, "status": "failed", "message": sanitize_error(str(exc))[:200]}
+    try:
+        if state.get("status") in {"queued", "running"}:
+            with lock_for(job_id):
+                current = store.load(job_id)
+                current["status"] = "failed"
+                current["error"] = "stale status cleared for deletion (no active worker)"
+                store.save(current)
+        store.delete(job_id)
+        return {"id": job_id, "status": "deleted", "message": "ဖျက်ပြီးပါပြီ။"}
+    except FileNotFoundError:
+        return {"id": job_id, "status": "failed", "message": "Job မတွေ့ပါ။"}
+    except Exception as exc:
+        return {"id": job_id, "status": "failed", "message": sanitize_error(str(exc))[:200]}
+
+
+@app.get("/api/jobs/delete-all/preflight")
+def delete_all_preflight() -> dict[str, Any]:
+    """Snapshot the explicit job IDs present right now (read-only).
+
+    The confirmation POST deletes only these IDs; jobs created later are
+    never swept up by re-listing the store.
+    """
+    ids = [job["id"] for job in store.list() if isinstance(job, dict) and isinstance(job.get("id"), str)]
+    return {"ids": ids, "count": len(ids)}
+
+
+@app.post("/api/jobs/delete-all")
+def delete_all_jobs(payload: dict[str, Any]) -> dict[str, Any]:
+    # The UI sends this only from an explicit OK click on the confirmation
+    # dialog (snapshot-bound); there is no typed-phrase step any more.
+    if not isinstance(payload, dict) or payload.get("confirm") is not True:
+        raise HTTPException(422, "ဖျက်ရန် အတည်ပြုချက် (OK) လိုအပ်သည်။")
+    ids = payload.get("job_ids")
+    if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
+        raise HTTPException(422, "ဖျက်ရန် job စာရင်း မမှန်ကန်ပါ။")
+    if not _DELETE_ALL_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "Job အားလုံးဖျက်ခြင်း လုပ်ဆောင်နေဆဲဖြစ်သည်။ ခဏစောင့်ပါ။")
+    try:
+        results = [_delete_one_job(job_id) for job_id in ids]
+    finally:
+        _DELETE_ALL_LOCK.release()
+    counts = {name: sum(1 for item in results if item["status"] == name) for name in ("deleted", "pending", "failed")}
+    return {"deleted": counts["deleted"], "pending": counts["pending"], "failed": counts["failed"],
+            "requested": len(ids), "results": results}
+
+
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict:
     try:
@@ -226,23 +547,14 @@ def get_job(job_id: str) -> dict:
 
 @app.delete("/api/jobs/{job_id}")
 def delete_job(job_id: str) -> dict[str, Any]:
-    try:
-        state = store.load(job_id)
-        status = state.get("status")
-        if status in {"queued", "running"}:
-            with _ACTIVE_JOBS_LOCK:
-                active = job_id in _ACTIVE_JOBS
-            if not active:
-                store.delete(job_id)
-                return {"deleted": True, "pending": False}
-            store.request_deletion(job_id)
-            return {"deleted": False, "pending": True, "message": "ရပ်ပြီး ဖျက်နေသည်…"}
-        store.delete(job_id)
+    result = _delete_one_job(job_id)
+    if result["status"] == "deleted":
         return {"deleted": True, "pending": False}
-    except FileNotFoundError as exc:
-        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
-    except RuntimeError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    if result["status"] == "pending":
+        return {"deleted": False, "pending": True, "message": "ရပ်ပြီး ဖျက်နေသည်…"}
+    if "မတွေ့ပါ" in result["message"]:
+        raise HTTPException(404, "Job မတွေ့ပါ။")
+    raise HTTPException(409, result["message"])
 
 @app.get("/api/jobs/{job_id}/stages/{stage}")
 def get_stage(job_id: str, stage: str) -> dict:
@@ -387,6 +699,108 @@ def download_flow_prompts(job_id: str):
         return FileResponse(path, media_type="text/plain; charset=utf-8", filename=f"flow-prompts-{job_id}.txt", content_disposition_type="attachment")
     except FileNotFoundError as exc:
         raise HTTPException(404, "Job not found") from exc
+
+@app.get("/api/jobs/{job_id}/flow-prompts/live-preflight")
+def flow_live_preflight(job_id: str) -> dict[str, Any]:
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    status = live_flow_status(folder, config=settings())
+    snapshot = _live_flow_snapshot(job_id)
+    running = bool(snapshot and snapshot.get("running"))
+    summary = {key: value for key, value in status.items() if key != "draft"}
+    return {**summary, "running": running,
+            "can_start": bool(status.get("beats_available") and status.get("remaining_batches") and not running)}
+
+@app.put("/api/jobs/{job_id}/flow-style")
+def save_flow_style(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Save this job's visual-style preference. Never triggers generation."""
+    if not isinstance(payload, dict) or payload.get("style_id") not in STYLE_PRESETS:
+        raise HTTPException(422, "မှန်ကန်သော style preset (A1, A2, A3, A7, B9) ကို ရွေးချယ်ပါ။")
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    with _LIVE_FLOW_LOCK:
+        live_running = job_id in _LIVE_FLOW_RUNNING
+    with _ACTIVE_JOBS_LOCK:
+        pipeline_active = job_id in _ACTIVE_JOBS
+    if live_running or pipeline_active:
+        raise HTTPException(409, "ထုတ်လုပ်နေစဉ်အတွင်း style ပြောင်း၍မရပါ။ ပြီးဆုံးပြီးမှ ပြောင်းပါ။")
+    try:
+        state = store.save_flow_style(job_id, payload["style_id"], STYLE_PRESET_VERSION)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    status = live_flow_status(folder, config=settings())
+    return {"job_id": job_id, "style_id": payload["style_id"], "preset_version": STYLE_PRESET_VERSION,
+            "selected_style": state.get("flow_style"), "generated_style_id": status.get("generated_style_id")}
+
+
+@app.post("/api/jobs/{job_id}/flow-prompts/generate-live", status_code=202)
+def start_flow_live(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict) or payload.get("confirm") is not True:
+        raise HTTPException(422, "Gemini သို့ ပို့ရန် အရင်ဆုံးအတည်ပြုချက် လိုအပ်သည်။")
+    try:
+        folder = _job_folder(job_id)
+        current = store.load(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    # A new live generation always needs an explicit style choice: from the
+    # request payload, or the preference already saved on this job. Never
+    # silently fall back to a default preset.
+    saved = current.get("flow_style")
+    saved_style = saved.get("preset_id") if isinstance(saved, dict) and saved.get("preset_id") in STYLE_PRESETS else None
+    requested_style = payload.get("style_id")
+    if requested_style is not None and requested_style not in STYLE_PRESETS:
+        raise HTTPException(422, "မှန်ကန်သော style preset (A1, A2, A3, A7, B9) ကို ရွေးချယ်ပါ။")
+    chosen_style = requested_style or saved_style
+    if not chosen_style:
+        raise HTTPException(422, "Style အရင်ရွေးချယ်ပါ။ Style မရွေးဘဲ live generation စတင်၍မရပါ။")
+    with _LIVE_FLOW_LOCK:
+        if job_id in _LIVE_FLOW_RUNNING:
+            raise HTTPException(409, "ဒီ job အတွက် Gemini prompt ထုတ်လုပ်နေပြီးဖြစ်သည်။")
+        with _ACTIVE_JOBS_LOCK:
+            pipeline_active = job_id in _ACTIVE_JOBS
+        if pipeline_active:
+            raise HTTPException(409, "ဒီ job ကို pipeline က လုပ်ဆောင်နေဆဲဖြစ်သည်။ ပြီးမှ ထပ်ကြိုးစားပါ။")
+        _LIVE_FLOW_RUNNING.add(job_id)
+    if chosen_style != saved_style:
+        try:
+            store.save_flow_style(job_id, chosen_style, STYLE_PRESET_VERSION)
+        except FileNotFoundError as exc:
+            with _LIVE_FLOW_LOCK:
+                _LIVE_FLOW_RUNNING.discard(job_id)
+            raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    _set_live_flow_status(job_id, running=True, state="running", message_my="Gemini နဲ့ prompt ထုတ်လုပ်နေသည်…")
+    try:
+        WORKERS.submit(_run_live_flow, job_id)
+    except Exception:
+        with _LIVE_FLOW_LOCK:
+            _LIVE_FLOW_RUNNING.discard(job_id)
+        raise HTTPException(409, "background worker မစတင်နိုင်ပါ။ ထပ်ကြိုးစားပါ။")
+    return {"started": True, "job_id": job_id, "style_id": chosen_style, "status": _live_flow_snapshot(job_id)}
+
+@app.get("/api/jobs/{job_id}/flow-prompts-review-draft.txt")
+def download_flow_review_draft(job_id: str):
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job not found") from exc
+    view = read_review_draft_for_job(folder, config=settings())
+    if not view.get("draft_ready") or not view.get("entries"):
+        raise HTTPException(404, "Live review draft မရှိသေးပါ။")
+    lines = ["LIVE REVIEW DRAFT — NOT OFFICIAL VALIDATED OUTPUT", f"Model: {view.get('model')}", f"Entries: {len(view['entries'])} / {view.get('total_beats')}", ""]
+    for index, entry in enumerate(view["entries"], 1):
+        label = "READY TO COPY" if entry.get("status") == "composed" else "NEEDS REVIEW"
+        lines.extend([f"{index}. Beat {entry['beat']} — {label}", entry.get("prompt", "")])
+        if entry.get("reason"):
+            lines.append(f"Needs review: {entry['reason']}")
+        lines.append("")
+    path = folder / "voice_job" / ".flow-prompts-review-download.txt"
+    _atomic_write_bytes(path, "\n".join(lines).encode("utf-8"))
+    return FileResponse(path, media_type="text/plain; charset=utf-8", filename=f"flow-prompts-review-draft-{job_id}.txt", content_disposition_type="attachment")
+
 @app.get("/api/jobs/{job_id}/voice/chunks/download")
 def download_voice_chunks(job_id: str):
     try:

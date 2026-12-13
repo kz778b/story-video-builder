@@ -18,7 +18,11 @@ from typing import Any
 from .beats import TOLERANCE
 from .jobs import read_json, write_json
 from .llm import LLM
-from .story_bible import STYLE_PRESETS, _validate as validate_story_bible
+from .story_bible import LEGACY_PRESET_VERSION as STORY_BIBLE_LEGACY_PRESET_VERSION
+from .story_bible import LEGACY_STYLE_IDS as STORY_BIBLE_LEGACY_STYLE_IDS
+from .story_bible import PRESET_VERSION as STORY_BIBLE_PRESET_VERSION
+from .story_bible import PROMPT_VERSION as STORY_BIBLE_PROMPT_VERSION
+from .story_bible import STYLE_PRESETS, _validate as validate_story_bible, style_description
 from .settings import settings
 
 PROMPT_VERSION = "h3-flow-prompts-v5"
@@ -72,8 +76,12 @@ def _input(folder: Path) -> tuple[str, list[str], dict[str, Any], dict[str, Any]
     genres = inputs.get("genres")
     if not isinstance(script, str) or not script.strip():
         raise ValueError("job script must not be blank")
-    if not isinstance(genres, list) or not genres or any(not isinstance(item, str) or not item.strip() for item in genres):
-        raise ValueError("job genres must not be blank")
+    if genres is None or genres == []:
+        genres = []  # script-only jobs: genre is inferred in H2, never blocking H3
+    elif isinstance(genres, list) and genres and all(isinstance(item, str) and item.strip() for item in genres):
+        genres = [item.strip() for item in genres]
+    else:
+        raise ValueError("job genres must be a list of non-blank strings when supplied")
 
     beats = _read(folder / "voice_job" / "beats.json", "voice_job/beats.json")
     bible = _read(folder / "voice_job" / "story_bible.json", "voice_job/story_bible.json")
@@ -126,7 +134,7 @@ def _scene_for_beat(beat: dict[str, Any], bible: dict[str, Any]) -> dict[str, An
 
 def _style_header(bible: dict[str, Any]) -> str:
     style = bible["style"]
-    preset = STYLE_PRESETS[style["id"]]
+    preset = style_description(style["id"])
     return " ".join((
         preset.rstrip(" ."),
         "16:9 landscape still image.",
@@ -323,6 +331,15 @@ def _validate_repeated_shots(prompts: list[dict[str, Any]], prior: list[dict[str
         keys = keys[-3:]
 
 
+def _presentation_direction(style_id: str | None) -> str:
+    """Content direction for the two new-job presentations (H2 enforces it too)."""
+    if style_id == "B1":
+        return "Theory direction: content must explain the actual idea or claim in this beat with a clear concrete example, comparison or visual metaphor when appropriate; do not invent mechanisms, evidence or conclusions, and do not require written labels for the visual to make sense.\n"
+    if style_id == "A5":
+        return "History direction: content must depict the narrated period, setting, people and actions coherently, preferring period details supported by the script; avoid unsupported specificity and obvious modern items, and do not invent story events.\n"
+    return ""
+
+
 def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: list[str], continuity: list[dict[str, Any]] | None = None, prop_state: dict[str, list[dict[str, str]]] | None = None, feedback: str | None = None) -> str:
     style = bible["style"]
     context = {
@@ -349,6 +366,7 @@ Use shot_type character only with one or more visible_character_ids; a character
 Use environment only with no visible characters and no visible props. An environment may show only a setting.
 Content must describe only the current scene event and must not include style, framing, aspect ratio, ending restrictions, or complete prompt boilerplate.
 Do not mention unselected characters or props in content. Preserve each beat's event and do not invent or reveal later events.
+{_presentation_direction(style.get("id") if isinstance(style, dict) else None)}
 VISUAL_GUIDE = {json.dumps(context, ensure_ascii=False)}
 CONTINUITY_LAST_THREE_ACCEPTED = {json.dumps(continuity, ensure_ascii=False)}
 ACCEPTED_PROP_STATE = {json.dumps(prop_state, ensure_ascii=False)}
@@ -378,7 +396,10 @@ def _save_review_response(draft_dir: Path, *, batch: int, attempt: int, raw: str
 def _write_review_draft(draft_dir: Path, *, batch: int, attempt: int, raw: str,
                         bible: dict[str, Any], error: str | None = None,
                         job_id: str | None = None,
-                        requested_beats: list[int] | None = None) -> Path:
+                        requested_beats: list[int] | None = None,
+                        cache_key: str | None = None,
+                        beat_positions: dict[int, int] | None = None,
+                        model: str | None = None) -> Path:
     """Write one readable REVIEW-DRAFT.txt section for a batch attempt.
 
     Entries are emitted in requested (narration) beat order, numbered by
@@ -394,6 +415,8 @@ def _write_review_draft(draft_dir: Path, *, batch: int, attempt: int, raw: str,
     batch_line = f"Batch: {batch:02d}; attempt: {attempt:02d}"
     if job_id:
         batch_line += f"; job: {job_id}"
+    if cache_key:
+        batch_line += f"; cache: {cache_key[:12]}"
     lines = [
         "REVIEW-ONLY H3 DRAFT — NOT COMPLETE, NOT PUBLISHED",
         batch_line,
@@ -422,16 +445,20 @@ def _write_review_draft(draft_dir: Path, *, batch: int, attempt: int, raw: str,
             continue
         by_beat[beat] = item
     ordered = list(requested_beats) if requested_beats is not None else sorted(by_beat)
+    records: list[dict[str, Any]] = []
     prop_state: dict[str, list[dict[str, str]]] = {}
-    for position, beat in enumerate(ordered, 1):
+    for batch_position, beat in enumerate(ordered, 1):
+        position = beat_positions.get(beat, batch_position) if beat_positions else batch_position
         item = by_beat.get(beat)
         if item is None:
             if parsed_ok:
                 lines.extend(("", f"{position}. Beat {beat} — NEEDS REVIEW / NOT FULLY VALIDATED", "No record was returned for this beat; no description was invented.", "Record validation: missing beat record"))
+                records.append({"beat": beat, "position": position, "status": "needs_review", "prompt": "", "content": "", "reason": "missing beat record", "batch": batch, "attempt": attempt})
             continue
         content = item.get("content")
         if not isinstance(content, str) or not content.strip():
             lines.extend(("", f"{position}. Beat {beat} — NEEDS REVIEW / NOT FULLY VALIDATED", "No readable English visual description was returned."))
+            records.append({"beat": beat, "position": position, "status": "needs_review", "prompt": "", "content": "", "reason": "No readable English visual description was returned.", "batch": batch, "attempt": attempt})
             continue
         try:
             if beat in duplicate_beats:
@@ -440,8 +467,10 @@ def _write_review_draft(draft_dir: Path, *, batch: int, attempt: int, raw: str,
             composed = _finalize_prompt(decision, bible, prop_state)
             prop_state = _apply_prop_changes(prop_state, decision["prop_state_changes"])
             lines.extend(("", f"{position}. Beat {beat} — COMPOSED FROM INDEPENDENTLY VALIDATED RECORD", composed))
+            records.append({"beat": beat, "position": position, "status": "composed", "prompt": composed, "content": content.strip(), "reason": "", "batch": batch, "attempt": attempt})
         except ValueError as exc:
             lines.extend(("", f"{position}. Beat {beat} — NEEDS REVIEW / NOT FULLY VALIDATED", content.strip(), f"Record validation: {exc}"))
+            records.append({"beat": beat, "position": position, "status": "needs_review", "prompt": content.strip(), "content": content.strip(), "reason": str(exc), "batch": batch, "attempt": attempt})
     section = "\n".join(lines)
     review_path = draft_dir / "REVIEW-DRAFT.txt"
     previous = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
@@ -454,10 +483,99 @@ def _write_review_draft(draft_dir: Path, *, batch: int, attempt: int, raw: str,
             continue  # replaced by the fresh section below, never duplicated
         if job_id is not None and f"; job: {job_id}" not in head:
             continue  # belongs to another job (or predates job labelling): keep it out
+        if cache_key and f"; cache: {cache_key[:12]}" not in head:
+            continue  # stale fingerprint (e.g. different style): never mix into the new draft text
         kept.append(part.rstrip("\n"))
     kept.append(section)
     _atomic_text_write(review_path, "\n\n".join(kept) + "\n")
+    if job_id and cache_key:
+        _update_review_draft_sidecar(draft_dir, job_id=job_id, cache_key=cache_key, model=model,
+                                     requested_beats=requested_beats, records=records, parsed_ok=parsed_ok,
+                                     style_id=_bible_style_id(bible))
     return review_path
+
+
+REVIEW_DRAFT_SIDECAR_NAME = "REVIEW-DRAFT.json"
+
+
+def _update_review_draft_sidecar(draft_dir: Path, *, job_id: str, cache_key: str, model: str | None,
+                                 requested_beats: list[int] | None, records: list[dict[str, Any]], parsed_ok: bool,
+                                 style_id: str | None = None) -> None:
+    """Keep REVIEW-DRAFT.json in sync with the latest attempt for its beats.
+
+    The text draft stays human-readable; this structured sidecar is what the
+    webpage reads, so the UI never has to parse prose. Records for replaced
+    attempts are overwritten, and an unreadable response clears that batch."""
+    path = draft_dir / REVIEW_DRAFT_SIDECAR_NAME
+    by_beat: dict[int, dict[str, Any]] = {}
+    if path.is_file():
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            previous = None
+        if isinstance(previous, dict) and previous.get("job_id") == job_id and previous.get("cache_key") == cache_key:
+            for record in previous.get("entries", []) if isinstance(previous.get("entries"), list) else []:
+                if isinstance(record, dict) and isinstance(record.get("beat"), int) and not isinstance(record.get("beat"), bool):
+                    by_beat[record["beat"]] = record
+    replaced = list(requested_beats) if requested_beats is not None else [record["beat"] for record in records]
+    for beat in replaced:
+        by_beat.pop(beat, None)
+    if parsed_ok:
+        for record in records:
+            by_beat[record["beat"]] = record
+    entries = sorted(by_beat.values(), key=lambda record: (record.get("position", 0), record["beat"]))
+    _atomic_text_write(path, json.dumps(
+        {"job_id": job_id, "cache_key": cache_key, "prompt_version": PROMPT_VERSION,
+         "mode": "live", "model": model, "style_id": style_id, "entries": entries}, ensure_ascii=False, indent=2) + "\n")
+
+
+REVIEW_CONTINUE_NAME = "REVIEW-CONTINUE.json"
+
+
+def _review_draft_batches(draft_dir: Path, *, job_id: str, cache_key: str,
+                          requested_by_batch: dict[int, list[int]]) -> set[int]:
+    """Batches already present, complete and current, in REVIEW-DRAFT.txt."""
+    path = draft_dir / "REVIEW-DRAFT.txt"
+    if not path.is_file():
+        return set()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return set()
+    found: set[int] = set()
+    for section in re.split(r"(?m)^(?=REVIEW-ONLY H3 DRAFT)", text):
+        head = "\n".join(section.splitlines()[:4])
+        match = re.search(r"(?m)^Batch: (\d+); attempt: \d+; job: (\S+); cache: ([0-9a-f]+)$", head)
+        if not match or match.group(2) != job_id or match.group(3) != cache_key[:12]:
+            continue
+        batch = int(match.group(1))
+        requested = requested_by_batch.get(batch)
+        entries = [int(beat) for beat in re.findall(r"(?m)^\d+\. Beat (\d+) —", section)]
+        if requested is not None and entries == requested:
+            found.add(batch)
+    return found
+
+
+def _load_review_continue(draft_dir: Path, *, job_id: str, cache_key: str) -> set[int]:
+    path = draft_dir / REVIEW_CONTINUE_NAME
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return set()
+    if not isinstance(data, dict) or data.get("job_id") != job_id or data.get("cache_key") != cache_key or data.get("prompt_version") != PROMPT_VERSION:
+        return set()
+    reviewed = data.get("reviewed_batches")
+    if not isinstance(reviewed, list) or any(isinstance(item, bool) or not isinstance(item, int) for item in reviewed):
+        return set()
+    return set(reviewed)
+
+
+def _save_review_continue(draft_dir: Path, *, job_id: str, cache_key: str, reviewed_batches: set[int]) -> None:
+    _atomic_text_write(draft_dir / REVIEW_CONTINUE_NAME, json.dumps(
+        {"job_id": job_id, "cache_key": cache_key, "prompt_version": PROMPT_VERSION,
+         "reviewed_batches": sorted(reviewed_batches)}, ensure_ascii=False, indent=2) + "\n")
 
 
 def _call(adapter: Any, job_id: str, prompt: str) -> str:
@@ -507,7 +625,33 @@ def _validate_batch(raw: Any, requested: list[int], bible: dict[str, Any]) -> li
     return [{"beat": number, **validated[number]} for number in requested]
 
 
-def _cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dict[str, Any], model: str, mode: str) -> str:
+def _bible_style_id(bible: Any) -> str | None:
+    style = bible.get("style") if isinstance(bible, dict) else None
+    style_id = style.get("id") if isinstance(style, dict) else None
+    return style_id if style_id in STYLE_PRESETS else None
+
+
+def _style_fields(bible: Any) -> dict[str, Any]:
+    return {"style_id": _bible_style_id(bible), "style_preset_version": STORY_BIBLE_PRESET_VERSION}
+
+
+def _cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dict[str, Any], model: str, mode: str,
+               preset_version: str | None = None) -> str:
+    payload = {"script": script, "genres": genres, "beats": beats, "story_bible": bible,
+               "model": model, "mode": mode, "prompt_version": PROMPT_VERSION,
+               "style_id": _bible_style_id(bible), "style_preset_version": preset_version or STORY_BIBLE_PRESET_VERSION}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _legacy_v2_cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dict[str, Any], model: str, mode: str) -> str | None:
+    """h2-presets-v2 key for legacy-preset artifacts (texts unchanged in v3)."""
+    if _bible_style_id(bible) not in STORY_BIBLE_LEGACY_STYLE_IDS:
+        return None
+    return _cache_key(script, genres, beats, bible, model, mode,
+                      preset_version=STORY_BIBLE_LEGACY_PRESET_VERSION)
+
+
+def _legacy_cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dict[str, Any], model: str, mode: str) -> str:
     payload = {"script": script, "genres": genres, "beats": beats, "story_bible": bible,
                "model": model, "mode": mode, "prompt_version": PROMPT_VERSION}
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -537,7 +681,14 @@ def read_flow_prompts_for_job(job_folder: Path, *, config: dict[str, Any] | None
     mode_name = artifact_mode
     model = artifact_model
     key = _cache_key(script, genres, beats, bible, model, mode_name)
-    if artifact.get("cache_key") != key:
+    legacy_key = _legacy_cache_key(script, genres, beats, bible, model, mode_name)
+    # Pre-style-selection artifacts (no style_id field) stay readable under
+    # the legacy fingerprint; artifacts written with a style are strict,
+    # except h2-presets-v2 artifacts for the five legacy presets (texts
+    # unchanged in v3), which keep their v2 key.
+    v2_key = _legacy_v2_cache_key(script, genres, beats, bible, model, mode_name) \
+        if artifact.get("style_id") in STORY_BIBLE_LEGACY_STYLE_IDS else None
+    if artifact.get("cache_key") != key and artifact.get("cache_key") != v2_key and not (artifact.get("style_id") is None and artifact.get("cache_key") == legacy_key):
         return {"ready": False, "error": "Flow prompt output is stale for the current inputs or mode."}
     expected = [item["beat"] for item in beats["beats"]]
     batches = artifact.get("batches")
@@ -550,7 +701,162 @@ def read_flow_prompts_for_job(job_folder: Path, *, config: dict[str, Any] | None
     entries = []
     for beat, item in zip(beats["beats"], prompts):
         entries.append({"beat": beat["beat"], "start_seconds": beat["start_seconds"], "end_seconds": beat["end_seconds"], "text": beat["text"], "prompt": item["prompt"]})
-    return {"ready": True, "mode": mode_name, "model": model, "total_beats": len(entries), "entries": entries}
+    return {"ready": True, "mode": mode_name, "model": model, "total_beats": len(entries), "entries": entries,
+            "style_id": artifact.get("style_id") if artifact.get("style_id") in STYLE_PRESETS else _bible_style_id(bible)}
+
+
+def read_review_draft_for_job(job_folder: Path, *, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return the structured live review draft for the current exact inputs.
+
+    Wrong-job, stale or partly-written sidecars are rejected wholesale:
+    job id, live mode, model and the full inputs cache key must all match,
+    and every entry beat/position must match the current beats order.
+    """
+    folder = Path(job_folder)
+    empty: dict[str, Any] = {"ready": False, "draft_ready": False, "source": "review_draft", "entries": [], "available_beats": 0, "reviewed_batches": []}
+    try:
+        script, genres, job, beats, bible = _input(folder)
+    except (ValueError, FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        return {**empty, "error": "beats/story bible not available"}
+    total_beats = len(beats["beats"])
+    total_batches = (total_beats + BATCH_SIZE - 1) // BATCH_SIZE if total_beats else 0
+    base = {**empty, "mode": "live", "total_beats": total_beats, "total_batches": total_batches}
+    draft_dir = folder / "voice_job" / "h3_review"
+    sidecar_path = draft_dir / REVIEW_DRAFT_SIDECAR_NAME
+    if not sidecar_path.is_file() or not (draft_dir / "REVIEW-DRAFT.txt").is_file():
+        return base
+    if bible.get("mode") not in (None, "live"):
+        return {**base, "error": "story bible is not live"}
+    try:
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return base
+    if not isinstance(sidecar, dict) or sidecar.get("job_id") != job["id"] or sidecar.get("mode") != "live":
+        return base
+    model = sidecar.get("model")
+    if not isinstance(model, str) or not model.strip():
+        return base
+    key = _cache_key(script, genres, beats, bible, model, "live")
+    if sidecar.get("cache_key") != key or sidecar.get("prompt_version") != PROMPT_VERSION:
+        return {**base, "error": "review draft is stale for the current inputs"}
+    records = sidecar.get("entries")
+    if not isinstance(records, list) or not records:
+        return base
+    beats_by_number = {item["beat"]: item for item in beats["beats"]}
+    expected_position = {item["beat"]: index + 1 for index, item in enumerate(beats["beats"])}
+    entries: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            return base
+        beat = record.get("beat")
+        if isinstance(beat, bool) or not isinstance(beat, int) or beat in seen or beat not in beats_by_number:
+            return base
+        if record.get("position") != expected_position[beat]:
+            return base
+        status = record.get("status")
+        prompt = record.get("prompt")
+        if status not in {"composed", "needs_review"} or not isinstance(prompt, str):
+            return base
+        seen.add(beat)
+        timing = beats_by_number[beat]
+        entries.append({"beat": beat, "start_seconds": timing["start_seconds"], "end_seconds": timing["end_seconds"],
+                        "text": timing["text"], "prompt": prompt, "status": status,
+                        "reason": str(record.get("reason") or ""), "batch": record.get("batch")})
+    entries.sort(key=lambda entry: entry["beat"])
+    requested_by_batch = {start // BATCH_SIZE + 1: [item["beat"] for item in beats["beats"][start:start + BATCH_SIZE]] for start in range(0, total_beats, BATCH_SIZE)}
+    reviewed = _review_draft_batches(draft_dir, job_id=job["id"], cache_key=key, requested_by_batch=requested_by_batch)
+    return {**base, "draft_ready": True, "model": model, "style_id": sidecar.get("style_id") if sidecar.get("style_id") in STYLE_PRESETS else _bible_style_id(bible), "entries": entries, "available_beats": len(entries),
+            "reviewed_batches": sorted(reviewed), "draft_complete_batches": len(reviewed),
+            "draft_complete": reviewed >= set(range(1, total_batches + 1))}
+
+
+def _live_bible_valid(script: str, genres: list[str], bible: Any, model: str,
+                      selected_style: str | None = None) -> bool:
+    if not isinstance(bible, dict) or bible.get("mode") != "live":
+        return False
+    base = {"script": script, "genres": genres, "model": model, "mode": "live",
+            "prompt_version": STORY_BIBLE_PROMPT_VERSION, "preset_version": STORY_BIBLE_PRESET_VERSION}
+    candidates = {hashlib.sha256(json.dumps(base, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()}
+    bible_style = bible.get("style", {}).get("id") if isinstance(bible.get("style"), dict) else None
+    if bible_style:
+        candidates.add(hashlib.sha256(json.dumps({**base, "selected_style": bible_style}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest())
+    if bible_style in STORY_BIBLE_LEGACY_STYLE_IDS:
+        legacy_base = {**base, "preset_version": STORY_BIBLE_LEGACY_PRESET_VERSION}
+        candidates.add(hashlib.sha256(json.dumps(legacy_base, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest())
+        candidates.add(hashlib.sha256(json.dumps({**legacy_base, "selected_style": bible_style}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest())
+    version_ok = bible.get("preset_version") == STORY_BIBLE_PRESET_VERSION or (
+        bible.get("preset_version") == STORY_BIBLE_LEGACY_PRESET_VERSION and bible_style in STORY_BIBLE_LEGACY_STYLE_IDS)
+    if bible.get("cache_key") not in candidates or bible.get("prompt_version") != STORY_BIBLE_PROMPT_VERSION or not version_ok:
+        return False
+    if selected_style and bible_style != selected_style:
+        return False
+    try:
+        validate_story_bible(bible)
+    except Exception:
+        return False
+    return True
+
+
+def live_flow_status(job_folder: Path, *, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Cheap, call-free summary for the webpage live-generation action.
+
+    Reads only local files. ``remaining_batches`` counts batches not yet in
+    a valid live review draft; if a live H2 bible must be (re)generated,
+    every batch remains because the H3 cache fingerprint will change.
+    """
+    folder = Path(job_folder)
+    config = dict(config or settings())
+    model = str(config.get("model", "gemini-2.5-flash"))
+    status: dict[str, Any] = {"model": model, "beats_available": False, "total_beats": 0, "total_batches": 0,
+                              "available_beats": 0, "reviewed_batches": [], "remaining_batches": 0,
+                              "h2_needed": True, "h2_live_valid": False, "official_ready": False,
+                              "official_mode": None, "draft_ready": False, "draft": None, "error": None,
+                              "selected_style_id": None, "selected_style_version": None, "generated_style_id": None}
+    try:
+        job = read_json(folder / "job.json")
+        beats = read_json(folder / "voice_job" / "beats.json")
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        return {**status, "error": "job/beats not available"}
+    beat_rows = beats.get("beats") if isinstance(beats, dict) else None
+    if not isinstance(beat_rows, list) or not beat_rows:
+        return {**status, "error": "beats not available"}
+    total = len(beat_rows)
+    total_batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
+    status.update({"beats_available": True, "total_beats": total, "total_batches": total_batches, "remaining_batches": total_batches})
+    try:
+        bible = read_json(folder / "voice_job" / "story_bible.json")
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        bible = None
+    inputs = job.get("input") if isinstance(job, dict) else None
+    script = inputs.get("script") if isinstance(inputs, dict) else None
+    genres = [item.strip() for item in inputs.get("genres", []) if isinstance(item, str) and item.strip()] if isinstance(inputs, dict) else []
+    selected = job.get("flow_style") if isinstance(job, dict) else None
+    selected_style = selected.get("preset_id") if isinstance(selected, dict) and selected.get("preset_id") in STYLE_PRESETS else None
+    bible_style = bible.get("style", {}).get("id") if isinstance(bible, dict) and isinstance(bible.get("style"), dict) else None
+    bible_valid = bool(script and genres and _live_bible_valid(script, genres, bible, model, selected_style))
+    status.update({"h2_live_valid": bible_valid, "h2_needed": not bible_valid,
+                   "selected_style_id": selected_style,
+                   "selected_style_version": selected.get("preset_version") if selected_style else None,
+                   "generated_style_id": bible_style if bible_style in STYLE_PRESETS else None})
+    official = read_flow_prompts_for_job(folder, config=config)
+    status.update({"official_ready": bool(official.get("ready")), "official_mode": official.get("mode"),
+                   "generated_style_id": official.get("style_id") or status["generated_style_id"]})
+    if official.get("ready") and official.get("mode") == "live":
+        status.update({"remaining_batches": 0, "available_beats": total, "reviewed_batches": list(range(1, total_batches + 1))})
+        return status
+    # A readable draft stays visible even when bible_valid is False only
+    # because a different style is now selected: its cache still matches
+    # the bible on disk, and it is labelled with its generated style. The
+    # next generation regenerates H2 first, so every batch remains.
+    draft = read_review_draft_for_job(folder, config=config)
+    if draft.get("draft_ready"):
+        status["generated_style_id"] = draft.get("style_id") or status["generated_style_id"]
+        status.update({"draft_ready": True, "draft": draft, "available_beats": len(draft.get("entries", [])),
+                       "reviewed_batches": draft.get("reviewed_batches", [])})
+        if bible_valid:
+            status["remaining_batches"] = total_batches - len(draft.get("reviewed_batches", []))
+    return status
 
 
 def export_flow_prompts(view: dict[str, Any]) -> str:
@@ -564,15 +870,24 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                                mode: str | None = None,
                                max_batches: int | None = None,
                                checkpoint_path: Path | None = None,
-                               review_draft_dir: Path | None = None) -> dict[str, Any]:
+                               review_draft_dir: Path | None = None,
+                               continue_from_review_draft: bool = False) -> dict[str, Any]:
     """Write or resume sequential batches in ``voice_job/flow_prompts.json``.
 
     ``max_batches`` is an absolute batch boundary for preview checkpoints. When
     set, partial output is written to ``checkpoint_path`` (or a separate default
     preview path) and never replaces the complete job artifact.
+
+    ``continue_from_review_draft`` is the explicit "user has read the draft"
+    path: batches already present (complete, current, same job) in the
+    cumulative REVIEW-DRAFT.txt are not regenerated. It only appends the
+    next unread batches to that draft, never writes the official artifact,
+    and never relabels a flagged entry as validated.
     """
     if max_batches is not None and (isinstance(max_batches, bool) or max_batches < 1):
         raise ValueError("max_batches must be a positive integer")
+    if continue_from_review_draft and max_batches is not None:
+        raise ValueError("continue_from_review_draft cannot be combined with max_batches")
     folder = Path(job_folder)
     script, genres, job, beats, bible = _input(folder)
     config = dict(config or settings())
@@ -581,19 +896,35 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
     mode_name = "live" if live else "stub"
     model = str(config.get("model", "gemini-2.5-flash" if live else "stub"))
     key = _cache_key(script, genres, beats, bible, model, mode_name)
+    style_fields = _style_fields(bible)
     output = folder / "voice_job" / OUTPUT_NAME
     preview = max_batches is not None
     checkpoint = Path(checkpoint_path) if checkpoint_path is not None else folder / "voice_job" / "flow_prompts.preview.json"
     review_dir = Path(review_draft_dir) if review_draft_dir is not None else folder / "voice_job" / "h3_review"
     artifact_path = checkpoint if preview else output
+    if continue_from_review_draft and not live:
+        raise ValueError("continue_from_review_draft requires live mode")
     total = len(beats["beats"])
     total_batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
+    requested_by_batch = {start // BATCH_SIZE + 1: [item["beat"] for item in beats["beats"][start:start + BATCH_SIZE]]
+                          for start in range(0, total, BATCH_SIZE)}
+    reviewed_batches: set[int] = set()
+    if continue_from_review_draft:
+        reviewed_batches = _load_review_continue(review_dir, job_id=job["id"], cache_key=key) | _review_draft_batches(
+            review_dir, job_id=job["id"], cache_key=key, requested_by_batch=requested_by_batch)
+        if reviewed_batches >= set(range(1, total_batches + 1)) and (review_dir / "REVIEW-DRAFT.txt").is_file():
+            return {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
+                    "mode": mode_name, "model": model, "total_beats": total, **style_fields,
+                    "completed_batches": 0, "batches": [], "official_output_written": False,
+                    "review_draft_path": str(review_dir / "REVIEW-DRAFT.txt"),
+                    "review_draft_complete": True, "reviewed_batches": sorted(reviewed_batches)}
     batch_limit = min(total_batches, max_batches) if max_batches is not None else total_batches
     existing: dict[str, Any] | None = None
     if artifact_path.is_file():
         try:
             candidate = read_json(artifact_path)
-            if isinstance(candidate, dict) and candidate.get("cache_key") == key and candidate.get("mode") == mode_name and candidate.get("model") == model:
+            v2_key = _legacy_v2_cache_key(script, genres, beats, bible, model, mode_name)
+            if isinstance(candidate, dict) and candidate.get("cache_key") in {key, v2_key} and candidate.get("mode") == mode_name and candidate.get("model") == model:
                 existing = candidate
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             existing = None
@@ -612,14 +943,16 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             break
         selected = beats["beats"][start:start + BATCH_SIZE]
         requested = [item["beat"] for item in selected]
+        if continue_from_review_draft and batch_number in reviewed_batches:
+            continue  # already read in the cumulative draft: do not pay to regenerate it
         if batch_number in completed and [p.get("beat") for p in completed[batch_number].get("prompts", [])] == requested:
             batches.append(completed[batch_number])
             prop_state = {key: [dict(item) for item in value] for key, value in completed[batch_number].get("state_after", {}).items()}
             continue
         state = {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
-                 "mode": mode_name, "model": model, "total_beats": total,
+                 "mode": mode_name, "model": model, "total_beats": total, **style_fields,
                  "completed_batches": len(batches), "batches": batches}
-        if not (live and validation_retries == 0 and artifact_path.is_file()):
+        if not continue_from_review_draft and not (live and validation_retries == 0 and artifact_path.is_file()):
             write_json(artifact_path, state)
         if live:
             if adapter is None:
@@ -632,7 +965,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                 raw = ""
                 try:
                     raw = _call(adapter, job["id"], request_prompt)
-                    _write_review_draft(review_dir, batch=batch_number, attempt=attempt + 1, raw=raw, bible=bible, job_id=job["id"], requested_beats=requested)
+                    _write_review_draft(review_dir, batch=batch_number, attempt=attempt + 1, raw=raw, bible=bible, job_id=job["id"], requested_beats=requested, cache_key=key, model=model, beat_positions={item["beat"]: index + 1 for index, item in enumerate(beats["beats"])})
                     supplied = _validate_batch(_parse_json(raw), requested, bible)
                     finalized = []
                     batch_state = {key: [dict(item) for item in value] for key, value in prop_state.items()}
@@ -649,13 +982,24 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                     break
                 except ValueError as exc:
                     if raw:
-                        _write_review_draft(review_dir, batch=batch_number, attempt=attempt + 1, raw=raw, bible=bible, error=str(exc), job_id=job["id"], requested_beats=requested)
+                        _write_review_draft(review_dir, batch=batch_number, attempt=attempt + 1, raw=raw, bible=bible, error=str(exc), job_id=job["id"], requested_beats=requested, cache_key=key, model=model, beat_positions={item["beat"]: index + 1 for index, item in enumerate(beats["beats"])})
                     if attempt >= validation_retries:
+                        if continue_from_review_draft:
+                            try:
+                                parseable = isinstance(_parse_json(raw), dict) and isinstance(_parse_json(raw).get("prompts"), list)
+                            except (TypeError, ValueError):
+                                parseable = False
+                            if parseable:  # unreadable responses stay retryable, never silently reviewed
+                                reviewed_batches.add(batch_number)
+                                _save_review_continue(review_dir, job_id=job["id"], cache_key=key, reviewed_batches=reviewed_batches)
                         raise
                     feedback = str(exc)
                     request_prompt = _batch_prompt(selected, bible, genres, continuity, prop_state, feedback)
             if prompts is None:
                 raise ValueError("Flow prompt batch was not accepted")
+            if continue_from_review_draft:
+                reviewed_batches.add(batch_number)
+                _save_review_continue(review_dir, job_id=job["id"], cache_key=key, reviewed_batches=reviewed_batches)
         else:
             prompts = []
             for beat in selected:
@@ -677,11 +1021,19 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             prop_state = next_state
         batches.append({"batch": batch_number, "start_beat": requested[0], "end_beat": requested[-1],
                         "status": "completed", "prompts": prompts, "state_after": prop_state})
-        write_json(artifact_path, {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
-                            "mode": mode_name, "model": model, "total_beats": total,
-                            "completed_batches": len(batches), "batches": batches})
+        if not continue_from_review_draft:
+            write_json(artifact_path, {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
+                                "mode": mode_name, "model": model, "total_beats": total, **style_fields,
+                                "completed_batches": len(batches), "batches": batches})
+    if continue_from_review_draft:
+        return {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
+                "mode": mode_name, "model": model, "total_beats": total, **style_fields,
+                "completed_batches": len(batches), "batches": batches, "official_output_written": False,
+                "review_draft_path": str(review_dir / "REVIEW-DRAFT.txt"),
+                "review_draft_complete": reviewed_batches >= set(range(1, total_batches + 1)),
+                "reviewed_batches": sorted(reviewed_batches)}
     result = {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
-              "mode": mode_name, "model": model, "total_beats": total,
+              "mode": mode_name, "model": model, "total_beats": total, **style_fields,
               "completed_batches": len(batches), "batches": batches}
     write_json(artifact_path, result)
     return result

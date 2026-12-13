@@ -6,7 +6,7 @@ from ..flow_prompts import build_flow_prompts_for_job, read_flow_prompts_for_job
 from ..jobs import JobStore
 from ..llm import LLM
 from ..settings import settings
-from ..story_bible import build_story_bible_for_job
+from ..story_bible import build_story_bible_for_job, require_style
 
 
 def run(job: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
@@ -35,7 +35,12 @@ def run(job: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
         beats = build_beats_for_job(folder)
     except (FileNotFoundError, ValueError) as exc:
         raise ValueError(f"အသံ timing ဖိုင်များ မကိုက်ညီပါ။ chunks.json နှင့် status.json ကို ဤ job အတွက် ပြန်စစ်ပြီး ပြန်တင်ပါ။ ({exc})") from exc
-    bible = build_story_bible_for_job(folder, adapter=adapter, config=config, mode=mode)
+    saved_style = job.get("flow_style") if isinstance(job, dict) else None
+    saved_preset_id = saved_style.get("preset_id") if isinstance(saved_style, dict) else None
+    # A saved but unknown style is a clear Burmese error, never a silent
+    # fallback to a model-chosen style and never a KeyError crash.
+    selected_style = require_style(saved_preset_id) if saved_preset_id is not None else None
+    bible = build_story_bible_for_job(folder, adapter=adapter, config=config, mode=mode, style_preset=selected_style)
     flow = build_flow_prompts_for_job(folder, adapter=adapter, config=config, mode=mode)
     view = read_flow_prompts_for_job(folder, config=config, mode=mode)
     if not view["ready"]:

@@ -200,7 +200,7 @@ def test_blank_script_is_rejected(tmp_path):
 def test_invalid_style_ids_and_references_are_rejected(tmp_path):
     folder = make_job(tmp_path)
     invalid_style = live_payload(style="NOPE")
-    with pytest.raises(ValueError, match="style.id"):
+    with pytest.raises(ValueError, match="NOPE"):
         build_story_bible_for_job(folder, adapter=FakeAdapter(invalid_style), config={"stub_mode": False})
 
     invalid_reference = live_payload()
