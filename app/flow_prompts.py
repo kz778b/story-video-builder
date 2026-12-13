@@ -157,6 +157,17 @@ def _mentions_unselected(content: str, selected: set[str], entities: list[dict[s
     return None
 
 
+def _scene_feature_ids(scene: dict[str, Any], location: dict[str, Any]) -> list[str]:
+    return [f"{scene['id']}:{index}" for index, _feature in enumerate(location["features_en"])]
+
+
+def _feature_error(beat: int, scene_id: str, location_id: str, rejected: list[str], allowed: list[str]) -> ValueError:
+    return ValueError(
+        f"beat {beat} scene {scene_id} location {location_id} references an unknown location feature; "
+        f"rejected feature IDs: {rejected}; allowed feature IDs: {allowed}"
+    )
+
+
 def _validate_visibility(item: dict[str, Any], beat: dict[str, Any], bible: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(item, dict):
         raise ValueError(f"beat {beat['beat']} visibility decision is missing")
@@ -186,9 +197,10 @@ def _validate_visibility(item: dict[str, Any], beat: dict[str, Any], bible: dict
         raise ValueError(f"scene {scene_id} references an unknown location")
     if not isinstance(feature_ids, list) or any(not isinstance(value, str) for value in feature_ids):
         raise ValueError(f"beat {beat['beat']} visible_location_feature_ids are missing")
-    features = {f"{scene_id}:{index}": feature for index, feature in enumerate(location["features_en"])}
+    features = _scene_feature_ids(scene, location)
     if len(set(feature_ids)) != len(feature_ids) or any(value not in features for value in feature_ids):
-        raise ValueError(f"beat {beat['beat']} references an unknown location feature")
+        rejected = [value for value in feature_ids if value not in features]
+        raise _feature_error(beat["beat"], scene_id, scene["location_id"], rejected, features)
     characters = {item["id"]: item for item in bible["characters"]}
     props = {item["id"]: item for item in bible["props"]}
     if len(set(character_ids)) != len(character_ids) or any(value not in characters for value in character_ids):
@@ -316,9 +328,13 @@ def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: li
         "characters": bible["characters"],
         "props": bible["props"],
         "locations": bible["locations"],
-        "scenes": bible["scenes"],
+        "scenes": [],
         "genres": genres,
     }
+    locations = {location["id"]: location for location in bible["locations"]}
+    for scene in bible["scenes"]:
+        location = locations[scene["location_id"]]
+        context["scenes"].append({**scene, "allowed_location_feature_ids": _scene_feature_ids(scene, location)})
     rows = [{"beat": item["beat"], "text": item["text"]} for item in beats]
     continuity = continuity or []
     prop_state = prop_state or {}
@@ -443,6 +459,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
     folder = Path(job_folder)
     script, genres, job, beats, bible = _input(folder)
     config = dict(config or settings())
+    validation_retries = max(0, int(config.get("flow_validation_retries", 1)))
     live = (mode or ("live" if not config.get("stub_mode", True) else "stub")) == "live"
     mode_name = "live" if live else "stub"
     model = str(config.get("model", "gemini-2.5-flash" if live else "stub"))
@@ -475,7 +492,8 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
         state = {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
                  "mode": mode_name, "model": model, "total_beats": total,
                  "completed_batches": len(batches), "batches": batches}
-        write_json(output, state)
+        if not (live and validation_retries == 0 and output.is_file()):
+            write_json(output, state)
         if live:
             if adapter is None:
                 raise RuntimeError("live Flow prompt generation requires an adapter")
@@ -483,7 +501,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             request_prompt = _batch_prompt(selected, bible, genres, continuity, prop_state)
             prompts = None
             feedback = None
-            for attempt in range(2):
+            for attempt in range(validation_retries + 1):
                 try:
                     raw = _call(adapter, job["id"], request_prompt)
                     supplied = _validate_batch(_parse_json(raw), requested, bible)
@@ -501,7 +519,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                     next_state = batch_state
                     break
                 except ValueError as exc:
-                    if attempt == 1:
+                    if attempt >= validation_retries:
                         raise
                     feedback = str(exc)
                     request_prompt = _batch_prompt(selected, bible, genres, continuity, prop_state, feedback)

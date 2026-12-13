@@ -106,6 +106,60 @@ def test_gemini_sdk_prepares_h2_and_h3_schemas_without_transport():
         assert converted is not None
 
 
+def test_request_exposes_scene_location_feature_ids_and_fake_can_copy_them(tmp_path):
+    folder = make_job(tmp_path, 2)
+    guide = bible()
+    guide["locations"] = [
+        {"id": "loc-a", "name": "first place", "features_en": ["A clock."], "script_facts": "First place.", "design_choices": "Clock."},
+        {"id": "loc-b", "name": "second place", "features_en": ["A locker."], "script_facts": "Second place.", "design_choices": "Locker."},
+    ]
+    guide["scenes"] = [
+        {"id": "scene-001", "order": 1, "location": "first place", "location_id": "loc-a", "character_ids": ["char-001"], "visual_event": "The explorer arrives at the first place."},
+        {"id": "scene-002", "order": 2, "location": "second place", "location_id": "loc-b", "character_ids": ["char-001"], "visual_event": "The explorer arrives at the second place."},
+    ]
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    requests = []
+
+    class RequestCopyAdapter:
+        calls = 0
+
+        def generate(self, prompt, **kwargs):
+            self.calls += 1
+            requests.append(prompt)
+            context = json.loads(prompt.split("VISUAL_GUIDE = ", 1)[1].split("\nCONTINUITY_LAST_THREE_ACCEPTED", 1)[0])
+            scenes = {scene["id"]: scene for scene in context["scenes"]}
+            assert scenes["scene-001"]["allowed_location_feature_ids"] == ["scene-001:0"]
+            assert scenes["scene-002"]["allowed_location_feature_ids"] == ["scene-002:0"]
+            return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": ["scene-001:0"], "prop_state_changes": [], "content": "The explorer arrives."} for row in json.loads(prompt.split("BEATS = ", 1)[1])]})}
+
+    adapter = RequestCopyAdapter()
+    result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False, "flow_validation_retries": 0})
+    assert adapter.calls == 1
+    assert len(requests) == 1
+    assert result["completed_batches"] == 1
+
+
+def test_zero_validation_retries_make_one_call_and_preserve_existing_output(tmp_path):
+    folder = make_job(tmp_path, 1)
+    path = folder / "voice_job" / "flow_prompts.json"
+    original = b'{"sentinel":"keep"}'
+    path.write_bytes(original)
+
+    class InvalidAdapter:
+        calls = 0
+
+        def generate(self, prompt, **kwargs):
+            self.calls += 1
+            return {"text": '{"prompts": [{"beat": 999}]}' }
+
+    adapter = InvalidAdapter()
+    with pytest.raises(ValueError, match="beat IDs"):
+        build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False, "flow_validation_retries": 0})
+    assert adapter.calls == 1
+    assert path.read_bytes() == original
+
+
+
 def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     folder = make_job(tmp_path, 2)
     guide = bible()
@@ -368,6 +422,8 @@ def test_location_scene_and_cross_location_feature_selections_are_rejected(tmp_p
         build_flow_prompts_for_job(folder, adapter=BadLocationAdapter("scene-missing", "scene-missing:0"), config={"stub_mode": False})
     with pytest.raises(ValueError, match="unknown location feature"):
         build_flow_prompts_for_job(folder, adapter=BadLocationAdapter("scene-001", "scene-001:1"), config={"stub_mode": False})
+    with pytest.raises(ValueError, match="allowed feature IDs"):
+        build_flow_prompts_for_job(folder, adapter=BadLocationAdapter("scene-001", "scene-002:0"), config={"stub_mode": False, "flow_validation_retries": 0})
 
 
 def test_stub_writes_batches_of_twenty_without_adapter_calls(tmp_path):
