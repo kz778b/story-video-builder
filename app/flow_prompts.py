@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -343,14 +345,119 @@ def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: li
 Return JSON only as {{"prompts":[{{"beat": number, "scene_id": string, "shot_type": "character|object|environment", "visible_character_ids": [string], "visible_prop_ids": [string], "visible_location_feature_ids": [string], "content": string}}]}}.
 Select an existing scene_id using the beat and narration context; never infer identity from location-name equality or beat number.
 For the selected scene, select only visible location feature IDs; a close-up may select none. Do not copy all location features into every shot.
-Use shot_type character only with one or more visible_character_ids; object only with one or more visible_prop_ids and no characters;
-use environment only with no visible characters and no visible props. An environment may show only a setting.
+Use shot_type character only with one or more visible_character_ids; a character shot may also include visible_prop_ids when the person is interacting with a prop. For an object-focused action, use shot_type character with the interacting character ID and prop ID, and describe the hand/action in content. Use shot_type object only with one or more visible_prop_ids and no characters; object-only means no visible person, hand, or other character. For example: object-only = shot_type object, visible_prop_ids ["prop-key"], visible_character_ids []; object-focused action = shot_type character, visible_character_ids ["char-explorer"], visible_prop_ids ["prop-key"].
+Use environment only with no visible characters and no visible props. An environment may show only a setting.
 Content must describe only the current scene event and must not include style, framing, aspect ratio, ending restrictions, or complete prompt boilerplate.
 Do not mention unselected characters or props in content. Preserve each beat's event and do not invent or reveal later events.
 VISUAL_GUIDE = {json.dumps(context, ensure_ascii=False)}
 CONTINUITY_LAST_THREE_ACCEPTED = {json.dumps(continuity, ensure_ascii=False)}
 ACCEPTED_PROP_STATE = {json.dumps(prop_state, ensure_ascii=False)}
 BEATS = {json.dumps(rows, ensure_ascii=False)}{retry}"""
+
+
+def _atomic_text_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def _save_review_response(draft_dir: Path, *, batch: int, attempt: int, raw: str) -> None:
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = draft_dir / f"H3-batch-{batch:02d}-RESPONSE-attempt-{attempt:02d}.txt"
+    _atomic_text_write(raw_path, raw)
+
+
+def _write_review_draft(draft_dir: Path, *, batch: int, attempt: int, raw: str,
+                        bible: dict[str, Any], error: str | None = None,
+                        job_id: str | None = None,
+                        requested_beats: list[int] | None = None) -> Path:
+    """Write one readable REVIEW-DRAFT.txt section for a batch attempt.
+
+    Entries are emitted in requested (narration) beat order, numbered by
+    their narration position, and only for beats in the requested batch:
+    out-of-batch/wrong-job records stay only in the raw RESPONSE file and
+    are never assigned a place in the draft by guesswork. Rewriting the
+    same batch/attempt (e.g. with the batch error) replaces that section
+    instead of appending a duplicate copy.
+    """
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = draft_dir / f"H3-batch-{batch:02d}-RESPONSE-attempt-{attempt:02d}.txt"
+    _atomic_text_write(raw_path, raw)
+    batch_line = f"Batch: {batch:02d}; attempt: {attempt:02d}"
+    if job_id:
+        batch_line += f"; job: {job_id}"
+    lines = [
+        "REVIEW-ONLY H3 DRAFT — NOT COMPLETE, NOT PUBLISHED",
+        batch_line,
+        "Returned model descriptions are preserved below. Only entries explicitly marked composed were independently validated.",
+    ]
+    if error:
+        lines.append(f"Batch validation: rejected — {error}")
+    try:
+        parsed = _parse_json(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        parsed = None
+    prompts = parsed.get("prompts", []) if isinstance(parsed, dict) else []
+    parsed_ok = isinstance(parsed, dict) and isinstance(prompts, list)
+    if not parsed_ok:
+        lines.extend(("", "The response could not be parsed into beat records; the original returned text is preserved in the adjacent RESPONSE file."))
+    by_beat: dict[int, dict[str, Any]] = {}
+    duplicate_beats: set[int] = set()
+    for item in prompts:
+        if not isinstance(item, dict):
+            continue
+        beat = item.get("beat")
+        if isinstance(beat, bool) or not isinstance(beat, int):
+            continue
+        if beat in by_beat:
+            duplicate_beats.add(beat)
+            continue
+        by_beat[beat] = item
+    ordered = list(requested_beats) if requested_beats is not None else sorted(by_beat)
+    prop_state: dict[str, list[dict[str, str]]] = {}
+    for position, beat in enumerate(ordered, 1):
+        item = by_beat.get(beat)
+        if item is None:
+            if parsed_ok:
+                lines.extend(("", f"{position}. Beat {beat} — NEEDS REVIEW / NOT FULLY VALIDATED", "No record was returned for this beat; no description was invented.", "Record validation: missing beat record"))
+            continue
+        content = item.get("content")
+        if not isinstance(content, str) or not content.strip():
+            lines.extend(("", f"{position}. Beat {beat} — NEEDS REVIEW / NOT FULLY VALIDATED", "No readable English visual description was returned."))
+            continue
+        try:
+            if beat in duplicate_beats:
+                raise ValueError(f"beat {beat} has duplicate records in the response; ambiguous")
+            decision = _validate_visibility(item, {"beat": beat}, bible)
+            composed = _finalize_prompt(decision, bible, prop_state)
+            prop_state = _apply_prop_changes(prop_state, decision["prop_state_changes"])
+            lines.extend(("", f"{position}. Beat {beat} — COMPOSED FROM INDEPENDENTLY VALIDATED RECORD", composed))
+        except ValueError as exc:
+            lines.extend(("", f"{position}. Beat {beat} — NEEDS REVIEW / NOT FULLY VALIDATED", content.strip(), f"Record validation: {exc}"))
+    section = "\n".join(lines)
+    review_path = draft_dir / "REVIEW-DRAFT.txt"
+    previous = review_path.read_text(encoding="utf-8") if review_path.is_file() else ""
+    kept: list[str] = []
+    for part in re.split(r"(?m)^(?=REVIEW-ONLY H3 DRAFT)", previous):
+        if not part.strip():
+            continue
+        head = "\n".join(part.splitlines()[:4])
+        if f"Batch: {batch:02d}; attempt: {attempt:02d}" in head:
+            continue  # replaced by the fresh section below, never duplicated
+        if job_id is not None and f"; job: {job_id}" not in head:
+            continue  # belongs to another job (or predates job labelling): keep it out
+        kept.append(part.rstrip("\n"))
+    kept.append(section)
+    _atomic_text_write(review_path, "\n\n".join(kept) + "\n")
+    return review_path
 
 
 def _call(adapter: Any, job_id: str, prompt: str) -> str:
@@ -454,8 +561,18 @@ def export_flow_prompts(view: dict[str, Any]) -> str:
 
 def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                                config: dict[str, Any] | None = None,
-                               mode: str | None = None) -> dict[str, Any]:
-    """Write or resume sequential batches in ``voice_job/flow_prompts.json``."""
+                               mode: str | None = None,
+                               max_batches: int | None = None,
+                               checkpoint_path: Path | None = None,
+                               review_draft_dir: Path | None = None) -> dict[str, Any]:
+    """Write or resume sequential batches in ``voice_job/flow_prompts.json``.
+
+    ``max_batches`` is an absolute batch boundary for preview checkpoints. When
+    set, partial output is written to ``checkpoint_path`` (or a separate default
+    preview path) and never replaces the complete job artifact.
+    """
+    if max_batches is not None and (isinstance(max_batches, bool) or max_batches < 1):
+        raise ValueError("max_batches must be a positive integer")
     folder = Path(job_folder)
     script, genres, job, beats, bible = _input(folder)
     config = dict(config or settings())
@@ -465,12 +582,18 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
     model = str(config.get("model", "gemini-2.5-flash" if live else "stub"))
     key = _cache_key(script, genres, beats, bible, model, mode_name)
     output = folder / "voice_job" / OUTPUT_NAME
+    preview = max_batches is not None
+    checkpoint = Path(checkpoint_path) if checkpoint_path is not None else folder / "voice_job" / "flow_prompts.preview.json"
+    review_dir = Path(review_draft_dir) if review_draft_dir is not None else folder / "voice_job" / "h3_review"
+    artifact_path = checkpoint if preview else output
     total = len(beats["beats"])
+    total_batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
+    batch_limit = min(total_batches, max_batches) if max_batches is not None else total_batches
     existing: dict[str, Any] | None = None
-    if output.is_file():
+    if artifact_path.is_file():
         try:
-            candidate = read_json(output)
-            if isinstance(candidate, dict) and candidate.get("cache_key") == key:
+            candidate = read_json(artifact_path)
+            if isinstance(candidate, dict) and candidate.get("cache_key") == key and candidate.get("mode") == mode_name and candidate.get("model") == model:
                 existing = candidate
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             existing = None
@@ -479,10 +602,14 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
         for batch in existing.get("batches", []):
             if isinstance(batch, dict) and batch.get("status") == "completed":
                 completed[int(batch["batch"])] = batch
+        if preview and 1 in completed and [p.get("beat") for p in completed[1].get("prompts", [])] == [item["beat"] for item in beats["beats"][:BATCH_SIZE]]:
+            return existing
     prop_state: dict[str, list[dict[str, str]]] = {}
     batches: list[dict[str, Any]] = []
     for start in range(0, total, BATCH_SIZE):
         batch_number = start // BATCH_SIZE + 1
+        if batch_number > batch_limit:
+            break
         selected = beats["beats"][start:start + BATCH_SIZE]
         requested = [item["beat"] for item in selected]
         if batch_number in completed and [p.get("beat") for p in completed[batch_number].get("prompts", [])] == requested:
@@ -492,8 +619,8 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
         state = {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
                  "mode": mode_name, "model": model, "total_beats": total,
                  "completed_batches": len(batches), "batches": batches}
-        if not (live and validation_retries == 0 and output.is_file()):
-            write_json(output, state)
+        if not (live and validation_retries == 0 and artifact_path.is_file()):
+            write_json(artifact_path, state)
         if live:
             if adapter is None:
                 raise RuntimeError("live Flow prompt generation requires an adapter")
@@ -502,8 +629,10 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             prompts = None
             feedback = None
             for attempt in range(validation_retries + 1):
+                raw = ""
                 try:
                     raw = _call(adapter, job["id"], request_prompt)
+                    _write_review_draft(review_dir, batch=batch_number, attempt=attempt + 1, raw=raw, bible=bible, job_id=job["id"], requested_beats=requested)
                     supplied = _validate_batch(_parse_json(raw), requested, bible)
                     finalized = []
                     batch_state = {key: [dict(item) for item in value] for key, value in prop_state.items()}
@@ -519,6 +648,8 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                     next_state = batch_state
                     break
                 except ValueError as exc:
+                    if raw:
+                        _write_review_draft(review_dir, batch=batch_number, attempt=attempt + 1, raw=raw, bible=bible, error=str(exc), job_id=job["id"], requested_beats=requested)
                     if attempt >= validation_retries:
                         raise
                     feedback = str(exc)
@@ -546,11 +677,11 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             prop_state = next_state
         batches.append({"batch": batch_number, "start_beat": requested[0], "end_beat": requested[-1],
                         "status": "completed", "prompts": prompts, "state_after": prop_state})
-        write_json(output, {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
+        write_json(artifact_path, {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
                             "mode": mode_name, "model": model, "total_beats": total,
                             "completed_batches": len(batches), "batches": batches})
     result = {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
               "mode": mode_name, "model": model, "total_beats": total,
               "completed_batches": len(batches), "batches": batches}
-    write_json(output, result)
+    write_json(artifact_path, result)
     return result

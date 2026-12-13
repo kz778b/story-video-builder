@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -160,6 +161,64 @@ def test_zero_validation_retries_make_one_call_and_preserve_existing_output(tmp_
 
 
 
+def test_first_batch_preview_is_absolute_and_reuses_checkpoint(tmp_path):
+    folder = make_job(tmp_path, 74)
+    checkpoint = tmp_path / "preview" / "flow_prompts.json"
+    adapter = RecordingAdapter()
+    first = build_flow_prompts_for_job(
+        folder,
+        adapter=adapter,
+        config={"stub_mode": False, "model": "fake-model", "flow_validation_retries": 0},
+        max_batches=1,
+        checkpoint_path=checkpoint,
+    )
+    assert adapter.calls == 1
+    assert json.loads(adapter.requests[0].split("BEATS = ", 1)[1])[0]["beat"] == 1
+    assert json.loads(adapter.requests[0].split("BEATS = ", 1)[1])[-1]["beat"] == 20
+    assert first["total_beats"] == 74
+    assert first["completed_batches"] == 1
+    assert [item["beat"] for item in first["batches"][0]["prompts"]] == list(range(1, 21))
+    assert not (folder / "voice_job" / "flow_prompts.json").exists()
+
+    second = build_flow_prompts_for_job(
+        folder,
+        adapter=adapter,
+        config={"stub_mode": False, "model": "fake-model", "flow_validation_retries": 0},
+        max_batches=1,
+        checkpoint_path=checkpoint,
+    )
+    assert adapter.calls == 1
+    assert second == first
+
+
+def test_first_batch_preview_invalid_output_calls_once_without_accepted_batch(tmp_path):
+    folder = make_job(tmp_path, 74)
+    checkpoint = tmp_path / "preview" / "flow_prompts.json"
+
+    class InvalidAdapter:
+        calls = 0
+
+        def generate(self, prompt, **kwargs):
+            self.calls += 1
+            return {"text": '{"prompts": [{"beat": 999}]}' }
+
+    adapter = InvalidAdapter()
+    with pytest.raises(ValueError, match="does not match the requested batch"):
+        build_flow_prompts_for_job(
+            folder,
+            adapter=adapter,
+            config={"stub_mode": False, "model": "fake-model", "flow_validation_retries": 0},
+            max_batches=1,
+            checkpoint_path=checkpoint,
+        )
+    assert adapter.calls == 1
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert saved["total_beats"] == 74
+    assert saved["completed_batches"] == 0
+    assert saved["batches"] == []
+
+
+
 def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     folder = make_job(tmp_path, 2)
     guide = bible()
@@ -306,6 +365,29 @@ class VisibilityAdapter:
         self.calls += 1
         rows = _rows_from_request(prompt)
         return {"text": json.dumps({"prompts": [dict({"beat": row["beat"], "scene_id": f"scene-{row['beat']:03d}", "visible_location_feature_ids": []}, **decision) for row, decision in zip(rows, [self.decisions[row["beat"]] for row in rows])]})}
+
+
+def test_object_only_and_object_focused_action_have_distinct_valid_contracts(tmp_path):
+    folder, _ = _four_beat_fixture(tmp_path)
+    adapter = VisibilityAdapter({
+        1: {"shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The key lies alone on the ground."},
+        2: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The traveller picks up the key with one hand."},
+        3: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The doorway is empty."},
+        4: {"shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The key rests alone."},
+    })
+    result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False, "flow_validation_retries": 0})
+    prompts = [item["prompt"] for item in result["batches"][0]["prompts"]]
+    assert "Object-only shot" in prompts[0] and "Nobody visible" in prompts[0]
+    assert "Visible stick figure character details" in prompts[1]
+    assert "Nobody visible" not in prompts[1]
+
+
+def test_object_shot_with_character_and_prop_is_rejected(tmp_path):
+    folder, _ = _four_beat_fixture(tmp_path)
+    contradictory = {index: {"shot_type": "object", "visible_character_ids": ["traveller"], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The traveller picks up the key."} for index in range(1, 5)}
+    with pytest.raises(ValueError, match="object shot has conflicting visibility"):
+        build_flow_prompts_for_job(folder, adapter=VisibilityAdapter(contradictory), config={"stub_mode": False, "flow_validation_retries": 0})
+
 
 
 def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
@@ -467,6 +549,44 @@ def test_failed_batch_leaves_completed_batches_and_resumes(tmp_path):
     assert result["completed_batches"] == 2
 
 
+
+
+def test_rejected_response_is_saved_as_synthetic_review_draft(tmp_path):
+    folder, _ = _four_beat_fixture(tmp_path)
+    draft_dir = tmp_path / "synthetic-review"
+    payload = {
+        "prompts": [
+            {"beat": 1, "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": "The traveller reaches toward the old key."},
+            {"beat": 2, "scene_id": "scene-002", "shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": "The traveller waits by the door."},
+            {"beat": 3, "scene_id": "scene-003", "shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": "The traveller studies the doorway."},
+            {"beat": 4, "scene_id": "scene-004", "shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["key"], "visible_location_feature_ids": [], "prop_state_changes": [], "content": "The key lies alone."},
+        ]
+    }
+
+    class SyntheticAdapter:
+        calls = 0
+        def generate(self, prompt, **kwargs):
+            self.calls += 1
+            return {"text": json.dumps(payload)}
+
+    with pytest.raises(ValueError, match="unselected prop"):
+        build_flow_prompts_for_job(
+            folder,
+            adapter=SyntheticAdapter(),
+            config={"stub_mode": False, "flow_validation_retries": 0},
+            review_draft_dir=draft_dir,
+        )
+    raw = draft_dir / "H3-batch-01-RESPONSE-attempt-01.txt"
+    review = draft_dir / "REVIEW-DRAFT.txt"
+    assert raw.is_file()
+    assert review.is_file()
+    text = review.read_text(encoding="utf-8")
+    assert "REVIEW-ONLY H3 DRAFT" in text
+    assert "Beat 1 — NEEDS REVIEW / NOT FULLY VALIDATED" in text
+    assert "reaches toward the old key" in text
+    assert "rejected" in text
+
+
 def test_cache_invalidates_when_script_or_bible_changes(tmp_path):
     folder = make_job(tmp_path, 1)
     adapter = FakeAdapter()
@@ -515,3 +635,87 @@ def test_invalid_provider_batch_is_rejected_without_marking_complete(tmp_path):
         build_flow_prompts_for_job(folder, adapter=BadAdapter(), config={"stub_mode": False})
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     assert saved["completed_batches"] == 0
+
+
+def test_twenty_beat_draft_has_19_composed_and_one_needs_review_in_order(tmp_path):
+    # 20-beat batch, 19 valid records, beat 7 mentions a prop that is not in
+    # its selected IDs. Zero retries: exactly one adapter call, no invented
+    # correction, existing complete output untouched.
+    folder = make_job(tmp_path, 20)
+    guide = bible()
+    guide["props"] = [{"id": "record-book", "name": "record book", "appearance_en": "A bound record book.", "script_facts": "A book exists.", "design_choices": "Stable book."}]
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    affected = "The explorer reaches toward the record book on the table."
+    prompts = []
+    for number in range(1, 21):
+        prompts.append({
+            "beat": number, "scene_id": "scene-001", "shot_type": "character",
+            "visible_character_ids": ["char-001"], "visible_prop_ids": [],
+            "visible_location_feature_ids": [], "prop_state_changes": [],
+            "content": affected if number == 7 else f"The explorer observes quiet moment {number} in the room.",
+        })
+    # Returned out of order on purpose: the draft must follow narration order.
+    payload = {"prompts": list(reversed(prompts))}
+
+    class OneBadBeatAdapter:
+        calls = 0
+        def generate(self, prompt, **kwargs):
+            self.calls += 1
+            return {"text": json.dumps(payload)}
+
+    complete = folder / "voice_job" / "flow_prompts.json"
+    sentinel = b'{"sentinel":"complete-output-keep"}'
+    complete.write_bytes(sentinel)
+    draft_dir = tmp_path / "synthetic-review-20"
+    adapter = OneBadBeatAdapter()
+    with pytest.raises(ValueError, match="unselected prop"):
+        build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False, "flow_validation_retries": 0}, review_draft_dir=draft_dir)
+    assert adapter.calls == 1
+    assert complete.read_bytes() == sentinel
+
+    text = (draft_dir / "REVIEW-DRAFT.txt").read_text(encoding="utf-8")
+    numbered = [(int(n), int(b)) for n, b in re.findall(r"(?m)^(\d+)\. Beat (\d+) —", text)]
+    assert numbered == [(index, index) for index in range(1, 21)]
+    assert text.lower().count("needs review") == 1
+    assert text.count("COMPOSED FROM INDEPENDENTLY VALIDATED RECORD") == 19
+    assert "NOT COMPLETE, NOT PUBLISHED" in text
+    # The affected beat keeps its actual returned description, flagged once.
+    assert affected in text
+    assert "mentions unselected prop record-book" in text
+    # Each valid entry is a standalone prompt: style, location, character, action.
+    entries = re.split(r"(?m)^\d+\. Beat \d+ —.*$", text)
+    for number in range(1, 21):
+        if number == 7:
+            continue
+        entry = entries[number]  # entries[0] is the draft header
+        assert "16:9 landscape still image" in entry
+        assert "Location: room." in entry
+        assert "Visible stick figure character details: A round-headed explorer" in entry
+        assert f"observes quiet moment {number} in the room" in entry
+
+
+def test_twenty_beat_rejected_response_and_second_attempt_remain_readable(tmp_path):
+    folder = make_job(tmp_path, 20)
+    guide = bible()
+    guide["props"] = [{"id": "record-book", "name": "record book", "appearance_en": "A book.", "script_facts": "A book exists.", "design_choices": "Stable book."}]
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    payload = {"prompts": []}
+    for number in range(1, 21):
+        content = "The traveller reaches toward the record book." if number == 1 else f"The traveller observes scene {number}."
+        payload["prompts"].append({"beat": number, "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": content})
+
+    class TwoAttemptAdapter:
+        calls = 0
+        def generate(self, prompt, **kwargs):
+            self.calls += 1
+            return {"text": json.dumps(payload) if self.calls == 1 else "not json"}
+
+    draft_dir = tmp_path / "review"
+    with pytest.raises(ValueError):
+        build_flow_prompts_for_job(folder, adapter=TwoAttemptAdapter(), config={"stub_mode": False}, review_draft_dir=draft_dir)
+    raw_files = sorted(draft_dir.glob("H3-batch-01-RESPONSE-attempt-*.txt"))
+    review = (draft_dir / "REVIEW-DRAFT.txt").read_text(encoding="utf-8")
+    assert len(raw_files) == 2
+    assert review.count("Beat ") >= 20
+    assert "record book" in review
+    assert "could not be parsed" in review
