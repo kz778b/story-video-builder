@@ -251,7 +251,7 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     prompts = [item["prompt"] for item in saved["batches"][0]["prompts"]]
     assert "16:9 landscape" in prompts[0]
-    assert "Simple black-and-white stick figures" in prompts[0]
+    assert "white stick figures with round heads on a pure black" in prompts[0]
     assert "distinctive scarf" in prompts[0]
     assert "red scarf" not in prompts[0]
     assert "16:9 landscape" in prompts[1]
@@ -388,6 +388,36 @@ def test_object_shot_with_character_and_prop_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="object shot has conflicting visibility"):
         build_flow_prompts_for_job(folder, adapter=VisibilityAdapter(contradictory), config={"stub_mode": False, "flow_validation_retries": 0})
 
+
+
+def test_generic_visual_words_do_not_flag_unselected_character():
+    # Regression: contents naming only generic visual vocabulary shared by
+    # both characters' descriptions ("eyes", "stick figure", "line") were
+    # flagged as mentioning the unselected character, failing whole batches.
+    from app.flow_prompts import _validate_visibility
+    bible = {
+        "style": {"id": "B1", "palette": "p", "lighting": "l", "background": "b"},
+        "characters": [
+            {"id": "char_sleeper", "appearance_en": "Classic expressive black line stick figure with a smooth circular head, sleeping in profile."},
+            {"id": "char_brain_worker", "appearance_en": "Energetic black line stickman with rolled-up metaphorical sleeves, expressive wide eyes and focused gestural posture."},
+        ],
+        "props": [],
+        "locations": [{"id": "loc-room", "name": "quiet room", "features_en": ["a plain wall"]}],
+        "scenes": [{"id": "scene-001", "order": 1, "location_id": "loc-room", "character_ids": ["char_sleeper", "char_brain_worker"], "visual_event": "A quiet room event."}],
+    }
+    beat = {"beat": 1, "text": "Synthetic beat."}
+    base = {"beat": 1, "scene_id": "scene-001", "shot_type": "character",
+            "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": []}
+    ok = {**base, "visible_character_ids": ["char_sleeper"],
+          "content": "A resting stick figure lies motionless, eyes gently closed in deep peaceful sleep."}
+    _validate_visibility(ok, beat, bible)  # generic words only: must not raise
+    ok2 = {**base, "visible_character_ids": ["char_brain_worker"],
+           "content": "An energetic line-drawn stick figure stands alert with wide eyes."}
+    _validate_visibility(ok2, beat, bible)
+    genuine = {**base, "visible_character_ids": ["char_sleeper"],
+               "content": "The brain worker files glowing orbs with rolled-up sleeves and energetic gestures."}
+    with pytest.raises(ValueError, match="mentions unselected character char_brain_worker"):
+        _validate_visibility(genuine, beat, bible)
 
 
 def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
@@ -692,6 +722,65 @@ def test_twenty_beat_draft_has_19_composed_and_one_needs_review_in_order(tmp_pat
         assert "Location: room." in entry
         assert "Visible stick figure character details: A round-headed explorer" in entry
         assert f"observes quiet moment {number} in the room" in entry
+
+
+def test_explicit_continue_advances_past_flagged_batch_without_regenerating_it(tmp_path):
+    # 40 beats: batch 1 (1-20) has one conflicting beat 7, batch 2 (21-40) is
+    # clean. Run 1 rejects batch 1. An explicit continue must generate only
+    # batch 2, keep beats 1-40 in the cumulative draft with only beat 7
+    # flagged, and reopening the finished draft must make zero calls.
+    folder = make_job(tmp_path, 40)
+    guide = bible()
+    guide["props"] = [{"id": "record-book", "name": "record book", "appearance_en": "A bound record book.", "script_facts": "A book exists.", "design_choices": "Stable book."}]
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    complete = folder / "voice_job" / "flow_prompts.json"
+    sentinel = b'{"sentinel":"official-output-keep"}'
+    complete.write_bytes(sentinel)
+
+    class CountingAdapter:
+        def __init__(self):
+            self.ranges = []
+        def generate(self, prompt, **kwargs):
+            numbers = [int(n) for n in re.findall(r'"beat": (\d+)', prompt)]
+            self.ranges.append((min(numbers), max(numbers)))
+            prompts = [{
+                "beat": number, "scene_id": "scene-001", "shot_type": "character",
+                "visible_character_ids": ["char-001"], "visible_prop_ids": [],
+                "visible_location_feature_ids": [], "prop_state_changes": [],
+                "content": "The explorer reaches toward the record book on the table." if number == 7 else f"The explorer observes quiet moment {number} in the room.",
+            } for number in range(min(numbers), max(numbers) + 1)]
+            return {"text": json.dumps({"prompts": prompts})}
+
+    draft_dir = tmp_path / "continue-review"
+    config = {"stub_mode": False, "flow_validation_retries": 0}
+    first = CountingAdapter()
+    with pytest.raises(ValueError, match="unselected prop"):
+        build_flow_prompts_for_job(folder, adapter=first, config=config, review_draft_dir=draft_dir)
+    assert first.ranges == [(1, 20)]
+
+    second = CountingAdapter()
+    continued = build_flow_prompts_for_job(folder, adapter=second, config=config, review_draft_dir=draft_dir, continue_from_review_draft=True)
+    assert second.ranges == [(21, 40)]
+    assert continued["review_draft_complete"] is True
+    assert continued["official_output_written"] is False
+    assert continued["reviewed_batches"] == [1, 2]
+    assert complete.read_bytes() == sentinel
+
+    draft_path = draft_dir / "REVIEW-DRAFT.txt"
+    text = draft_path.read_text(encoding="utf-8")
+    numbered = [(int(n), int(b)) for n, b in re.findall(r"(?m)^(\d+)\. Beat (\d+) —", text)]
+    assert numbered == [(index, index) for index in range(1, 41)]
+    assert text.lower().count("needs review") == 1
+    assert "7. Beat 7 — NEEDS REVIEW" in text
+    assert text.count("COMPOSED FROM INDEPENDENTLY VALIDATED RECORD") == 39
+    assert "NOT COMPLETE, NOT PUBLISHED" in text
+
+    third = CountingAdapter()
+    reopened = build_flow_prompts_for_job(folder, adapter=third, config=config, review_draft_dir=draft_dir, continue_from_review_draft=True)
+    assert third.ranges == []
+    assert reopened["review_draft_complete"] is True
+    assert draft_path.read_text(encoding="utf-8") == text
+    assert complete.read_bytes() == sentinel
 
 
 def test_twenty_beat_rejected_response_and_second_attempt_remain_readable(tmp_path):

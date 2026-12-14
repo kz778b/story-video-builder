@@ -156,13 +156,37 @@ def _entity_terms(value: str) -> set[str]:
     return {term.casefold() for term in re.findall(r"[A-Za-z0-9_]+", value) if len(term) >= 3 and term.casefold() not in stopwords}
 
 
+# Generic visual vocabulary (medium, anatomy, pose) shared across character
+# descriptions: mentioning "eyes" or a "stick figure" does not identify an
+# unselected character, distinctive identity words (e.g. "brain worker",
+# "rolled sleeves") still do.
+_GENERIC_ENTITY_TERMS = frozenset({
+    "stick", "stickman", "stickfigure", "figure", "figures", "line", "lines", "drawn", "drawing",
+    "eyes", "eye", "eyelids", "head", "face", "facial", "body", "character", "characters",
+    "person", "people", "human", "black", "white", "circular", "round", "smooth", "expressive",
+    "expression", "simple", "minimal", "standing", "stands", "lying", "lies", "sitting", "sits",
+    "horizontal", "profile", "calmly", "gently", "classic",
+})
+
+
 def _mentions_unselected(content: str, selected: set[str], entities: list[dict[str, Any]], name_key: str) -> str | None:
     content_terms = _entity_terms(content)
+    term_sets = []
     for entity in entities:
+        terms = _entity_terms(f"{entity.get(name_key, '')} {entity.get('appearance_en', '')}")
+        # ID parts (e.g. char_brain_worker -> brain, worker) are distinctive
+        # paraphrase cues even when a character has no display name.
+        terms |= _entity_terms(str(entity["id"]).replace("_", " "))
+        term_sets.append(terms)
+    for entity, terms in zip(entities, term_sets):
         if entity["id"] in selected:
             continue
-        terms = _entity_terms(f"{entity.get(name_key, '')} {entity.get('appearance_en', '')}")
-        if content_terms & terms:
+        # Only distinctive terms count: generic visual vocabulary shared by
+        # several entities' descriptions ("stick", "figure", "line", "eyes")
+        # must not flag a beat whose selected character legitimately uses it.
+        distinctive = {term for term in terms
+                       if term not in _GENERIC_ENTITY_TERMS and sum(term in owned for owned in term_sets) == 1}
+        if content_terms & distinctive:
             return entity["id"]
     return None
 
