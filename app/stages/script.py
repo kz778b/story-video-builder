@@ -120,7 +120,7 @@ def run(job: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
 # Legacy: no longer called by run(); user supplies the script.
 def _legacy_generated_script(job: dict[str, Any], previous: dict[str, Any], cfg: dict[str, Any], root: Path) -> dict[str, Any]:
     style_stats_data, guide, refs = load_style(root)
-    target_words = round(float(job["input"].get("duration_minutes", 1)) * float(cfg.get("words_per_minute", 145)))
+    target_words = round(float(job["input"].get("duration_minutes") or 1) * float(cfg.get("words_per_minute", 145)))
     topic = job["input"].get("topic") or "မြန်မာ့လျှို့ဝှက်ဇာတ်လမ်းတစ်ပုဒ်"
     context = json.dumps(previous.get("research", {}), ensure_ascii=False)[:12000]
     prompt = style_prompt(style_stats_data.get("stats", style_stats_data), guide, refs, topic, context, target_words)

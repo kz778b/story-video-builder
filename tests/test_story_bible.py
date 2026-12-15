@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from app.story_bible import STYLE_PRESETS, build_story_bible_for_job
+from app.story_bible import STYLE_ID, build_story_bible_for_job
 
 
 def make_job(tmp_path: Path, script: str = "A quiet object waits in a room.", genres=None) -> Path:
@@ -16,7 +16,7 @@ def make_job(tmp_path: Path, script: str = "A quiet object waits in a room.", ge
     return folder
 
 
-def live_payload(style="A1"):
+def live_payload(style=STYLE_ID):
     return {
         "story_summary": "A quiet visual story about a room and an object.",
         "locations": [{
@@ -137,7 +137,7 @@ def test_location_schema_version_invalidates_existing_cache(tmp_path):
     folder = make_job(tmp_path)
     adapter = FakeAdapter()
     first = build_story_bible_for_job(folder, adapter=adapter, config={"stub_mode": False, "model": "fake-model"})
-    assert first["prompt_version"] == "h2-story-bible-v2"
+    assert first["prompt_version"] == "h2-story-bible-v3"
     saved = json.loads((folder / "voice_job" / "story_bible.json").read_text(encoding="utf-8"))
     saved["prompt_version"] = "h2-story-bible-v1"
     (folder / "voice_job" / "story_bible.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
@@ -152,7 +152,7 @@ def test_live_generation_calls_once_and_supports_object_only_scene(tmp_path):
     result = build_story_bible_for_job(folder, adapter=adapter, config={"stub_mode": False, "model": "fake-model"})
 
     assert adapter.calls == 1
-    assert result["style"]["id"] in STYLE_PRESETS
+    assert result["style"]["id"] == STYLE_ID
     assert result["scenes"][1]["character_ids"] == []
     assert (folder / "voice_job" / "story_bible.json").is_file()
 
@@ -165,7 +165,7 @@ def test_stub_mode_makes_zero_calls(tmp_path):
 
     assert adapter.calls == 0
     assert result["mode"] == "stub"
-    assert result["style"]["id"] == "A7"
+    assert result["style"]["id"] == STYLE_ID
 
 
 def test_cache_hit_and_invalidation_for_script_and_genres(tmp_path):
@@ -197,11 +197,19 @@ def test_blank_script_is_rejected(tmp_path):
         build_story_bible_for_job(folder, config={"stub_mode": True})
 
 
-def test_invalid_style_ids_and_references_are_rejected(tmp_path):
+def test_legacy_style_id_is_normalized_and_references_are_rejected(tmp_path):
     folder = make_job(tmp_path)
-    invalid_style = live_payload(style="NOPE")
-    with pytest.raises(ValueError, match="NOPE"):
-        build_story_bible_for_job(folder, adapter=FakeAdapter(invalid_style), config={"stub_mode": False})
+    # A legacy/unknown string style id is normalized to the unified style,
+    # never fatal; palette wording from the LLM is preserved.
+    legacy = live_payload(style="A2")
+    result = build_story_bible_for_job(folder, adapter=FakeAdapter(legacy), config={"stub_mode": False, "model": "fake-model"})
+    assert result["style"]["id"] == STYLE_ID
+    assert result["style"]["palette"] == "black, white, and muted blue"
+    # A non-string style id is still invalid.
+    (tmp_path / "second").mkdir()
+    folder2 = make_job(tmp_path / "second")
+    with pytest.raises(ValueError, match="must be a string"):
+        build_story_bible_for_job(folder2, adapter=FakeAdapter(live_payload(style=123)), config={"stub_mode": False})
 
     invalid_reference = live_payload()
     invalid_reference["scenes"][0]["character_ids"] = ["char-missing"]

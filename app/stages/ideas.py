@@ -1,7 +1,7 @@
 from typing import Any
 
 def run(job: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
-    genres = ", ".join(job["input"]["genres"])
+    genres = ", ".join(job.get("input", {}).get("genres") or [])
     return {"stage": "ideas", "status": "completed", "stub": True,
             "summary": "ဇာတ်လမ်းအကြံဉာဏ်များကို stub အဖြစ် ပြင်ဆင်ထားပါပြီ။",
             "data": {"title": "မိုးပြီးနောက်က အလင်းရောင်", "genres": genres,

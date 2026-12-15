@@ -9,7 +9,7 @@ def test_health():
     assert response.json()["status"] == "ok"
 
 def test_create_job_and_get_status():
-    response = client.post("/api/jobs", json={"genres": ["Folklore", "Adventure"], "duration_minutes": 4, "topic": "မင်္ဂလာပါ", "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
+    response = client.post("/api/jobs", json={"presentation": "history", "genres": ["Folklore", "Adventure"], "duration_minutes": 4, "topic": "မင်္ဂလာပါ", "script": "တစ်ခါက ရွာလေးတစ်ရွာမှာ ဇာတ်လမ်းတစ်ပုဒ် ရှိခဲ့ပါတယ်။"})
     assert response.status_code == 202
     job = response.json()
     script = client.get(f"/api/jobs/{job['id']}/script")

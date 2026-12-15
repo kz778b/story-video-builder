@@ -105,7 +105,7 @@ def _stub_scout(angle: str, topic: str | None) -> dict[str, Any]:
 
 def _search_prompt(angle: str, job: dict[str, Any], strict: bool = False) -> str:
     topic = job["input"].get("topic") or "မြန်မာနိုင်ငံနှင့် ဒေသတွင်း ဇာတ်လမ်းများ"; exclusion = ", ".join(EXCLUDED_STORIES)
-    return f"""Search first in Burmese and English for obscure, local, regional, documented-but-little-told cases about {angle}. Topic: {topic}. Genres: {', '.join(job['input']['genres'])}. {('Do not answer without at least one source.' if strict else '')}
+    return f"""Search first in Burmese and English for obscure, local, regional, documented-but-little-told cases about {angle}. Topic: {topic}. Genres: {', '.join(job.get('input', {}).get('genres') or []) or '(infer from the script)'}. {('Do not answer without at least one source.' if strict else '')}
 Avoid famous retold stories such as {exclusion} and anything similar. Prefer academic, museum, archive, book, government, or established-news sources. Return plain-text research notes, not JSON and not a life lesson. For each of up to 3 candidates give the title, concrete place/period/objects/people roles, what the source says, the unexplained contradiction, documented versus legend, open questions, and a narrative hook. Do not invent URLs; use the search tool's sources."""
 
 

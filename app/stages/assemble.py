@@ -66,7 +66,7 @@ def assemble_video(root: Path) -> dict[str, Any]:
                 escaped = str(path).replace("'", "'\\''")
                 lines.extend([f"file '{escaped}'", f"duration {duration:.3f}"])
             if frame_paths:
-                lines.append(f"file '{str(frame_paths[-1][0]).replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'")
+                lines.append(f"file '{str(frame_paths[-1][0]).replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39)+chr(39))}'")
             concat.write_text("\n".join(lines) + "\n", encoding="utf-8")
             audio = next((p for p in (root / "voice" / "narration.mp3", root / "voice_job" / "narration.mp3", root / "narration.mp3") if p.exists()), None)
             command = [ffmpeg, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat)]

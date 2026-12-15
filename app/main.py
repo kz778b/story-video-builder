@@ -16,8 +16,7 @@ from .jobs import JobStore, lock_for, now
 from .llm import LLM, sanitize_error
 from .media import import_from, media_root, mp3_duration_seconds, plan_scenes, preview, read_artifact, redo, scene_summary, ensure_script
 from .flow_prompts import export_flow_prompts, live_flow_status, read_flow_prompts_for_job, read_review_draft_for_job
-from .story_bible import PRESET_VERSION as STYLE_PRESET_VERSION
-from .story_bible import PRESENTATION_STYLES, STYLE_PRESETS, build_story_bible_for_job, style_card_description
+from .story_bible import STYLE_ID, STYLE_VERSION, build_story_bible_for_job
 from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
@@ -184,32 +183,18 @@ def _flow_fields(folder: Path) -> dict[str, Any]:
         label = "ကျန်တဲ့ Prompt များ ဆက်ထုတ်ရန်"
     else:
         label = "Gemini နဲ့ Prompt အစစ်ထုတ်ရန်"
-    selected_style = live_status.get("selected_style_id") if live_status.get("selected_style_id") in STYLE_PRESETS else None
-    if selected_style is None:
-        # live_flow_status short-circuits before beats exist (e.g. a just-created
-        # job whose style came from the create form); the saved per-job
-        # preference in job.json is still authoritative for display.
-        try:
-            saved_style = json.loads((folder / "job.json").read_text(encoding="utf-8")).get("flow_style")
-            if isinstance(saved_style, dict) and saved_style.get("preset_id") in STYLE_PRESETS:
-                selected_style = saved_style["preset_id"]
-        except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError, AttributeError):
-            pass
-    generated_style = live_status.get("generated_style_id") or view.get("style_id")
-    if generated_style not in STYLE_PRESETS:
-        generated_style = None
+    # One unified stickman style for every job; legacy saved selections
+    # and preset options are gone (no selection state is exposed).
     return {
         "flow_prompts_ready": ready,
         "flow_prompts": view if (ready or view.get("draft_ready") or "error" in view) else {"error": view.get("error", "Flow prompts are not ready.")},
         "flow_live_status": snapshot,
-        "flow_style_options": [{"id": preset_id, "description": style_card_description(preset_id), "selected": preset_id == selected_style}
-                               for preset_id in STYLE_PRESETS],
-        "flow_selected_style": selected_style,
-        "flow_generated_style": generated_style,
+        "flow_style_id": STYLE_ID,
+        "flow_style_version": STYLE_VERSION,
         "flow_live_action": {"visible": visible, "label_my": label if visible else "", "running": running,
                              "remaining_batches": remaining, "total_batches": total_batches,
                              "available_beats": available, "total_beats": total_beats,
-                             "selected_style_id": selected_style, "generated_style_id": generated_style,
+                             "style_id": STYLE_ID,
                              "h2_needed": bool(live_status.get("h2_needed")), "model": live_status.get("model")},
     }
 
@@ -383,9 +368,7 @@ def _run_live_flow(job_id: str) -> None:
             config["model"] = "gemini-2.5-flash"
         config["flow_validation_retries"] = 0
         adapter = _make_live_adapter(folder, config)
-        saved_style = store.load(job_id).get("flow_style")
-        selected_style = saved_style.get("preset_id") if isinstance(saved_style, dict) and saved_style.get("preset_id") in STYLE_PRESETS else None
-        build_story_bible_for_job(folder, adapter=adapter, config=config, mode="live", style_preset=selected_style)
+        build_story_bible_for_job(folder, adapter=adapter, config=config, mode="live")
         if store.deletion_requested(job_id):
             _set_live_flow_status(job_id, running=False, state="deleted", message_my="Job ဖျက်ရန် တောင်းဆိုထားပြီးဖြစ်သည်။")
             return
@@ -433,25 +416,12 @@ def health() -> dict[str, str]:
 @app.post("/api/jobs", status_code=202)
 def create_job(request: CreateJobRequest) -> dict:
     payload = request.model_dump()
-    style_id = payload.pop("style_id", None)  # per-job preference, not a job input
-    presentation = payload.pop("presentation", None)  # mapped below; not a job input
-    # New jobs have exactly two presentation choices: Theory -> B1,
-    # History -> A5. The choice is required, validated here, and stored via
-    # the existing per-job flow_style field (never a second style field).
-    mapped_style = None
-    if presentation is not None:
-        if presentation not in PRESENTATION_STYLES:
-            raise HTTPException(422, "မှန်ကန်သော presentation ကို ရွေးချယ်ပါ (theory သို့မဟုတ် history)။")
-        mapped_style = PRESENTATION_STYLES[presentation]
-    if style_id is not None and style_id not in PRESENTATION_STYLES.values():
-        raise HTTPException(422, "job အသစ်အတွက် Theory (B1) သို့မဟုတ် History (A5) style ကိုသာ ရွေးချယ်နိုင်ပါသည်။")
-    if mapped_style is not None and style_id is not None and mapped_style != style_id:
-        raise HTTPException(422, "Presentation နှင့် style မကိုက်ညီပါ — Theory နှင့် B1၊ History နှင့် A5 ဖြစ်ရပါမည်။")
-    chosen_style = style_id or mapped_style
-    if chosen_style is None:
-        raise HTTPException(422, "တင်ဆက်မှု ပုံစံကို ရွေးချယ်ပါ — Theory (B1) သို့မဟုတ် History (A5)။")
+    # Legacy clients may still send style_id/presentation; with the preset
+    # fields removed from the model those extras never reach the payload,
+    # and they are ignored rather than rejected (no 422, no style state).
+    payload.pop("style_id", None)
+    payload.pop("presentation", None)
     state = store.create(payload)
-    store.save_flow_style(state["id"], chosen_style, STYLE_PRESET_VERSION)
     WORKERS.submit(run_job, state["id"])
     return store.load(state["id"])
 
@@ -715,11 +685,14 @@ def flow_live_preflight(job_id: str) -> dict[str, Any]:
 
 @app.put("/api/jobs/{job_id}/flow-style")
 def save_flow_style(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Save this job's visual-style preference. Never triggers generation."""
-    if not isinstance(payload, dict) or payload.get("style_id") not in STYLE_PRESETS:
-        raise HTTPException(422, "မှန်ကန်သော style preset (A1, A2, A3, A7, B9) ကို ရွေးချယ်ပါ။")
+    """Deprecated compatibility shim: style presets no longer exist.
+
+    Accepts (and ignores) any legacy style selection without writing job
+    state or triggering generation, so old clients keep working. The
+    409-while-running contract is preserved.
+    """
     try:
-        folder = _job_folder(job_id)
+        _job_folder(job_id)
     except FileNotFoundError as exc:
         raise HTTPException(404, "Job မတွေ့ပါ။") from exc
     with _LIVE_FLOW_LOCK:
@@ -728,13 +701,8 @@ def save_flow_style(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         pipeline_active = job_id in _ACTIVE_JOBS
     if live_running or pipeline_active:
         raise HTTPException(409, "ထုတ်လုပ်နေစဉ်အတွင်း style ပြောင်း၍မရပါ။ ပြီးဆုံးပြီးမှ ပြောင်းပါ။")
-    try:
-        state = store.save_flow_style(job_id, payload["style_id"], STYLE_PRESET_VERSION)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
-    status = live_flow_status(folder, config=settings())
-    return {"job_id": job_id, "style_id": payload["style_id"], "preset_version": STYLE_PRESET_VERSION,
-            "selected_style": state.get("flow_style"), "generated_style_id": status.get("generated_style_id")}
+    return {"job_id": job_id, "style_id": STYLE_ID, "style_version": STYLE_VERSION,
+            "deprecated": True}
 
 
 @app.post("/api/jobs/{job_id}/flow-prompts/generate-live", status_code=202)
@@ -743,20 +711,12 @@ def start_flow_live(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(422, "Gemini သို့ ပို့ရန် အရင်ဆုံးအတည်ပြုချက် လိုအပ်သည်။")
     try:
         folder = _job_folder(job_id)
-        current = store.load(job_id)
+        store.load(job_id)  # existence check; legacy flow_style is ignored
     except FileNotFoundError as exc:
         raise HTTPException(404, "Job မတွေ့ပါ။") from exc
-    # A new live generation always needs an explicit style choice: from the
-    # request payload, or the preference already saved on this job. Never
-    # silently fall back to a default preset.
-    saved = current.get("flow_style")
-    saved_style = saved.get("preset_id") if isinstance(saved, dict) and saved.get("preset_id") in STYLE_PRESETS else None
-    requested_style = payload.get("style_id")
-    if requested_style is not None and requested_style not in STYLE_PRESETS:
-        raise HTTPException(422, "မှန်ကန်သော style preset (A1, A2, A3, A7, B9) ကို ရွေးချယ်ပါ။")
-    chosen_style = requested_style or saved_style
-    if not chosen_style:
-        raise HTTPException(422, "Style အရင်ရွေးချယ်ပါ။ Style မရွေးဘဲ live generation စတင်၍မရပါ။")
+    # Unified stickman style: no selection is required or accepted. Any
+    # legacy style_id in the payload (or a saved flow_style on old jobs)
+    # is ignored, never a 422.
     with _LIVE_FLOW_LOCK:
         if job_id in _LIVE_FLOW_RUNNING:
             raise HTTPException(409, "ဒီ job အတွက် Gemini prompt ထုတ်လုပ်နေပြီးဖြစ်သည်။")
@@ -765,13 +725,6 @@ def start_flow_live(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if pipeline_active:
             raise HTTPException(409, "ဒီ job ကို pipeline က လုပ်ဆောင်နေဆဲဖြစ်သည်။ ပြီးမှ ထပ်ကြိုးစားပါ။")
         _LIVE_FLOW_RUNNING.add(job_id)
-    if chosen_style != saved_style:
-        try:
-            store.save_flow_style(job_id, chosen_style, STYLE_PRESET_VERSION)
-        except FileNotFoundError as exc:
-            with _LIVE_FLOW_LOCK:
-                _LIVE_FLOW_RUNNING.discard(job_id)
-            raise HTTPException(404, "Job မတွေ့ပါ။") from exc
     _set_live_flow_status(job_id, running=True, state="running", message_my="Gemini နဲ့ prompt ထုတ်လုပ်နေသည်…")
     try:
         WORKERS.submit(_run_live_flow, job_id)
@@ -779,7 +732,7 @@ def start_flow_live(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with _LIVE_FLOW_LOCK:
             _LIVE_FLOW_RUNNING.discard(job_id)
         raise HTTPException(409, "background worker မစတင်နိုင်ပါ။ ထပ်ကြိုးစားပါ။")
-    return {"started": True, "job_id": job_id, "style_id": chosen_style, "status": _live_flow_snapshot(job_id)}
+    return {"started": True, "job_id": job_id, "style_id": STYLE_ID, "style_version": STYLE_VERSION, "status": _live_flow_snapshot(job_id)}
 
 @app.get("/api/jobs/{job_id}/flow-prompts-review-draft.txt")
 def download_flow_review_draft(job_id: str):

@@ -11,7 +11,7 @@ from app.story_bible import RESPONSE_SCHEMA
 def bible():
     return {
         "story_summary": "A visual story.",
-        "style": {"id": "A1", "selection_reason_my": "ရှင်းလင်းစွာ မြင်နိုင်ရန် ရွေးထားသည်။", "palette": "black and white", "lighting": "clear light", "background": "sparse backgrounds"},
+        "style": {"id": "stickman", "selection_reason_my": "ရှင်းလင်းစွာ မြင်နိုင်ရန် ရွေးထားသည်။", "palette": "black and white", "lighting": "clear light", "background": "sparse backgrounds"},
         "characters": [{"id": "char-001", "appearance_en": "A round-headed explorer.", "script_facts": "An explorer appears.", "design_choices": "A hat stabilizes the silhouette."}],
         "locations": [{"id": "loc-room", "name": "room", "features_en": [], "script_facts": "The story uses a room.", "design_choices": "No extra furnishings were invented."}],
         "scenes": [{"id": "scene-001", "order": 1, "location": "room", "location_id": "loc-room", "character_ids": ["char-001"], "visual_event": "The explorer observes the room."}],
@@ -251,13 +251,16 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     prompts = [item["prompt"] for item in saved["batches"][0]["prompts"]]
     assert "16:9 landscape" in prompts[0]
-    assert "white stick figures with round heads on a pure black" in prompts[0]
-    assert "distinctive scarf" in prompts[0]
-    assert "red scarf" not in prompts[0]
+    # Character shot: canonical stickman header, appearance kept verbatim
+    # (no monochrome stripping anymore).
+    assert "Minimalist hand-drawn stickman explainer still" in prompts[0]
+    assert "distinctive red scarf" in prompts[0]
     assert "16:9 landscape" in prompts[1]
     assert "Object-only shot" in prompts[1]
+    # Object shot: header omits stickman phrasing entirely.
+    assert "stickman" not in prompts[1].split("Location:")[0].lower()
     assert "red scarf" not in prompts[1]
-    assert "hands" in prompts[1]
+    assert "Show nothing else" in prompts[1]
 
 
 def test_second_batch_receives_exactly_last_three_accepted_beats(tmp_path):
@@ -377,9 +380,10 @@ def test_object_only_and_object_focused_action_have_distinct_valid_contracts(tmp
     })
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False, "flow_validation_retries": 0})
     prompts = [item["prompt"] for item in result["batches"][0]["prompts"]]
-    assert "Object-only shot" in prompts[0] and "Nobody visible" in prompts[0]
+    assert "Object-only shot" in prompts[0] and "Show only these visible objects" in prompts[0]
+    assert "stickman" not in prompts[0].split("Location:")[0].lower()
     assert "Visible stick figure character details" in prompts[1]
-    assert "Nobody visible" not in prompts[1]
+    assert "Object-only shot" not in prompts[1]
 
 
 def test_object_shot_with_character_and_prop_is_rejected(tmp_path):
@@ -437,7 +441,7 @@ def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
     assert "both hands" in prompts[2]
     assert "old key" in prompts[3]
     assert "Visible stick figure character details" not in prompts[3]
-    assert "Nobody visible" in prompts[3]
+    assert "Object-only shot" in prompts[3]
 
 
 def test_empty_environment_shot_has_no_implicit_entities(tmp_path):
@@ -632,7 +636,7 @@ def test_cache_invalidates_when_script_or_bible_changes(tmp_path):
     job["input"]["script"] = "beat 1"
     job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     guide = bible()
-    guide["style"]["id"] = "A2"
+    guide["style"]["palette"] = "warm sepia and ink"  # bible change invalidates (a legacy id alone would normalize away)
     (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
     second = build_flow_prompts_for_job(folder, adapter=adapter, config=config)
     assert second["cache_key"] != first["cache_key"]

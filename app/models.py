@@ -20,17 +20,22 @@ class JobStatus(StrEnum):
     COMPLETED = "completed"
 
 class CreateJobRequest(BaseModel):
-    genres: list[str] = Field(min_length=1)
-    duration_minutes: float = Field(gt=0, le=180)
+    # Script-only creation is the default: genres/duration/topic stay optional
+    # for backward compatibility with existing API callers that still supply
+    # them. Absent genres are inferred inside H2; absent duration is never
+    # faked (real duration comes from the uploaded MP3/timing timeline).
+    genres: list[str] = Field(default_factory=list)
+    duration_minutes: float | None = Field(default=None, gt=0, le=180)
     topic: str | None = Field(default=None, max_length=500)
     script: str = Field(min_length=1)
+    # No style/presentation fields: every job uses the single unified
+    # stickman style. Legacy clients sending style_id/presentation have
+    # those extras ignored by pydantic (never a 422, never stored).
 
     @field_validator("genres")
     @classmethod
     def clean_genres(cls, value: list[str]) -> list[str]:
         cleaned = [item.strip() for item in value if item.strip()]
-        if not cleaned:
-            raise ValueError("Select at least one genre")
         return list(dict.fromkeys(cleaned))
 
     @field_validator("script")

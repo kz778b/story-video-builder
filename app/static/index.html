@@ -12,14 +12,24 @@
     <section class="card">
       <h2>New story</h2>
       <form id="job-form">
-        <label>Genres <select id="genres" name="genres" multiple required size="5"><option>Folklore</option><option>Adventure</option><option>History</option><option>Mystery</option><option>Life lesson</option><option>Romance</option></select></label>
-        <label>Duration (minutes) <input id="duration" type="number" min="1" max="180" value="5" required></label>
-        <label>Optional topic <input id="topic" maxlength="500" placeholder="ဥပမာ - ရွာလေးတစ်ရွာရဲ့ မျှော်လင့်ချက်"></label>
-        <label>Your Burmese script (required) <textarea id="script" name="script" rows="12" required placeholder="ကိုယ်တိုင်ရေးထားတဲ့ ဇာတ်လမ်းကို ဒီမှာ ကူးထည့်ပါ"></textarea></label>
-        <button type="submit">Create job</button><span id="form-message" class="message"></span>
+        <div class="field script-field">
+          <label for="script">Your Burmese script (required)</label>
+          <textarea id="script" name="script" rows="7" required placeholder="ကိုယ်တိုင်ရေးထားတဲ့ ဇာတ်လမ်းကို ဒီမှာ ကူးထည့်ပါ"></textarea>
+        </div>
+        <div class="form-actions"><span id="form-message" class="message"></span><button type="submit" class="primary">Create job</button></div>
       </form>
     </section>
-    <section><div class="section-heading"><h2>Jobs</h2><button id="refresh" class="secondary">Refresh</button></div><div id="jobs" class="jobs"></div></section>
+    <section>
+      <div class="jobs-toolbar">
+        <h2>Jobs <span id="jobs-count" class="jobs-count"></span></h2>
+        <div class="toolbar-actions">
+          <button id="refresh" class="secondary" type="button">Refresh</button>
+          <button id="delete-all-jobs" class="secondary danger-outline" type="button">Delete All</button>
+        </div>
+      </div>
+      <div id="delete-all-area"></div>
+      <div id="jobs" class="jobs"></div>
+    </section>
   </main>
   <script src="/static/app.js"></script>
 </body>

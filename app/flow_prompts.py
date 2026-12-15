@@ -18,14 +18,12 @@ from typing import Any
 from .beats import TOLERANCE
 from .jobs import read_json, write_json
 from .llm import LLM
-from .story_bible import LEGACY_PRESET_VERSION as STORY_BIBLE_LEGACY_PRESET_VERSION
-from .story_bible import LEGACY_STYLE_IDS as STORY_BIBLE_LEGACY_STYLE_IDS
-from .story_bible import PRESET_VERSION as STORY_BIBLE_PRESET_VERSION
 from .story_bible import PROMPT_VERSION as STORY_BIBLE_PROMPT_VERSION
-from .story_bible import STYLE_PRESETS, _validate as validate_story_bible, style_description
+from .story_bible import STYLE_ID, STYLE_VERSION, canonical_style_block, stickman_prompt_header
+from .story_bible import _validate as validate_story_bible
 from .settings import settings
 
-PROMPT_VERSION = "h3-flow-prompts-v5"
+PROMPT_VERSION = "h3-flow-prompts-v6"
 BATCH_SIZE = 20
 OUTPUT_NAME = "flow_prompts.json"
 
@@ -132,23 +130,9 @@ def _scene_for_beat(beat: dict[str, Any], bible: dict[str, Any]) -> dict[str, An
     return best[1] if best else None
 
 
-def _style_header(bible: dict[str, Any]) -> str:
-    style = bible["style"]
-    preset = style_description(style["id"])
-    return " ".join((
-        preset.rstrip(" ."),
-        "16:9 landscape still image.",
-        f"Palette: {style['palette'].rstrip(' .')}.",
-        f"Lighting: {style['lighting'].rstrip(' .')}.",
-        f"Background guidance: {style['background'].rstrip(' .')}.",
-    ))
-
-
-def _monochrome_details(text: str, style_id: str) -> str:
-    if style_id != "A1":
-        return text
-    text = re.sub(r"\b(?:red|blue|green|yellow|orange|purple|pink|brown)\s+", "", text, flags=re.IGNORECASE)
-    return text.rstrip(" .") + "; preserve identity through shape, silhouette, pattern, or tonal contrast, not colour accents"
+def _style_header(bible: dict[str, Any], has_character: bool = True) -> str:
+    """Unified header: stickman wording only for shots with characters."""
+    return stickman_prompt_header(has_character, bible.get("style") if isinstance(bible, dict) else None)
 
 
 def _entity_terms(value: str) -> set[str]:
@@ -295,41 +279,19 @@ def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any], prop_state
     location = locations[decision["location_id"]]
     visible_features = [location["features_en"][int(identifier.rsplit(":", 1)[1])] for identifier in decision["visible_location_feature_ids"]]
     location_text = f"Location: {location['name']}. Visible defining features: {'; '.join(visible_features)}." if visible_features else f"Location: {location['name']}."
+    has_character = decision["shot_type"] == "character" or bool(decision.get("visible_character_ids"))
     if decision["shot_type"] == "character":
-        details = " ".join(_monochrome_details(characters[identifier]["appearance_en"], bible["style"]["id"]) for identifier in decision["visible_character_ids"])
+        details = " ".join(characters[identifier]["appearance_en"] for identifier in decision["visible_character_ids"])
         subject = f"Visible stick figure character details: {details}."
     elif decision["shot_type"] == "object":
         details = "; ".join(f"{props[identifier]['name']}: {props[identifier]['appearance_en'].rstrip(' .')}" for identifier in decision["visible_prop_ids"])
         states = "; ".join(f"{item['name']}: {item['value']}" for identifier in decision["visible_prop_ids"] for item in prop_state.get(identifier, []))
         state_text = f" Established state: {states}." if states else ""
-        subject = f"Object-only shot. Show only these visible objects: {details}.{state_text} Nobody visible, no hands, and no other person."
+        subject = f"Object-only shot. Show only these visible objects: {details}.{state_text} Show nothing else."
     else:
-        subject = "Environment-only shot. Show the setting with no visible characters, props, hands, or people."
+        subject = "Environment-only shot. Show only the setting itself, in clean detail. Show nothing else."
     content = decision["content"].strip().rstrip(" .")
-    return f"{_style_header(bible)} {location_text} {subject} {content}. no text, no letters, no numbers, no watermark"
-
-    props = {item["id"]: item for item in bible["props"]}
-    locations = {item["id"]: item for item in bible["locations"]}
-    location = locations[decision["location_id"]]
-    visible_features = [location["features_en"][int(identifier.rsplit(":", 1)[1])] for identifier in decision["visible_location_feature_ids"]]
-    location_text = f"Location: {location['name']}. Visible defining features: {'; '.join(visible_features)}." if visible_features else f"Location: {location['name']}."
-    if decision["shot_type"] == "character":
-        details = " ".join(
-            _monochrome_details(characters[identifier]["appearance_en"], bible["style"]["id"])
-            for identifier in decision["visible_character_ids"]
-        )
-        subject = f"Visible stick figure character details: {details}."
-    elif decision["shot_type"] == "object":
-        details = "; ".join(
-            f"{props[identifier]['name']}: {props[identifier]['appearance_en'].rstrip(' .')}"
-            for identifier in decision["visible_prop_ids"]
-        )
-        subject = f"Object-only shot. Show only these visible objects: {details}. Nobody visible, no hands, and no other person."
-    else:
-        subject = "Environment-only shot. Show the setting with no visible characters, props, hands, or people."
-    ending = "no text, no letters, no numbers, no watermark"
-    content = decision["content"].strip().rstrip(" .")
-    return f"{_style_header(bible)} {location_text} {subject} {content}. {ending}"
+    return f"{_style_header(bible, has_character)} {location_text} {subject} {content}. no text, no letters, no numbers, no watermark"
 
 
 def _shot_key(prompt: str) -> str:
@@ -355,19 +317,19 @@ def _validate_repeated_shots(prompts: list[dict[str, Any]], prior: list[dict[str
         keys = keys[-3:]
 
 
-def _presentation_direction(style_id: str | None) -> str:
-    """Content direction for the two new-job presentations (H2 enforces it too)."""
-    if style_id == "B1":
-        return "Theory direction: content must explain the actual idea or claim in this beat with a clear concrete example, comparison or visual metaphor when appropriate; do not invent mechanisms, evidence or conclusions, and do not require written labels for the visual to make sense.\n"
-    if style_id == "A5":
-        return "History direction: content must depict the narrated period, setting, people and actions coherently, preferring period details supported by the script; avoid unsupported specificity and obvious modern items, and do not invent story events.\n"
-    return ""
+def _content_direction() -> str:
+    """Unified content direction for every beat (theory and history alike)."""
+    return ("Content direction: explain the actual idea or event in this beat with a clear concrete "
+            "example, comparison or visual metaphor when appropriate; depict narrated settings and "
+            "periods coherently, preferring details supported by the script, avoiding unsupported "
+            "specificity and obvious modern items where the script does not support them; do not "
+            "invent mechanisms, evidence, conclusions or story events, and do not require written "
+            "labels for the visual to make sense.\n")
 
 
 def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: list[str], continuity: list[dict[str, Any]] | None = None, prop_state: dict[str, list[dict[str, str]]] | None = None, feedback: str | None = None) -> str:
-    style = bible["style"]
     context = {
-        "style": style,
+        "style": canonical_style_block(bible.get("style")),
         "characters": bible["characters"],
         "props": bible["props"],
         "locations": bible["locations"],
@@ -390,7 +352,7 @@ Use shot_type character only with one or more visible_character_ids; a character
 Use environment only with no visible characters and no visible props. An environment may show only a setting.
 Content must describe only the current scene event and must not include style, framing, aspect ratio, ending restrictions, or complete prompt boilerplate.
 Do not mention unselected characters or props in content. Preserve each beat's event and do not invent or reveal later events.
-{_presentation_direction(style.get("id") if isinstance(style, dict) else None)}
+{_content_direction()}
 VISUAL_GUIDE = {json.dumps(context, ensure_ascii=False)}
 CONTINUITY_LAST_THREE_ACCEPTED = {json.dumps(continuity, ensure_ascii=False)}
 ACCEPTED_PROP_STATE = {json.dumps(prop_state, ensure_ascii=False)}
@@ -649,35 +611,19 @@ def _validate_batch(raw: Any, requested: list[int], bible: dict[str, Any]) -> li
     return [{"beat": number, **validated[number]} for number in requested]
 
 
-def _bible_style_id(bible: Any) -> str | None:
-    style = bible.get("style") if isinstance(bible, dict) else None
-    style_id = style.get("id") if isinstance(style, dict) else None
-    return style_id if style_id in STYLE_PRESETS else None
+def _bible_style_id(bible: Any) -> str:
+    """The one unified style ID; legacy preset IDs are ignored, never fatal."""
+    return STYLE_ID
 
 
-def _style_fields(bible: Any) -> dict[str, Any]:
-    return {"style_id": _bible_style_id(bible), "style_preset_version": STORY_BIBLE_PRESET_VERSION}
+def _style_fields(bible: Any = None) -> dict[str, Any]:
+    return {"style_id": STYLE_ID, "style_version": STYLE_VERSION}
 
 
-def _cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dict[str, Any], model: str, mode: str,
-               preset_version: str | None = None) -> str:
+def _cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dict[str, Any], model: str, mode: str) -> str:
     payload = {"script": script, "genres": genres, "beats": beats, "story_bible": bible,
                "model": model, "mode": mode, "prompt_version": PROMPT_VERSION,
-               "style_id": _bible_style_id(bible), "style_preset_version": preset_version or STORY_BIBLE_PRESET_VERSION}
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def _legacy_v2_cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dict[str, Any], model: str, mode: str) -> str | None:
-    """h2-presets-v2 key for legacy-preset artifacts (texts unchanged in v3)."""
-    if _bible_style_id(bible) not in STORY_BIBLE_LEGACY_STYLE_IDS:
-        return None
-    return _cache_key(script, genres, beats, bible, model, mode,
-                      preset_version=STORY_BIBLE_LEGACY_PRESET_VERSION)
-
-
-def _legacy_cache_key(script: str, genres: list[str], beats: dict[str, Any], bible: dict[str, Any], model: str, mode: str) -> str:
-    payload = {"script": script, "genres": genres, "beats": beats, "story_bible": bible,
-               "model": model, "mode": mode, "prompt_version": PROMPT_VERSION}
+               "style_id": STYLE_ID, "style_version": STYLE_VERSION}
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -705,14 +651,10 @@ def read_flow_prompts_for_job(job_folder: Path, *, config: dict[str, Any] | None
     mode_name = artifact_mode
     model = artifact_model
     key = _cache_key(script, genres, beats, bible, model, mode_name)
-    legacy_key = _legacy_cache_key(script, genres, beats, bible, model, mode_name)
-    # Pre-style-selection artifacts (no style_id field) stay readable under
-    # the legacy fingerprint; artifacts written with a style are strict,
-    # except h2-presets-v2 artifacts for the five legacy presets (texts
-    # unchanged in v3), which keep their v2 key.
-    v2_key = _legacy_v2_cache_key(script, genres, beats, bible, model, mode_name) \
-        if artifact.get("style_id") in STORY_BIBLE_LEGACY_STYLE_IDS else None
-    if artifact.get("cache_key") != key and artifact.get("cache_key") != v2_key and not (artifact.get("style_id") is None and artifact.get("cache_key") == legacy_key):
+    # Strict unified fingerprint: legacy preset artifacts (old prompt/style
+    # versions, old cache keys) read back as stale instead of crashing or
+    # being exposed as fresh results.
+    if artifact.get("cache_key") != key:
         return {"ready": False, "error": "Flow prompt output is stale for the current inputs or mode."}
     expected = [item["beat"] for item in beats["beats"]]
     batches = artifact.get("batches")
@@ -726,7 +668,7 @@ def read_flow_prompts_for_job(job_folder: Path, *, config: dict[str, Any] | None
     for beat, item in zip(beats["beats"], prompts):
         entries.append({"beat": beat["beat"], "start_seconds": beat["start_seconds"], "end_seconds": beat["end_seconds"], "text": beat["text"], "prompt": item["prompt"]})
     return {"ready": True, "mode": mode_name, "model": model, "total_beats": len(entries), "entries": entries,
-            "style_id": artifact.get("style_id") if artifact.get("style_id") in STYLE_PRESETS else _bible_style_id(bible)}
+            "style_id": STYLE_ID, "style_version": STYLE_VERSION}
 
 
 def read_review_draft_for_job(job_folder: Path, *, config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -790,30 +732,29 @@ def read_review_draft_for_job(job_folder: Path, *, config: dict[str, Any] | None
     entries.sort(key=lambda entry: entry["beat"])
     requested_by_batch = {start // BATCH_SIZE + 1: [item["beat"] for item in beats["beats"][start:start + BATCH_SIZE]] for start in range(0, total_beats, BATCH_SIZE)}
     reviewed = _review_draft_batches(draft_dir, job_id=job["id"], cache_key=key, requested_by_batch=requested_by_batch)
-    return {**base, "draft_ready": True, "model": model, "style_id": sidecar.get("style_id") if sidecar.get("style_id") in STYLE_PRESETS else _bible_style_id(bible), "entries": entries, "available_beats": len(entries),
+    return {**base, "draft_ready": True, "model": model, "style_id": STYLE_ID, "style_version": STYLE_VERSION, "entries": entries, "available_beats": len(entries),
             "reviewed_batches": sorted(reviewed), "draft_complete_batches": len(reviewed),
             "draft_complete": reviewed >= set(range(1, total_batches + 1))}
 
 
 def _live_bible_valid(script: str, genres: list[str], bible: Any, model: str,
-                      selected_style: str | None = None) -> bool:
+                      **_ignored: Any) -> bool:
+    """True only for a live bible from this unified H2 system.
+
+    Legacy preset bibles simply report False (H2 needed) instead of
+    failing; any legacy style argument is ignored.
+    """
     if not isinstance(bible, dict) or bible.get("mode") != "live":
         return False
     base = {"script": script, "genres": genres, "model": model, "mode": "live",
-            "prompt_version": STORY_BIBLE_PROMPT_VERSION, "preset_version": STORY_BIBLE_PRESET_VERSION}
+            "prompt_version": STORY_BIBLE_PROMPT_VERSION, "style_version": STYLE_VERSION,
+            "style_id": STYLE_ID}
     candidates = {hashlib.sha256(json.dumps(base, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()}
-    bible_style = bible.get("style", {}).get("id") if isinstance(bible.get("style"), dict) else None
-    if bible_style:
-        candidates.add(hashlib.sha256(json.dumps({**base, "selected_style": bible_style}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest())
-    if bible_style in STORY_BIBLE_LEGACY_STYLE_IDS:
-        legacy_base = {**base, "preset_version": STORY_BIBLE_LEGACY_PRESET_VERSION}
-        candidates.add(hashlib.sha256(json.dumps(legacy_base, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest())
-        candidates.add(hashlib.sha256(json.dumps({**legacy_base, "selected_style": bible_style}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest())
-    version_ok = bible.get("preset_version") == STORY_BIBLE_PRESET_VERSION or (
-        bible.get("preset_version") == STORY_BIBLE_LEGACY_PRESET_VERSION and bible_style in STORY_BIBLE_LEGACY_STYLE_IDS)
-    if bible.get("cache_key") not in candidates or bible.get("prompt_version") != STORY_BIBLE_PROMPT_VERSION or not version_ok:
-        return False
-    if selected_style and bible_style != selected_style:
+    if not genres:  # script-only H2 caches carry genre_mode=auto
+        candidates.add(hashlib.sha256(json.dumps({**base, "genre_mode": "auto"}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest())
+    if (bible.get("cache_key") not in candidates
+            or bible.get("prompt_version") != STORY_BIBLE_PROMPT_VERSION
+            or bible.get("style_version") != STYLE_VERSION):
         return False
     try:
         validate_story_bible(bible)
@@ -836,7 +777,7 @@ def live_flow_status(job_folder: Path, *, config: dict[str, Any] | None = None) 
                               "available_beats": 0, "reviewed_batches": [], "remaining_batches": 0,
                               "h2_needed": True, "h2_live_valid": False, "official_ready": False,
                               "official_mode": None, "draft_ready": False, "draft": None, "error": None,
-                              "selected_style_id": None, "selected_style_version": None, "generated_style_id": None}
+                              "style_id": STYLE_ID, "style_version": STYLE_VERSION}
     try:
         job = read_json(folder / "job.json")
         beats = read_json(folder / "voice_job" / "beats.json")
@@ -855,27 +796,18 @@ def live_flow_status(job_folder: Path, *, config: dict[str, Any] | None = None) 
     inputs = job.get("input") if isinstance(job, dict) else None
     script = inputs.get("script") if isinstance(inputs, dict) else None
     genres = [item.strip() for item in inputs.get("genres", []) if isinstance(item, str) and item.strip()] if isinstance(inputs, dict) else []
-    selected = job.get("flow_style") if isinstance(job, dict) else None
-    selected_style = selected.get("preset_id") if isinstance(selected, dict) and selected.get("preset_id") in STYLE_PRESETS else None
-    bible_style = bible.get("style", {}).get("id") if isinstance(bible, dict) and isinstance(bible.get("style"), dict) else None
-    bible_valid = bool(script and genres and _live_bible_valid(script, genres, bible, model, selected_style))
-    status.update({"h2_live_valid": bible_valid, "h2_needed": not bible_valid,
-                   "selected_style_id": selected_style,
-                   "selected_style_version": selected.get("preset_version") if selected_style else None,
-                   "generated_style_id": bible_style if bible_style in STYLE_PRESETS else None})
+    # Legacy saved flow_style selections in job.json are ignored entirely.
+    bible_valid = bool(script and _live_bible_valid(script, genres, bible, model))
+    status.update({"h2_live_valid": bible_valid, "h2_needed": not bible_valid})
     official = read_flow_prompts_for_job(folder, config=config)
-    status.update({"official_ready": bool(official.get("ready")), "official_mode": official.get("mode"),
-                   "generated_style_id": official.get("style_id") or status["generated_style_id"]})
+    status.update({"official_ready": bool(official.get("ready")), "official_mode": official.get("mode")})
     if official.get("ready") and official.get("mode") == "live":
         status.update({"remaining_batches": 0, "available_beats": total, "reviewed_batches": list(range(1, total_batches + 1))})
         return status
-    # A readable draft stays visible even when bible_valid is False only
-    # because a different style is now selected: its cache still matches
-    # the bible on disk, and it is labelled with its generated style. The
-    # next generation regenerates H2 first, so every batch remains.
+    # A readable draft stays visible when its cache still matches the
+    # bible on disk. If H2 must be regenerated first, every batch remains.
     draft = read_review_draft_for_job(folder, config=config)
     if draft.get("draft_ready"):
-        status["generated_style_id"] = draft.get("style_id") or status["generated_style_id"]
         status.update({"draft_ready": True, "draft": draft, "available_beats": len(draft.get("entries", [])),
                        "reviewed_batches": draft.get("reviewed_batches", [])})
         if bible_valid:
@@ -947,8 +879,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
     if artifact_path.is_file():
         try:
             candidate = read_json(artifact_path)
-            v2_key = _legacy_v2_cache_key(script, genres, beats, bible, model, mode_name)
-            if isinstance(candidate, dict) and candidate.get("cache_key") in {key, v2_key} and candidate.get("mode") == mode_name and candidate.get("model") == model:
+            if isinstance(candidate, dict) and candidate.get("cache_key") == key and candidate.get("mode") == mode_name and candidate.get("model") == model:
                 existing = candidate
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             existing = None
