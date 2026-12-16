@@ -52,6 +52,13 @@ def test_model_not_found_falls_back_once(tmp_path):
     assert result.fallback_used is True
 
 
+def test_invalid_argument_is_not_retried(tmp_path):
+    provider = RoutingProvider(["400 INVALID_ARGUMENT: grounding cannot use structured output"])
+    with pytest.raises(RuntimeError):
+        LLM(JobStore(tmp_path), config={**config(tmp_path), "retry": {"max_attempts": 3}}, provider=provider).generate("job", "stage", "prompt", job_type="bulk")
+    assert provider.calls == ["bulk-model"]
+
+
 def test_non_quota_error_does_not_switch_models(tmp_path):
     provider = RoutingProvider(["invalid request", "invalid request", "invalid request"])
     with pytest.raises(RuntimeError):

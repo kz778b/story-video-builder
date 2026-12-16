@@ -36,12 +36,16 @@ listEl.addEventListener('click', async event => {
   const choose = event.target.closest('[data-choose]');
   const packButton = event.target.closest('[data-pack]');
   const saveButton = event.target.closest('[data-save-pack]');
+  let activePackButton = null;
   try {
     if (choose) { choose.disabled = true; await api(`/api/ideas/${encodeURIComponent(choose.dataset.choose)}/choose`, {method: 'POST'}); messageEl.textContent = 'ဒီအကြံကို ရွေးထားပါပြီ။'; await refresh(); await refreshUsage(); return; }
     if (packButton) {
+      activePackButton = packButton;
       packButton.disabled = true; packButton.textContent = 'ထုတ်နေသည်…';
       const area = packButton.closest('.idea-card').querySelector('[data-pack-area]');
       renderPack(area, await api(`/api/ideas/${encodeURIComponent(packButton.dataset.pack)}/source-pack`, {method: 'POST'}));
+      packButton.textContent = 'Source pack ပြန်ထုတ်';
+      packButton.disabled = false;
       return;
     }
     if (saveButton) {
@@ -52,7 +56,7 @@ listEl.addEventListener('click', async event => {
       await api(`/api/ideas/${encodeURIComponent(ideaId)}/source-pack/selection`, {method: 'POST', body: JSON.stringify({selected_ids})});
       area.querySelector('[data-pack-message]').textContent = 'ရွေးချယ်မှု သိမ်းပြီးပါပြီ။';
     }
-  } catch (error) { messageEl.textContent = `${error.message} ထပ်ကြိုးစားပါ။`; }
+  } catch (error) { messageEl.textContent = `${error.message || 'Source pack ထုတ်၍ မရပါ။'} ထပ်ကြိုးစားပါ။`; if (activePackButton) { activePackButton.disabled = false; activePackButton.textContent = 'Source pack ထပ်ထုတ်'; } }
 });
 refresh();
 refreshUsage();

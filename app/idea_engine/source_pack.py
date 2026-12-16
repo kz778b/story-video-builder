@@ -215,14 +215,14 @@ class SourcePackEngine:
         else:
             llm = LLM(self.pack_store, config=self.config, provider=self.provider)
             query_prompt = f"Turn this Burmese idea into 3-5 short English research queries covering different angles. Return JSON {{\"queries\":[\"...\"]}}. IDEA: {idea.get('title_my')} {idea.get('hook_my')} {idea.get('angle_my')}"
-            query_result = llm.generate("source-pack", "source_pack_queries", query_prompt, json_mode=True, job_type="bulk", max_output_tokens=1200, thinking_budget=0)
+            query_result = llm.generate("source-pack", "source_pack_queries", query_prompt, grounded=False, json_mode=True, job_type="bulk", max_output_tokens=1200, thinking_budget=0)
             try:
                 queries = json.loads(query_result.text).get("queries", [])
                 queries = [item.strip() for item in queries if isinstance(item, str) and item.strip()][:5]
                 if not 3 <= len(queries) <= 5:
                     raise ValueError
             except (ValueError, TypeError, json.JSONDecodeError):
-                repair = llm.generate("source-pack", "source_pack_queries_repair", query_prompt + " Return valid JSON only.", json_mode=True, job_type="bulk", max_output_tokens=1200, thinking_budget=0)
+                repair = llm.generate("source-pack", "source_pack_queries_repair", query_prompt + " Return valid JSON only.", grounded=False, json_mode=True, job_type="bulk", max_output_tokens=1200, thinking_budget=0)
                 try:
                     queries = [item.strip() for item in json.loads(repair.text).get("queries", []) if isinstance(item, str) and item.strip()][:5]
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -230,11 +230,11 @@ class SourcePackEngine:
             records = self.fetcher.gather(queries)
             material = json.dumps(records[:30], ensure_ascii=False)[:50000]
             extract_prompt = f"Extract 12-20 concrete Burmese ingredients from these source notes. Preserve strange specific details; do not smooth them into generic statements. No fact-checking. Return JSON with ingredients, each with text_my, kind (surprising_fact|human_scene|number|twist|myanmar_angle), source_title, source_url. NOTES: {material}"
-            result = llm.generate("source-pack", "source_pack_extract", extract_prompt, json_mode=True, job_type="bulk", max_output_tokens=7000, thinking_budget=0)
+            result = llm.generate("source-pack", "source_pack_extract", extract_prompt, grounded=False, json_mode=True, job_type="bulk", max_output_tokens=7000, thinking_budget=0)
             try:
                 ingredients = _validate_ingredients(json.loads(result.text))
             except (SourcePackError, ValueError, TypeError, json.JSONDecodeError):
-                repair = llm.generate("source-pack", "source_pack_extract_repair", extract_prompt + " Return valid JSON only.", json_mode=True, job_type="bulk", max_output_tokens=7000, thinking_budget=0)
+                repair = llm.generate("source-pack", "source_pack_extract_repair", extract_prompt + " Return valid JSON only.", grounded=False, json_mode=True, job_type="bulk", max_output_tokens=7000, thinking_budget=0)
                 try:
                     ingredients = _validate_ingredients(json.loads(repair.text))
                 except (SourcePackError, ValueError, TypeError, json.JSONDecodeError) as exc:

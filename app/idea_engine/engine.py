@@ -76,10 +76,17 @@ class IdeaEngine:
             fallback = False
             grounding_reason = None
             try:
-                result = llm.generate("idea-generation", "ideas", prompt, grounded=True, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="bulk")
+                result = llm.generate("idea-generation", "ideas", prompt, grounded=True, json_mode=False, response_schema=None, max_output_tokens=6000, thinking_budget=0, job_type="bulk")
                 if not result.grounding_available:
                     fallback = True
                     grounding_reason = "grounding unavailable"
+                else:
+                    try:
+                        _parse_ideas(result.text, count)
+                    except IdeaGenerationError:
+                        fallback = True
+                        grounding_reason = "grounded response was not structured JSON"
+                if fallback:
                     result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="quality", model=fallback_model)
             except Exception as exc:
                 fallback = True

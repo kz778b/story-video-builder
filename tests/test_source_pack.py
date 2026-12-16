@@ -55,3 +55,26 @@ def test_fetcher_failure_is_soft(tmp_path):
     fetcher = OpenSourceFetcher(SourcePackStore(tmp_path / "ideas"), opener=down)
     assert fetcher.gather(["one query"]) == []
     assert "semantic_scholar" in fetcher.errors
+
+
+def test_live_source_pack_structured_calls_are_not_grounded(tmp_path):
+    ideas, idea_id = make_idea(tmp_path)
+    class Provider:
+        def __init__(self): self.calls = []
+        def generate(self, prompt, **kwargs):
+            self.calls.append(kwargs)
+            if "queries" in prompt:
+                return {"text": json.dumps({"queries": ["fear habit psychology", "famous fear experiment", "decision making statistics"]}), "finish_reason": "STOP", "sources": [], "grounding_used": False}
+            rows = [{"text_my": "တိကျသော လူ့အတွေ့အကြုံတစ်ခု။", "kind": "human_scene", "source_title": "A source", "source_url": "https://example.org"}]
+            return {"text": json.dumps({"ingredients": rows}, ensure_ascii=False), "finish_reason": "STOP", "sources": [], "grounding_used": False}
+        def generate_vision(self, *args, **kwargs): raise AssertionError
+    class Fetcher:
+        contributed = {"wikipedia"}
+        errors = {}
+        def gather(self, queries): return [{"source": "wikipedia", "title": "A source", "abstract": "A note", "url": "https://example.org"}]
+    provider = Provider()
+    config = {"stub_mode": False, "provider": "fake", "model": "legacy", "models": {"bulk": "bulk", "quality": "quality"}, "retry": {"max_attempts": 1}, "quota_counter_path": tmp_path / "counts.json"}
+    pack = SourcePackEngine(ideas, SourcePackStore(tmp_path / "ideas"), config, provider=provider, fetcher=Fetcher()).build(idea_id)
+    assert len(provider.calls) == 2
+    assert all(call["grounded"] is False for call in provider.calls)
+    assert pack["ingredients"][0]["text_my"]

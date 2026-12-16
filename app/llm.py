@@ -230,6 +230,11 @@ class LLM:
         text = str(error).lower()
         return any(marker in text for marker in ("429", "quota", "resource_exhausted", "rate limit", "too many requests", "404", "not_found", "not found", "model not found"))
 
+    @staticmethod
+    def _is_invalid_argument_error(error: BaseException | str) -> bool:
+        text = str(error).lower()
+        return "400" in text and ("invalid_argument" in text or "invalid argument" in text)
+
     def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False,
                  json_mode: bool = False, response_schema: Any = None, max_output_tokens: int | None = None,
                  thinking_budget: int | None = None, retry_empty: bool = False,
@@ -272,6 +277,8 @@ class LLM:
                         raise error
                     error_type = payload.get("error_type")
                     error_message = sanitize_error(payload.get("error_message", "")) if payload.get("error_message") else None
+                    if error_type and self._is_invalid_argument_error(f"{error_type} {error_message or ''}"):
+                        raise RuntimeError(f"{error_type}: {error_message or 'invalid argument'}")
                     if error_type and self._is_quota_error(f"{error_type} {error_message or ''}"):
                         raise RuntimeError(f"{error_type}: {error_message or 'quota exhausted'}")
                     if not text:
@@ -298,6 +305,9 @@ class LLM:
                             fallback_used = True
                             break
                         raise
+                    if self._is_invalid_argument_error(exc):
+                        abort_routing = True
+                        break
                     if attempt < max_attempts:
                         budget = (budget or 8192) * 2
                         if timeout_seconds:
