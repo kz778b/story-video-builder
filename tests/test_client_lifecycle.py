@@ -1,5 +1,3 @@
-from pathlib import Path
-
 from app.llm import GeminiProvider
 
 
@@ -33,7 +31,7 @@ def test_gemini_provider_uses_fresh_client_for_each_call(monkeypatch):
     second = provider.generate("two", timeout_seconds=120)
     assert first["text"] == "notes"
     assert second["text"] == "notes"
-    assert len(clients) == 2  # one fresh client per request
+    assert len(clients) == 2
     assert clients[0].closed is True
     assert clients[1].closed is True
 
@@ -70,3 +68,9 @@ def test_client_is_recreated_after_simulated_timeout(monkeypatch):
     assert len(clients) == 2
     assert clients[0].closed is True
     assert clients[1].closed is True
+
+
+def test_flash_lite_omits_unsupported_thinking_config():
+    assert GeminiProvider._supports_thinking("gemini-3.5-flash-lite") is False
+    assert GeminiProvider._supports_thinking("gemini-3.8-flash") is True
+    assert GeminiProvider._supports_thinking("gemini-2.5-flash_lite") is False

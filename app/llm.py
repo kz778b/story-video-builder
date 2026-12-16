@@ -90,6 +90,10 @@ class GeminiProvider:
                 sources.append({"title": str(title or uri), "url": str(uri)})
         return sources
 
+    @staticmethod
+    def _supports_thinking(model: str) -> bool:
+        return "flash-lite" not in model.lower() and "flash_lite" not in model.lower()
+
     def generate(self, prompt: str, *, model: str | None = None, grounded: bool = False, json_mode: bool = False,
                  response_schema: Any = None, max_output_tokens: int | None = None, thinking_budget: int | None = None, timeout_seconds: float | None = None) -> dict[str, Any]:
         from google.genai import types
@@ -102,7 +106,7 @@ class GeminiProvider:
             kwargs["responseSchema"] = response_schema
         if max_output_tokens is not None:
             kwargs["maxOutputTokens"] = max_output_tokens
-        if thinking_budget is not None:
+        if thinking_budget is not None and self._supports_thinking(model or self.model):
             try:
                 kwargs["thinkingConfig"] = types.ThinkingConfig(thinkingBudget=thinking_budget)
             except AttributeError:
