@@ -21,7 +21,8 @@ from .story_bible import get_visual_bible_for_job, save_visual_bible_for_job
 from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
-from .settings import settings, ideas_path
+from .settings import settings, ideas_path, model_usage_path
+from .quota import DailyModelCounter
 from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore
 
 ROOT = Path(__file__).resolve().parent
@@ -433,6 +434,12 @@ def ideas_page() -> FileResponse:
 @app.get("/api/ideas")
 def list_idea_batches() -> dict[str, Any]:
     return {"batches": idea_store.list_batches()}
+
+
+@app.get("/api/usage")
+def model_usage() -> dict[str, Any]:
+    configured = settings().get("quota_counter_path") or model_usage_path()
+    return DailyModelCounter(configured).snapshot()
 
 
 @app.post("/api/ideas", status_code=201)

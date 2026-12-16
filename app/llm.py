@@ -4,7 +4,8 @@ import re
 import time
 
 from .jobs import JobStore
-from .settings import settings
+from .quota import DailyModelCounter
+from .settings import model_usage_path, settings
 
 def sanitize_error(message: str) -> str:
     message = re.sub(r"(?i)(api[_ -]?key|token|authorization|bearer)\s*[:=]\s*[^\s,;}]+", r"\1=[REDACTED]", str(message))
@@ -39,6 +40,8 @@ class LLMResult:
     prompt_feedback: Any = None
     error_type: str | None = None
     error_message: str | None = None
+    requested_model: str | None = None
+    fallback_used: bool = False
 
 
 class Provider(Protocol):
@@ -87,7 +90,7 @@ class GeminiProvider:
                 sources.append({"title": str(title or uri), "url": str(uri)})
         return sources
 
-    def generate(self, prompt: str, *, grounded: bool = False, json_mode: bool = False,
+    def generate(self, prompt: str, *, model: str | None = None, grounded: bool = False, json_mode: bool = False,
                  response_schema: Any = None, max_output_tokens: int | None = None, thinking_budget: int | None = None, timeout_seconds: float | None = None) -> dict[str, Any]:
         from google.genai import types
         kwargs: dict[str, Any] = {}
@@ -107,7 +110,7 @@ class GeminiProvider:
         client = self._client(timeout_seconds)
         try:
             response = client.models.generate_content(
-                model=self.model, contents=prompt, config=types.GenerateContentConfig(**kwargs)
+                model=model or self.model, contents=prompt, config=types.GenerateContentConfig(**kwargs)
             )
         finally:
             close = getattr(client, "close", None)
@@ -166,9 +169,31 @@ def provider_from_config(config: dict[str, Any]) -> Provider:
     raise RuntimeError(f"Unsupported LLM provider: {config.get('provider')}")
 
 class LLM:
-    def __init__(self, store: JobStore, config: dict[str, Any] | None = None, provider: Provider | None = None):
+    def __init__(self, store: JobStore, config: dict[str, Any] | None = None, provider: Provider | None = None, counter: DailyModelCounter | None = None):
         self.store, self.config = store, config or settings()
         self.provider = provider or provider_from_config(self.config)
+        counter_path = self.config.get("quota_counter_path")
+        self.counter = counter or DailyModelCounter(counter_path or model_usage_path())
+
+    def resolve_model(self, job_type: str | None = None, model: str | None = None) -> str:
+        if model:
+            return model
+        models = self.config.get("models")
+        if job_type and isinstance(models, dict) and models.get(job_type):
+            return str(models[job_type])
+        return str(self.config.get("model", "gemini-2.5-flash"))
+
+    def _fallback_model(self, primary: str) -> str | None:
+        models = self.config.get("models")
+        if not isinstance(models, dict):
+            return None
+        bulk = models.get("bulk")
+        quality = models.get("quality")
+        if primary == bulk and quality and quality != primary:
+            return str(quality)
+        if primary == quality and bulk and bulk != primary:
+            return str(bulk)
+        return None
 
     def generate_vision(self, job_id: str, stage: str, prompt: str, images: list[tuple[str, bytes]], *, max_output_tokens: int = 1000) -> LLMResult:
         started = time.monotonic()
@@ -189,6 +214,7 @@ class LLM:
             "prompt_feedback": result.prompt_feedback, "grounding_used": result.grounding_available,
             "source_count": len(result.sources), "error_type": result.error_type,
             "error_message": result.error_message,
+            "requested_model": result.requested_model, "fallback_used": result.fallback_used,
             "estimated_cost": result.input_tokens / 1_000_000 * input_rate + result.output_tokens / 1_000_000 * output_rate}
         self.store.log_usage(job_id, record)
         print(f"LLM call stage={stage} model={result.model} finish={result.finish_reason} input={result.input_tokens} output={result.output_tokens} thoughts={result.thoughts_tokens} sources={len(result.sources)} error={result.error_type}: {result.error_message or ''}".rstrip(), flush=True)
@@ -199,66 +225,91 @@ class LLM:
         except Exception as exc:
             print(f"WARNING: usage logging failed for stage={stage}: {sanitize_error(str(exc))}", flush=True)
 
+    @staticmethod
+    def _is_quota_error(error: BaseException | str) -> bool:
+        text = str(error).lower()
+        return any(marker in text for marker in ("429", "quota", "resource_exhausted", "rate limit", "too many requests"))
+
     def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False,
                  json_mode: bool = False, response_schema: Any = None, max_output_tokens: int | None = None,
                  thinking_budget: int | None = None, retry_empty: bool = False,
-                 timeout_seconds: float | None = None) -> LLMResult:
+                 timeout_seconds: float | None = None, job_type: str | None = None,
+                 model: str | None = None) -> LLMResult:
         retry = self.config.get("retry", {})
+        primary_model = self.resolve_model(job_type, model)
+        if isinstance(self.provider, StubProvider):
+            primary_model = "stub"
+        fallback_model = self._fallback_model(primary_model)
         budget = max_output_tokens
-        max_attempts = min(2 if retry_empty else int(retry.get("max_attempts", 3)), 2 if retry_empty else 99)
+        primary_attempts = min(2 if retry_empty else int(retry.get("max_attempts", 3)), 2 if retry_empty else 99)
         started = time.monotonic()
         last_error: Exception | None = None
-        for attempt in range(1, max_attempts + 1):
-            try:
-                if hasattr(self.provider, "generate"):
-                    payload = self.provider.generate(prompt, grounded=grounded, json_mode=json_mode,
-                                                     response_schema=response_schema,
-                                                     max_output_tokens=budget,
-                                                     thinking_budget=thinking_budget,
-                                                     timeout_seconds=timeout_seconds)
-                else:
-                    payload = {"text": ""}
-                text = payload.get("text", "")
-                finish_reason = str(payload.get("finish_reason") or "")
-                if "MAX_TOKENS" in finish_reason:
+        fallback_used = False
+        abort_routing = False
+        models_to_try = [primary_model]
+        if fallback_model:
+            models_to_try.append(fallback_model)
+        for model_index, requested_model in enumerate(models_to_try):
+            max_attempts = 1 if model_index else primary_attempts
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    self.counter.increment(requested_model)
+                    if hasattr(self.provider, "generate"):
+                        payload = self.provider.generate(prompt, model=requested_model, grounded=grounded, json_mode=json_mode,
+                                                         response_schema=response_schema, max_output_tokens=budget,
+                                                         thinking_budget=thinking_budget, timeout_seconds=timeout_seconds)
+                    else:
+                        payload = {"text": ""}
+                    text = payload.get("text", "")
+                    finish_reason = str(payload.get("finish_reason") or "")
+                    if "MAX_TOKENS" in finish_reason:
+                        if attempt < max_attempts:
+                            budget = (budget or 8192) * 2
+                            time.sleep(float(retry.get("backoff_seconds", 0.5)))
+                            continue
+                        error = RuntimeError("IncompleteResponse: MAX_TOKENS after doubled output budget")
+                        error.partial_text = text
+                        raise error
+                    error_type = payload.get("error_type")
+                    error_message = sanitize_error(payload.get("error_message", "")) if payload.get("error_message") else None
+                    if error_type and self._is_quota_error(f"{error_type} {error_message or ''}"):
+                        raise RuntimeError(f"{error_type}: {error_message or 'quota exhausted'}")
+                    if not text:
+                        error_type = error_type or "EmptyResponse"
+                        error_message = error_message or "Provider returned no text"
+                        if attempt < max_attempts:
+                            time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
+                            continue
+                        raise RuntimeError(f"{error_type}: {error_message}")
+                    provider_name = self.config.get("provider", "stub") if not isinstance(self.provider, StubProvider) else "stub"
+                    result = LLMResult(text, payload.get("input_tokens", 0), payload.get("output_tokens", 0),
+                        attempt, provider_name, requested_model, payload.get("sources", []), bool(payload.get("grounding_used")),
+                        payload.get("grounding_error"), payload.get("finish_reason"), payload.get("thoughts_tokens", 0),
+                        payload.get("prompt_feedback"), error_type, error_message, primary_model, fallback_used)
+                    self._safe_log(job_id, stage, result, started)
+                    return result
+                except Exception as exc:
+                    last_error = exc
+                    failed = LLMResult("", 0, 0, attempt, self.config.get("provider", "stub"), requested_model,
+                        [], False, None, None, 0, None, type(exc).__name__, sanitize_error(str(exc)), primary_model, fallback_used)
+                    self._safe_log(job_id, stage, failed, started)
+                    if self._is_quota_error(exc):
+                        if model_index == 0 and fallback_model:
+                            fallback_used = True
+                            break
+                        raise
                     if attempt < max_attempts:
                         budget = (budget or 8192) * 2
-                        time.sleep(float(retry.get("backoff_seconds", 0.5)))
-                        continue
-                    error = RuntimeError("IncompleteResponse: MAX_TOKENS after doubled output budget")
-                    error.partial_text = text
-                    raise error
-                error_type = payload.get("error_type")
-                error_message = sanitize_error(payload.get("error_message", "")) if payload.get("error_message") else None
-                if not text:
-                    error_type = error_type or "EmptyResponse"
-                    error_message = error_message or "Provider returned no text"
-                    if attempt < max_attempts:
+                        if timeout_seconds:
+                            timeout_seconds = timeout_seconds * 2
                         time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
-                        continue
-                    raise RuntimeError(f"{error_type}: {error_message}")
-                provider_name = self.config.get("provider", "stub") if not isinstance(self.provider, StubProvider) else "stub"
-                model = self.config.get("model", "stub") if provider_name != "stub" else "stub"
-                result = LLMResult(text, payload.get("input_tokens", 0), payload.get("output_tokens", 0),
-                    attempt, provider_name, model, payload.get("sources", []), bool(payload.get("grounding_used")),
-                    payload.get("grounding_error"), payload.get("finish_reason"), payload.get("thoughts_tokens", 0),
-                    payload.get("prompt_feedback"), error_type, error_message)
-                self._safe_log(job_id, stage, result, started)
-                return result
-            except Exception as exc:
-                last_error = exc
-                failed = LLMResult("", 0, 0, attempt,
-                    self.config.get("provider", "stub"), self.config.get("model", "stub"),
-                    [], False, None, None, 0, None, type(exc).__name__, sanitize_error(str(exc)))
-                self._safe_log(job_id, stage, failed, started)
-                if attempt < max_attempts:
-                    budget = (budget or 8192) * 2
-                    if timeout_seconds:
-                        timeout_seconds = timeout_seconds * 2
-                    time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
-        failure = RuntimeError(
-            f"LLM provider failed after {max_attempts} attempts: "
-            f"{explain_provider_error(str(last_error)) if last_error else 'unknown provider error'}"
-        )
+                    else:
+                        abort_routing = True
+            if abort_routing:
+                break
+            if fallback_used and model_index == 0:
+                continue
+        message = (f"LLM provider failed after quota fallback: " if fallback_used else f"LLM provider failed after {primary_attempts} attempts: ")
+        failure = RuntimeError(message + (explain_provider_error(str(last_error)) if last_error else "unknown provider error"))
         failure.partial_text = getattr(last_error, "partial_text", "")
         raise failure from last_error

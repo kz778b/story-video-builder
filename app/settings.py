@@ -36,3 +36,9 @@ def ideas_path() -> Path:
     path = ROOT / settings().get("paths", {}).get("ideas", "ideas")
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def model_usage_path() -> Path:
+    path = ROOT / settings().get("paths", {}).get("model_usage", "model-usage.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path

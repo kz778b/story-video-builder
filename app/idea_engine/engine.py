@@ -68,22 +68,23 @@ class IdeaEngine:
             model_config = dict(self.config)
             nested = self.config.get("ideas") if isinstance(self.config.get("ideas"), dict) else {}
             model_config["model"] = nested.get("model") or self.config.get("idea_model") or self.config.get("model")
+            model_config.setdefault("quota_counter_path", self.store.base / "model-usage.json")
             llm = LLM(self.store, config=model_config, provider=self.provider)
             prompt = IDEA_PROMPT + f"\nOwner hint (optional): {hint or 'surprise me'}\nGenerate exactly {count} ideas."
             schema = {"type": "OBJECT", "properties": {"ideas": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {field: {"type": "STRING"} for field in IDEA_FIELDS}, "required": list(IDEA_FIELDS)}}}, "required": ["ideas"]}
             fallback = False
             grounding_reason = None
             try:
-                result = llm.generate("idea-generation", "ideas", prompt, grounded=True, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0)
+                result = llm.generate("idea-generation", "ideas", prompt, grounded=True, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="bulk")
                 if not result.grounding_available:
                     fallback = True
                     grounding_reason = "grounding unavailable"
-                    result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0)
+                    result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="bulk")
             except Exception as exc:
                 fallback = True
                 grounding_reason = type(exc).__name__
                 try:
-                    result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0)
+                    result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="bulk")
                 except Exception as fallback_exc:
                     raise IdeaGenerationError("အကြံများ ထုတ်ပေး၍ မရပါ။ ထပ်ကြိုးစားပါ။") from fallback_exc
             ideas = _parse_ideas(result.text, count)
