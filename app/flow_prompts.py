@@ -149,7 +149,7 @@ def _style_header(bible: dict[str, Any] | None = None, has_character: bool = Tru
 
 
 def _entity_terms(value: str) -> set[str]:
-    stopwords = {"the", "old", "small", "a", "an", "with", "and", "on", "at", "in", "of", "to"}
+    stopwords = {"the", "old", "small", "little", "a", "an", "with", "and", "on", "at", "in", "of", "to"}
     return {term.casefold() for term in re.findall(r"[A-Za-z0-9_]+", value) if len(term) >= 3 and term.casefold() not in stopwords}
 
 
@@ -163,18 +163,44 @@ _GENERIC_ENTITY_TERMS = frozenset({
     "person", "people", "human", "black", "white", "circular", "round", "smooth", "expressive",
     "expression", "simple", "minimal", "standing", "stands", "lying", "lies", "sitting", "sits",
     "horizontal", "profile", "calmly", "gently", "classic",
+    # Topic/common-noun words that must never identify an entity on their
+    # own ("memory", "light", "viewer"...): seeing one such word in a
+    # beat's content does not mean the entity is depicted.
+    "memory", "light", "golden", "glow", "glowing", "young", "man", "woman",
+    "viewer", "scene", "world", "protagonist", "someone", "anyone",
 })
 
 
-def _mentions_unselected(content: str, selected: set[str], entities: list[dict[str, Any]], name_key: str) -> str | None:
+class _AmbiguousMentionError(ValueError):
+    """Weak (single distinctive term) unselected-entity match: the code
+    validator is unsure, so live generation collects these beats and asks
+    the LLM checker (Task 003) instead of flagging or failing outright."""
+
+    def __init__(self, message: str, *, beat: int, kind: str, entity_id: str):
+        super().__init__(message)
+        self.beat = beat
+        self.kind = kind
+        self.entity_id = entity_id
+
+
+def _unselected_entity_match(content: str, selected: set[str], entities: list[dict[str, Any]], name_key: str) -> tuple[str | None, dict[str, Any] | None]:
+    """Decide whether content actually describes an unselected entity.
+
+    Strong: the entity's multi-word name appears in the content, or at
+    least two distinctive (non-generic, owned by only this entity) terms
+    from its description/name/id match. Weak: exactly one distinctive
+    term matches. Generic words alone never match at all. Returns
+    ("strong" | "weak" | None, entity)."""
     content_terms = _entity_terms(content)
+    content_lower = content.lower()
     term_sets = []
     for entity in entities:
         terms = _entity_terms(f"{entity.get(name_key, '')} {entity.get('appearance_en', '')}")
         # ID parts (e.g. char_brain_worker -> brain, worker) are distinctive
         # paraphrase cues even when a character has no display name.
-        terms |= _entity_terms(str(entity["id"]).replace("_", " "))
+        terms |= _entity_terms(str(entity["id"]).replace("_", " ").replace("-", " "))
         term_sets.append(terms)
+    weak: dict[str, Any] | None = None
     for entity, terms in zip(entities, term_sets):
         if entity["id"] in selected:
             continue
@@ -183,8 +209,49 @@ def _mentions_unselected(content: str, selected: set[str], entities: list[dict[s
         # must not flag a beat whose selected character legitimately uses it.
         distinctive = {term for term in terms
                        if term not in _GENERIC_ENTITY_TERMS and sum(term in owned for owned in term_sets) == 1}
-        if content_terms & distinctive:
-            return entity["id"]
+        matched = content_terms & distinctive
+        name = str(entity.get(name_key, "") or "").strip()
+        phrase_match = bool(name_key == "name" and (" " in name or "-" in name)
+                            and name.casefold() in content_lower)
+        if phrase_match or len(matched) >= 2:
+            return "strong", entity
+        if matched and weak is None:
+            weak = entity
+    return ("weak", weak) if weak is not None else (None, None)
+
+
+def _mentions_unselected(content: str, selected: set[str], entities: list[dict[str, Any]], name_key: str) -> str | None:
+    """Entity id only on a strong match (backwards-compatible helper)."""
+    strength, entity = _unselected_entity_match(content, selected, entities, name_key)
+    return entity["id"] if strength == "strong" and entity else None
+
+
+# Banned style wording for metaphor-shot content (Task 003): cosmic/neural/
+# neon language pulls Flow out of the approved storybook style. One list,
+# easy to extend; magenta/cyan are excused when the episode palette itself
+# specifies them.
+METAPHOR_BANNED_TERMS = (
+    "cosmic", "nebula", "photorealistic", "photo-realistic", "intricate neural",
+    "neural pathway", "neural pathways", "brain anatomy", "magenta", "cyan",
+    "galaxy", "universe", "interstellar", "starfield",
+)
+METAPHOR_BANNED_MESSAGE = (
+    "metaphor content uses banned style wording {term!r}; describe metaphor shots simply inside the "
+    "approved storybook style (simple glowing orbs, a thought bubble or soft emotion marks on a deep "
+    "calm background, few uncluttered elements in the episode palette colours)"
+)
+
+
+def _metaphor_banned_term(content: str, bible: dict[str, Any], scene: dict[str, Any]) -> str | None:
+    lowered = content.lower()
+    palette_text = " ".join(str(value or "").lower() for value in (
+        bible.get("style", {}).get("palette"), bible.get("style", {}).get("palette_mood"),
+        scene.get("palette_mood")))
+    for term in METAPHOR_BANNED_TERMS:
+        if term in ("magenta", "cyan") and term in palette_text:
+            continue  # the episode palette itself specifies this colour
+        if term in lowered:
+            return term
     return None
 
 
@@ -199,7 +266,14 @@ def _feature_error(beat: int, scene_id: str, location_id: str, rejected: list[st
     )
 
 
-def _validate_visibility(item: dict[str, Any], beat: dict[str, Any], bible: dict[str, Any]) -> dict[str, Any]:
+def _validate_visibility(item: dict[str, Any], beat: dict[str, Any], bible: dict[str, Any], *, ambiguous_mode: str = "error") -> dict[str, Any]:
+    """Validate one beat decision.
+
+    ambiguous_mode governs weak (single distinctive term) unselected-entity
+    matches: "error" raises _AmbiguousMentionError, "collect" attaches
+    them as decision["_ambiguous_mentions"] for the batched LLM check,
+    "ignore" accepts them silently (LLM already denied them). Strong
+    matches and metaphor banned wording always raise ValueError."""
     if not isinstance(item, dict):
         raise ValueError(f"beat {beat['beat']} visibility decision is missing")
     scene_id = item.get("scene_id")
@@ -254,13 +328,35 @@ def _validate_visibility(item: dict[str, Any], beat: dict[str, Any], bible: dict
         raise ValueError(f"beat {beat['beat']} environment shot has conflicting visibility")
     if shot_type == "metaphor" and (character_ids or prop_ids):
         raise ValueError(f"beat {beat['beat']} metaphor shot has conflicting visibility")
-    unselected_character = _mentions_unselected(content, set(character_ids), bible["characters"], "id")
-    if unselected_character:
-        raise ValueError(f"beat {beat['beat']} content mentions unselected character {unselected_character}")
-    unselected_prop = _mentions_unselected(content, set(prop_ids), bible["props"], "name")
-    if unselected_prop:
-        raise ValueError(f"beat {beat['beat']} content mentions unselected prop {unselected_prop}")
-    return {"scene_id": scene_id, "location_id": scene["location_id"], "visible_location_feature_ids": feature_ids, "shot_type": shot_type, "visible_character_ids": character_ids, "visible_prop_ids": prop_ids, "prop_state_changes": _validate_prop_changes(item.get("prop_state_changes"), bible, beat["beat"]), "content": content.strip()}
+    if shot_type == "metaphor":
+        banned = _metaphor_banned_term(content, bible, scene)
+        if banned:
+            raise ValueError(f"beat {beat['beat']} " + METAPHOR_BANNED_MESSAGE.format(term=banned))
+    ambiguous_mentions: list[dict[str, Any]] = []
+    for kind, selected, entities, name_key in (
+            ("character", set(character_ids), bible["characters"], "id"),
+            ("prop", set(prop_ids), bible["props"], "name")):
+        strength, entity = _unselected_entity_match(content, selected, entities, name_key)
+        if strength is None or entity is None:
+            continue
+        message = f"beat {beat['beat']} content mentions unselected {kind} {entity['id']}"
+        if strength == "strong":
+            raise ValueError(message)
+        # Weak match: one distinctive term only — the code validator is unsure.
+        if ambiguous_mode == "error":
+            raise _AmbiguousMentionError(message, beat=beat["beat"], kind=kind, entity_id=entity["id"])
+        if ambiguous_mode == "collect":
+            if kind == "prop":
+                description = f"{entity.get('name', entity['id'])}: {entity.get('appearance_en', '')}".strip()
+            else:
+                description = str(entity.get("appearance_en", "")).strip()
+            ambiguous_mentions.append({"beat": beat["beat"], "kind": kind, "entity_id": entity["id"],
+                                       "entity_description": description, "message": message,
+                                       "content": content.strip()})
+    decision = {"scene_id": scene_id, "location_id": scene["location_id"], "visible_location_feature_ids": feature_ids, "shot_type": shot_type, "visible_character_ids": character_ids, "visible_prop_ids": prop_ids, "prop_state_changes": _validate_prop_changes(item.get("prop_state_changes"), bible, beat["beat"]), "content": content.strip()}
+    if ambiguous_mentions:
+        decision["_ambiguous_mentions"] = ambiguous_mentions
+    return decision
 
 
 def _validate_prop_changes(changes: Any, bible: dict[str, Any], beat: int) -> list[dict[str, Any]]:
@@ -510,6 +606,7 @@ def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any], prop_state
         if metaphor_mood:
             sentences.append(metaphor_mood)
         sentences.append("Glowing memory orbs, a thought bubble and soft emotion marks fill the darkness.")
+        sentences.append("Simple and uncluttered, only a few glowing elements on a deep calm background.")
         sentences.append(content_sentence)
         sentences.append("No real-world scene, no characters.")
     else:  # environment
@@ -567,7 +664,13 @@ def _content_direction() -> str:
             "require written labels for the visual to make sense. Content is only the scene action "
             "sentence(s) after the locked header — never write style wording, framing, aspect ratio "
             "or any header text yourself, and never refer to other prompts (\"same style as before\" "
-            "is forbidden; every prompt is standalone).\n")
+            "is forbidden; every prompt is standalone). "
+            "Metaphor shots must stay inside the approved storybook style: describe them as simple "
+            "glowing orbs, a thought bubble or soft emotion marks on a deep calm background, only a "
+            "few uncluttered elements, in storybook colours from this episode's palette. Never describe "
+            "a metaphor with cosmic, nebula or outer-space imagery, photorealistic detail, intricate "
+            "neural pathways or brain anatomy, magenta/cyan neon colour (unless this episode's palette "
+            "itself specifies those colours), dense detail or many small objects.\n")
 
 
 def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: list[str], continuity: list[dict[str, Any]] | None = None, prop_state: dict[str, list[dict[str, str]]] | None = None, feedback: str | None = None) -> str:
@@ -629,7 +732,8 @@ def _write_review_draft(draft_dir: Path, *, batch: int, attempt: int, raw: str,
                         requested_beats: list[int] | None = None,
                         cache_key: str | None = None,
                         beat_positions: dict[int, int] | None = None,
-                        model: str | None = None) -> Path:
+                        model: str | None = None,
+                        ambiguous_beats: set[int] | None = None) -> Path:
     """Write one readable REVIEW-DRAFT.txt section for a batch attempt.
 
     Entries are emitted in requested (narration) beat order, numbered by
@@ -693,7 +797,8 @@ def _write_review_draft(draft_dir: Path, *, batch: int, attempt: int, raw: str,
         try:
             if beat in duplicate_beats:
                 raise ValueError(f"beat {beat} has duplicate records in the response; ambiguous")
-            decision = _validate_visibility(item, {"beat": beat}, bible)
+            decision = _validate_visibility(item, {"beat": beat}, bible,
+                                            ambiguous_mode="ignore" if ambiguous_beats and beat in ambiguous_beats else "error")
             composed = _finalize_prompt(decision, bible, prop_state)
             prop_state = _apply_prop_changes(prop_state, decision["prop_state_changes"])
             lines.extend(("", f"{position}. Beat {beat} — COMPOSED FROM INDEPENDENTLY VALIDATED RECORD", composed))
@@ -808,10 +913,31 @@ def _save_review_continue(draft_dir: Path, *, job_id: str, cache_key: str, revie
          "reviewed_batches": sorted(reviewed_batches)}, ensure_ascii=False, indent=2) + "\n")
 
 
-def _call(adapter: Any, job_id: str, prompt: str) -> str:
+AMBIGUITY_CHECK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["results"],
+    "properties": {
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["beat", "depicts"],
+                "properties": {
+                    "beat": {"type": "integer"},
+                    "depicts": {"type": "boolean"},
+                },
+            },
+        },
+    },
+}
+
+
+def _call(adapter: Any, job_id: str, prompt: str, *, response_schema: Any = None,
+          max_output_tokens: int = 8000) -> str:
+    schema = FLOW_RESPONSE_SCHEMA if response_schema is None else response_schema
     if isinstance(adapter, LLM):
         return adapter.generate(job_id, "flow_prompts", prompt, json_mode=True,
-                                response_schema=FLOW_RESPONSE_SCHEMA, max_output_tokens=8000, thinking_budget=0).text
+                                response_schema=schema, max_output_tokens=max_output_tokens, thinking_budget=0).text
     generate = getattr(adapter, "generate", None)
     if not callable(generate):
         raise TypeError("Flow prompt adapter must provide generate")
@@ -821,9 +947,9 @@ def _call(adapter: Any, job_id: str, prompt: str) -> str:
     except (TypeError, ValueError):
         positional = []
     if len(positional) >= 3:
-        response = generate(job_id, "flow_prompts", prompt, json_mode=True, response_schema=FLOW_RESPONSE_SCHEMA)
+        response = generate(job_id, "flow_prompts", prompt, json_mode=True, response_schema=schema)
     else:
-        response = generate(prompt, json_mode=True, response_schema=FLOW_RESPONSE_SCHEMA)
+        response = generate(prompt, json_mode=True, response_schema=schema)
     if isinstance(response, str):
         return response
     if isinstance(response, dict):
@@ -834,7 +960,48 @@ def _call(adapter: Any, job_id: str, prompt: str) -> str:
     raise ValueError("Flow prompt adapter returned no text")
 
 
-def _validate_batch(raw: Any, requested: list[int], bible: dict[str, Any]) -> list[dict[str, Any]]:
+def _check_ambiguous_mentions(adapter: Any, job_id: str, items: list[dict[str, Any]]) -> dict[int, bool]:
+    """One batched LLM second check for weak unselected-entity matches.
+
+    Items are collector dicts from _validate_visibility (beat, kind,
+    entity_description, content). Returns {beat: depicts}. Raises on any
+    transport/parse failure — callers fall back to flagging, so a checker
+    outage can never crash generation. Kept behind this small function so
+    the model/provider for checks can be changed without touching callers;
+    calls go through the same adapter plumbing (and accounting) as batch
+    generation. Cost: at most one extra call per episode, only when at
+    least one beat is ambiguous."""
+    if not items:
+        return {}
+    payload = [{"beat": item["beat"], "entity_kind": item["kind"],
+                "entity_description": item["entity_description"], "scene_description": item["content"]}
+               for item in items]
+    prompt = (
+        "For each item below, answer yes or no: does this scene description actually depict "
+        "the entity described? A shared generic word (for example a colour, a mood or a common "
+        "noun) is not enough — answer yes only if the description actually shows that entity.\n"
+        f"ITEMS = {json.dumps(payload, ensure_ascii=False)}\n"
+        'Return JSON only as {"results": [{"beat": number, "depicts": true|false}]} with one result per item beat.'
+    )
+    raw = _call(adapter, job_id, prompt, response_schema=AMBIGUITY_CHECK_SCHEMA, max_output_tokens=1000)
+    parsed = _parse_json(raw)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
+        raise ValueError("ambiguity check response must contain a results list")
+    verdicts: dict[int, bool] = {}
+    for result in parsed["results"]:
+        if not isinstance(result, dict):
+            continue
+        beat = result.get("beat")
+        depicts = result.get("depicts")
+        if isinstance(beat, bool) or not isinstance(beat, int) or not isinstance(depicts, bool):
+            continue
+        verdicts[beat] = depicts
+    if not verdicts:
+        raise ValueError("ambiguity check returned no usable verdicts")
+    return verdicts
+
+
+def _validate_batch(raw: Any, requested: list[int], bible: dict[str, Any], *, ambiguous_mode: str = "error") -> list[dict[str, Any]]:
     if not isinstance(raw, dict) or not isinstance(raw.get("prompts"), list):
         raise ValueError("Flow prompt response must contain a prompts list")
     prompts = raw["prompts"]
@@ -851,7 +1018,7 @@ def _validate_batch(raw: Any, requested: list[int], bible: dict[str, Any]) -> li
         raise ValueError("Flow prompt response beat IDs do not match the requested batch")
     validated: dict[int, dict[str, Any]] = {}
     for number, item in by_beat.items():
-        validated[number] = _validate_visibility(item, {"beat": number}, bible)
+        validated[number] = _validate_visibility(item, {"beat": number}, bible, ambiguous_mode=ambiguous_mode)
     return [{"beat": number, **validated[number]} for number in requested]
 
 
@@ -1155,6 +1322,10 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             return existing
     prop_state: dict[str, list[dict[str, str]]] = {}
     batches: list[dict[str, Any]] = []
+    # Weak unselected-entity matches collected across the whole episode and
+    # resolved with ONE batched LLM check after generation (Task 003).
+    ambiguous_mentions: list[dict[str, Any]] = []
+    raw_by_batch: dict[int, tuple[int, str]] = {}
     for start in range(0, total, BATCH_SIZE):
         batch_number = start // BATCH_SIZE + 1
         if batch_number > batch_limit:
@@ -1184,13 +1355,15 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                 try:
                     raw = _call(adapter, job["id"], request_prompt)
                     _write_review_draft(review_dir, batch=batch_number, attempt=attempt + 1, raw=raw, bible=bible, job_id=job["id"], requested_beats=requested, cache_key=key, model=model, beat_positions={item["beat"]: index + 1 for index, item in enumerate(beats["beats"])})
-                    supplied = _validate_batch(_parse_json(raw), requested, bible)
+                    supplied = _validate_batch(_parse_json(raw), requested, bible, ambiguous_mode="collect")
                     finalized = []
                     batch_state = {key: [dict(item) for item in value] for key, value in prop_state.items()}
                     for beat, item in zip(selected, supplied):
                         item["prop_state_changes"] = _validate_prop_changes(item["prop_state_changes"], bible, beat["beat"])
                         batch_state = _apply_prop_changes(batch_state, item["prop_state_changes"])
-                        decision = _validate_visibility(item, beat, bible)
+                        decision = _validate_visibility(item, beat, bible, ambiguous_mode="collect")
+                        for mention in decision.pop("_ambiguous_mentions", []):
+                            ambiguous_mentions.append({**mention, "batch": batch_number})
                         prompt = _finalize_prompt(decision, bible, batch_state)
                         finalized.append({"beat": item["beat"], "prompt": prompt, "shot_type": decision["shot_type"], "prop_state_changes": item["prop_state_changes"]})
                     prior = [item for batch in batches for item in batch.get("prompts", [])]
@@ -1198,6 +1371,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                     _validate_shot_sequence([*prior[-2:], *finalized])
                     prompts = finalized
                     next_state = batch_state
+                    raw_by_batch[batch_number] = (attempt + 1, raw)
                     break
                 except ValueError as exc:
                     if raw:
@@ -1250,6 +1424,34 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             write_json(artifact_path, {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
                                 "mode": mode_name, "model": model, "total_beats": total, **style_fields,
                                 "completed_batches": len(batches), "batches": batches})
+    if live and ambiguous_mentions and adapter is not None:
+        # One batched LLM second check for every ambiguous beat in this run.
+        # Confirmed (or check failed/missing verdict) -> flag with the
+        # existing review message; denied -> clear the draft flag. This
+        # must never block or crash generation.
+        try:
+            verdicts = _check_ambiguous_mentions(adapter, job["id"], ambiguous_mentions)
+        except Exception:
+            verdicts = {}
+        denied_by_batch: dict[int, set[int]] = {}
+        for mention in ambiguous_mentions:
+            if verdicts.get(mention["beat"], True):
+                for batch in batches:
+                    for entry in batch.get("prompts", []):
+                        if entry.get("beat") == mention["beat"]:
+                            entry["status"] = "needs_review"
+                            entry["reason"] = mention["message"]
+            else:
+                denied_by_batch.setdefault(mention["batch"], set()).add(mention["beat"])
+        for denied_batch, denied_beats in denied_by_batch.items():
+            if denied_batch in raw_by_batch:
+                attempt_no, raw_text = raw_by_batch[denied_batch]
+                _write_review_draft(review_dir, batch=denied_batch, attempt=attempt_no, raw=raw_text,
+                                    bible=bible, job_id=job["id"],
+                                    requested_beats=requested_by_batch[denied_batch], cache_key=key,
+                                    model=model,
+                                    beat_positions={item["beat"]: index + 1 for index, item in enumerate(beats["beats"])},
+                                    ambiguous_beats=denied_beats)
     if continue_from_review_draft:
         return {"job_id": job["id"], "cache_key": key, "prompt_version": PROMPT_VERSION,
                 "mode": mode_name, "model": model, "total_beats": total, **style_fields,
