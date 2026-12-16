@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -83,26 +84,37 @@ class OpenSourceFetcher:
         self.opener = opener or urllib.request.urlopen
         self.contributed: set[str] = set()
         self.errors: dict[str, str] = {}
+        self.status: dict[str, dict[str, Any]] = {}
 
     def _get(self, source: str, query: str, url: str) -> Any:
         cached = self.store.cached(source, query)
         if cached is not None:
             self.contributed.add(source)
+            self.status[source] = {"status": "cached", "rows": len(cached) if isinstance(cached, list) else None}
             return cached
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, application/xml, text/xml"})
         try:
             with self.opener(request, timeout=10) as response:
                 if getattr(response, "status", 200) == 429:
-                    self.errors[source] = "HTTP 429"
+                    self.errors[source] = "HTTP 429 Too Many Requests"
+                    self.status[source] = {"status": "rate_limited", "http_status": 429, "rows": 0}
                     return []
                 raw = response.read(1_500_000)
             content_type = str(getattr(response, "headers", {}).get("Content-Type", ""))
             value = json.loads(raw.decode("utf-8")) if "json" in content_type or raw.lstrip().startswith((b"{", b"[")) else raw.decode("utf-8", "replace")
             self.store.cache_value(source, query, value)
             self.contributed.add(source)
+            self.status[source] = {"status": "ok", "http_status": int(getattr(response, "status", 200)), "rows": len(value) if isinstance(value, list) else None}
             return value
+        except urllib.error.HTTPError as exc:
+            detail = f"HTTP {exc.code} {exc.reason}"
+            self.errors[source] = detail
+            self.status[source] = {"status": "error", "http_status": exc.code, "error": detail, "rows": 0}
+            return []
         except Exception as exc:
-            self.errors[source] = type(exc).__name__
+            detail = f"{type(exc).__name__}: {str(exc)[:160]}"
+            self.errors[source] = detail
+            self.status[source] = {"status": "error", "error": detail, "rows": 0}
             return []
 
     def semantic_scholar(self, query: str) -> list[dict[str, str]]:
@@ -228,8 +240,14 @@ class SourcePackEngine:
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:
                     raise SourcePackError("ရှာဖွေရန် မေးခွန်းများ မဖန်တီးနိုင်ပါ။") from exc
             records = self.fetcher.gather(queries)
+            model_only = not records
             material = json.dumps(records[:30], ensure_ascii=False)[:50000]
-            extract_prompt = f"Extract 12-20 concrete Burmese ingredients from these source notes. Preserve strange specific details; do not smooth them into generic statements. No fact-checking. Return JSON with ingredients, each with text_my, kind (surprising_fact|human_scene|number|twist|myanmar_angle), source_title, source_url. NOTES: {material}"
+            idea_context = json.dumps({key: idea.get(key, "") for key in ("title_my", "hook_my", "angle_my")}, ensure_ascii=False)
+            extract_prompt = f"Extract 12-20 concrete Burmese ingredients from these source notes. Preserve strange specific details; do not smooth them into generic statements. No fact-checking. Return JSON with ingredients, each with text_my, kind (surprising_fact|human_scene|number|twist|myanmar_angle), source_title, source_url."
+            if model_only:
+                extract_prompt += f" All sources were unavailable, so use only this chosen idea as creative context and mark source_title as 'Chosen idea' and source_url as 'idea-only'. Generate useful concrete human scenes, numbers only when framed as an idea, twists, and Myanmar angles rather than refusing. IDEA: {idea_context}"
+            else:
+                extract_prompt += f" NOTES: {material}"
             result = llm.generate("source-pack", "source_pack_extract", extract_prompt, grounded=False, json_mode=True, job_type="bulk", max_output_tokens=7000, thinking_budget=0)
             try:
                 ingredients = _validate_ingredients(json.loads(result.text))
@@ -239,7 +257,7 @@ class SourcePackEngine:
                     ingredients = _validate_ingredients(json.loads(repair.text))
                 except (SourcePackError, ValueError, TypeError, json.JSONDecodeError) as exc:
                     raise SourcePackError("ပါဝင်ပစ္စည်းများ မဖန်တီးနိုင်ပါ။") from exc
-            metadata = {"mode": "live", "sources_contributed": sorted(self.fetcher.contributed), "source_errors": self.fetcher.errors}
+            metadata = {"mode": "live", "model_only": model_only, "sources_contributed": sorted(self.fetcher.contributed), "source_errors": self.fetcher.errors, "source_status": getattr(self.fetcher, "status", {})}
         prior = {item.get("text_my"): bool(item.get("selected")) for item in (old or {}).get("ingredients", []) if isinstance(item, dict)}
         for ingredient in ingredients:
             ingredient["selected"] = prior.get(ingredient["text_my"], False)

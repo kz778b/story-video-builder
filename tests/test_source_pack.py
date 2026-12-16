@@ -78,3 +78,28 @@ def test_live_source_pack_structured_calls_are_not_grounded(tmp_path):
     assert len(provider.calls) == 2
     assert all(call["grounded"] is False for call in provider.calls)
     assert pack["ingredients"][0]["text_my"]
+
+
+def test_live_pack_uses_model_only_when_sources_are_empty(tmp_path):
+    ideas, idea_id = make_idea(tmp_path)
+    class Provider:
+        def __init__(self): self.calls = []
+        def generate(self, prompt, **kwargs):
+            self.calls.append((prompt, kwargs))
+            if "queries" in prompt:
+                return {"text": json.dumps({"queries": ["one", "two", "three"]}), "finish_reason": "STOP", "sources": [], "grounding_used": False}
+            rows = [{"text_my": "ရွေးချယ်ထားသော အကြံမှ ဖန်တီးထားသည့် လူ့မြင်ကွင်း။", "kind": "human_scene", "source_title": "Chosen idea", "source_url": "idea-only"}]
+            return {"text": json.dumps({"ingredients": rows}, ensure_ascii=False), "finish_reason": "STOP", "sources": [], "grounding_used": False}
+        def generate_vision(self, *args, **kwargs): raise AssertionError
+    class EmptyFetcher:
+        contributed = set()
+        errors = {"semantic_scholar": "HTTP 429 Too Many Requests"}
+        status = {"semantic_scholar": {"status": "rate_limited", "rows": 0}}
+        def gather(self, queries): return []
+    provider = Provider()
+    config = {"stub_mode": False, "provider": "fake", "model": "legacy", "models": {"bulk": "bulk", "quality": "quality"}, "retry": {"max_attempts": 1}, "quota_counter_path": tmp_path / "counts.json"}
+    pack = SourcePackEngine(ideas, SourcePackStore(tmp_path / "ideas"), config, provider=provider, fetcher=EmptyFetcher()).build(idea_id)
+    assert pack["metadata"]["model_only"] is True
+    assert pack["metadata"]["sources_contributed"] == []
+    assert pack["ingredients"][0]["source_url"] == "idea-only"
+    assert "All sources were unavailable" in provider.calls[1][0]
