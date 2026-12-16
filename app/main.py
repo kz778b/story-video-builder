@@ -23,13 +23,14 @@ from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
 from .settings import settings, ideas_path, model_usage_path
 from .quota import DailyModelCounter
-from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore
+from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, SourcePackEngine, SourcePackError, SourcePackStore
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 store = JobStore()
 idea_store = IdeaStore(ideas_path())
+source_pack_store = SourcePackStore(ideas_path())
 pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
 _ACTIVE_JOBS: set[str] = set()
@@ -467,6 +468,42 @@ def choose_idea(idea_id: str) -> dict[str, Any]:
         return {"chosen": idea, "batch_id": batch["id"]}
     except FileNotFoundError as exc:
         raise HTTPException(404, "ရွေးချယ်ထားသော အကြံ မတွေ့ပါ။") from exc
+
+
+@app.post("/api/ideas/{idea_id}/source-pack", status_code=201)
+def build_source_pack(idea_id: str) -> dict[str, Any]:
+    try:
+        return SourcePackEngine(idea_store, source_pack_store, settings()).build(idea_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "ရွေးထားသော အကြံ မတွေ့ပါ။") from exc
+    except SourcePackError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, "Source pack ထုတ်၍ မရပါ။ ထပ်ကြိုးစားပါ။") from exc
+
+
+@app.get("/api/ideas/{idea_id}/source-pack")
+def get_source_pack(idea_id: str) -> dict[str, Any]:
+    try:
+        return source_pack_store.get(idea_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Source pack မရှိသေးပါ။") from exc
+
+
+@app.post("/api/ideas/{idea_id}/source-pack/selection")
+def select_source_pack_ingredients(idea_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "ရွေးချယ်မှု ပုံစံ မမှန်ကန်ပါ။")
+    selected_ids = payload.get("selected_ids", [])
+    selected_texts = payload.get("selected_texts", [])
+    if not isinstance(selected_ids, list) or not all(isinstance(item, int) and not isinstance(item, bool) and item >= 0 for item in selected_ids):
+        raise HTTPException(422, "ရွေးချယ်ထားသော စာရင်း မမှန်ကန်ပါ။")
+    if not isinstance(selected_texts, list) or not all(isinstance(item, str) for item in selected_texts):
+        raise HTTPException(422, "ရွေးချယ်ထားသော စာရင်း မမှန်ကန်ပါ။")
+    try:
+        return SourcePackEngine(idea_store, source_pack_store, settings()).select(idea_id, selected_ids, selected_texts)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Source pack မရှိသေးပါ။") from exc
 
 
 @app.get("/api/health")

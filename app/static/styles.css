@@ -157,5 +157,12 @@ textarea, input { border-radius: 12px; }
 .idea-card dt { color: #946200; font-size: 12px; font-weight: 800; margin-top: 9px; }
 .idea-card dd { color: #536078; line-height: 1.65; margin: 2px 0 0; }
 .idea-card button { background: #d97706; }
+.source-pack { margin-top: 14px; padding-top: 12px; border-top: 1px solid #eadfca; }
+.source-pack details { margin: 8px 0; color: #536078; font-size: 12px; }
+.ingredient { display: flex; grid-template-columns: auto 1fr; gap: 8px; align-items: flex-start; margin: 9px 0; color: #536078; font-size: 13px; line-height: 1.55; }
+.ingredient input { width: auto; margin-top: 4px; }
+.ingredient small { display: block; font-size: 11px; }
+.ingredient a { color: #5145cd; }
+.source-pack button { margin-top: 8px; }
 .idea-card button:disabled { background: #18794e; opacity: 1; }
 @media (max-width: 600px) { .ideas-shell { padding: 20px 14px 50px; } .batch-meta { display: block; } .batch-meta span { display: block; margin-top: 5px; } }

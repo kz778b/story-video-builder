@@ -11,7 +11,11 @@ async function api(url, options = {}) {
 function esc(value) { const node = document.createElement('div'); node.textContent = value ?? ''; return node.innerHTML; }
 function card(idea) {
   const chosen = idea.chosen === true;
-  return `<article class="idea-card ${chosen ? 'idea-chosen' : ''}"><h3>${esc(idea.title_my)}</h3><dl><dt>အစပြုမြင်ကွင်း</dt><dd>${esc(idea.hook_my)}</dd><dt>အကြောင်းအရာ</dt><dd>${esc(idea.angle_my)}</dd><dt>စူးစမ်းချင်စရာ</dt><dd>${esc(idea.why_it_works_my)}</dd><dt>ပုံဖော်နိုင်မည့်နေရာ</dt><dd>${esc(idea.setting_my)}</dd></dl><button type="button" data-choose="${esc(idea.id)}" ${chosen ? 'disabled' : ''}>${chosen ? 'ရွေးထားပြီးပါပြီ' : 'ဒါကို ရွေးမယ်'}</button></article>`;
+  return `<article class="idea-card ${chosen ? 'idea-chosen' : ''}"><h3>${esc(idea.title_my)}</h3><dl><dt>အစပြုမြင်ကွင်း</dt><dd>${esc(idea.hook_my)}</dd><dt>အကြောင်းအရာ</dt><dd>${esc(idea.angle_my)}</dd><dt>စူးစမ်းချင်စရာ</dt><dd>${esc(idea.why_it_works_my)}</dd><dt>ပုံဖော်နိုင်မည့်နေရာ</dt><dd>${esc(idea.setting_my)}</dd></dl><button type="button" data-choose="${esc(idea.id)}" ${chosen ? 'disabled' : ''}>${chosen ? 'ရွေးထားပြီးပါပြီ' : 'ဒါကို ရွေးမယ်'}</button>${chosen ? `<button type="button" class="secondary" data-pack="${esc(idea.id)}">Source pack ထုတ်ပေး</button>` : ''}<div data-pack-area></div></article>`;
+}
+function renderPack(area, pack) {
+  const ingredients = Array.isArray(pack.ingredients) ? pack.ingredients : [];
+  area.innerHTML = `<div class="source-pack"><p><strong>ရွေးထားသည်: <span data-selected-count>${ingredients.filter(item => item.selected).length}</span> / ${ingredients.length}</strong></p><p class="message">ပါဝင်လာသောရင်းမြစ်: ${esc((pack.metadata?.sources_contributed || []).join(', ') || 'မရှိပါ')}</p><details><summary>ရှာဖွေခဲ့သော မေးခွန်းများ</summary><p>${(pack.queries || []).map(esc).join('<br>')}</p></details>${ingredients.map((item, index) => `<label class="ingredient"><input type="checkbox" data-ingredient="${index}" ${item.selected ? 'checked' : ''}><span><strong>${esc(item.kind)}</strong> — ${esc(item.text_my)}<small><a target="_blank" rel="noopener" href="${esc(item.source_url)}">${esc(item.source_title)}</a></small></span></label>`).join('')}<button type="button" class="secondary" data-save-pack>ရွေးချယ်မှု သိမ်းမယ်</button><span class="message" data-pack-message></span></div>`;
 }
 function render(data) {
   const batches = Array.isArray(data.batches) ? data.batches : [];
@@ -28,6 +32,27 @@ async function refreshUsage() {
 }
 generateButton.addEventListener('click', async () => { generateButton.disabled = true; messageEl.textContent = 'အကြံများ ထုတ်နေသည်…'; try { await api('/api/ideas', {method: 'POST', body: JSON.stringify({hint: document.querySelector('#idea-hint').value})}); messageEl.textContent = 'အကြံ batch အသစ် ရပါပြီ။'; await refresh(); await refreshUsage(); } catch (error) { messageEl.textContent = `${error.message} ထပ်ကြိုးစားပါ။`; } finally { generateButton.disabled = false; } });
 document.querySelector('#ideas-refresh').addEventListener('click', refresh);
-listEl.addEventListener('click', async event => { const button = event.target.closest('[data-choose]'); if (!button) return; button.disabled = true; try { await api(`/api/ideas/${encodeURIComponent(button.dataset.choose)}/choose`, {method: 'POST'}); messageEl.textContent = 'ဒီအကြံကို ရွေးထားပါပြီ။'; await refresh(); await refreshUsage(); } catch (error) { messageEl.textContent = error.message; button.disabled = false; } });
+listEl.addEventListener('click', async event => {
+  const choose = event.target.closest('[data-choose]');
+  const packButton = event.target.closest('[data-pack]');
+  const saveButton = event.target.closest('[data-save-pack]');
+  try {
+    if (choose) { choose.disabled = true; await api(`/api/ideas/${encodeURIComponent(choose.dataset.choose)}/choose`, {method: 'POST'}); messageEl.textContent = 'ဒီအကြံကို ရွေးထားပါပြီ။'; await refresh(); await refreshUsage(); return; }
+    if (packButton) {
+      packButton.disabled = true; packButton.textContent = 'ထုတ်နေသည်…';
+      const area = packButton.closest('.idea-card').querySelector('[data-pack-area]');
+      renderPack(area, await api(`/api/ideas/${encodeURIComponent(packButton.dataset.pack)}/source-pack`, {method: 'POST'}));
+      return;
+    }
+    if (saveButton) {
+      const area = saveButton.closest('.source-pack');
+      const card = saveButton.closest('.idea-card');
+      const ideaId = card.querySelector('[data-pack]').dataset.pack;
+      const selected_ids = [...area.querySelectorAll('[data-ingredient]:checked')].map(input => Number(input.dataset.ingredient));
+      await api(`/api/ideas/${encodeURIComponent(ideaId)}/source-pack/selection`, {method: 'POST', body: JSON.stringify({selected_ids})});
+      area.querySelector('[data-pack-message]').textContent = 'ရွေးချယ်မှု သိမ်းပြီးပါပြီ။';
+    }
+  } catch (error) { messageEl.textContent = `${error.message} ထပ်ကြိုးစားပါ။`; }
+});
 refresh();
 refreshUsage();
