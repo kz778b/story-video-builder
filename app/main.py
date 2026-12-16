@@ -509,7 +509,8 @@ def select_source_pack_ingredients(idea_id: str, payload: dict[str, Any]) -> dic
 @app.post("/api/ideas/{idea_id}/script", status_code=201)
 def generate_idea_script(idea_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     try:
-        return ScriptWriter(idea_store, settings()).generate(idea_id, payload.get("length", "normal") if isinstance(payload, dict) else "normal")
+        ScriptWriter(idea_store, settings()).generate(idea_id, payload.get("length", "normal") if isinstance(payload, dict) else "normal")
+        return ScriptWriter(idea_store, settings()).current(idea_id)
     except FileNotFoundError as exc:
         raise HTTPException(404, "ရွေးထားသော အကြံ မတွေ့ပါ။") from exc
     except ScriptWriterError as exc:

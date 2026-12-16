@@ -1,7 +1,6 @@
-import json
 from pathlib import Path
 
-from app.idea_engine import IdeaEngine, IdeaStore, ScriptWriter, ScriptWriterError
+from app.idea_engine import IdeaEngine, IdeaStore, ScriptWriter
 
 
 def cfg():
@@ -53,3 +52,20 @@ def test_quality_route_uses_at_most_two_calls(tmp_path):
     assert provider.calls[0]["model"] == "quality"
     assert provider.calls[0]["grounded"] is False
     assert result["versions"][-1]["route"] == "quality"
+
+
+def test_existing_saved_script_api_has_current_text_and_counts(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.main as main
+
+    store, idea_id = make_idea(tmp_path)
+    ScriptWriter(store, cfg()).generate(idea_id, "short")
+    monkeypatch.setattr(main, "idea_store", store)
+    monkeypatch.setattr(main, "settings", cfg)
+    response = TestClient(main.app).get(f"/api/ideas/{idea_id}/script")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["current"]["text"]
+    assert payload["current"]["char_count"] == len(payload["current"]["text"])
+    assert payload["current"]["sentence_count"] > 0
+    assert payload["versions"]

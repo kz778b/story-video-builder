@@ -26,7 +26,22 @@ function render(data) {
   if (!batches.length) { listEl.innerHTML = '<p class="empty">အကြံ batch မရှိသေးပါ။</p>'; return; }
   listEl.innerHTML = batches.map(batch => `<section class="idea-batch"><div class="batch-meta"><h3>${batch.hint ? `“${esc(batch.hint)}”` : 'အံ့ဩစရာ အကြံများ'}</h3><span>${esc(new Date(batch.created_at).toLocaleString())}</span></div><div class="idea-grid">${(batch.ideas || []).map(card).join('')}</div></section>`).join('');
 }
-async function refresh() { try { render(await api('/api/ideas')); } catch (error) { messageEl.textContent = error.message; } }
+async function hydrateSavedScripts() {
+  const buttons = [...listEl.querySelectorAll('[data-script]')];
+  await Promise.all(buttons.map(async button => {
+    const card = button.closest('.idea-card');
+    const area = card?.querySelector('[data-script-area]');
+    if (!area || area.dataset.loaded === 'true') return;
+    try {
+      const data = await api(`/api/ideas/${encodeURIComponent(button.dataset.script)}/script`);
+      renderScript(area, data, button.dataset.script);
+      area.dataset.loaded = 'true';
+    } catch (error) {
+      if (error?.message && !error.message.includes('Script မရှိသေးပါ')) messageEl.textContent = error.message;
+    }
+  }));
+}
+async function refresh() { try { render(await api('/api/ideas')); await hydrateSavedScripts(); } catch (error) { messageEl.textContent = error.message; } }
 async function refreshUsage() {
   try {
     const data = await api('/api/usage');
