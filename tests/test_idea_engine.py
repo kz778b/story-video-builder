@@ -58,6 +58,7 @@ def test_live_grounding_falls_back_to_plain_generation(tmp_path: Path):
     batch = IdeaEngine(IdeaStore(tmp_path), config, provider=provider).generate(count=2)
     assert len(provider.calls) == 2
     assert provider.calls[0]["model"] == "bulk-test"
+    assert provider.calls[1]["model"] == "quality-test"
     assert provider.calls[0]["grounded"] is True
     assert provider.calls[1]["grounded"] is False
     assert batch["metadata"]["grounding_fallback"] is True

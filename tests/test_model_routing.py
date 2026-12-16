@@ -44,6 +44,14 @@ def test_quota_falls_back_once_and_records_metadata(tmp_path):
     assert result.fallback_used is True
 
 
+def test_model_not_found_falls_back_once(tmp_path):
+    provider = RoutingProvider(["404 NOT_FOUND: model retired", None])
+    result = LLM(JobStore(tmp_path), config=config(tmp_path), provider=provider).generate("job", "stage", "prompt", job_type="bulk")
+    assert provider.calls == ["bulk-model", "quality-model"]
+    assert result.model == "quality-model"
+    assert result.fallback_used is True
+
+
 def test_non_quota_error_does_not_switch_models(tmp_path):
     provider = RoutingProvider(["invalid request", "invalid request", "invalid request"])
     with pytest.raises(RuntimeError):

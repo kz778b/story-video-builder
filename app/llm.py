@@ -228,7 +228,7 @@ class LLM:
     @staticmethod
     def _is_quota_error(error: BaseException | str) -> bool:
         text = str(error).lower()
-        return any(marker in text for marker in ("429", "quota", "resource_exhausted", "rate limit", "too many requests"))
+        return any(marker in text for marker in ("429", "quota", "resource_exhausted", "rate limit", "too many requests", "404", "not_found", "not found", "model not found"))
 
     def generate(self, job_id: str, stage: str, prompt: str, grounded: bool = False,
                  json_mode: bool = False, response_schema: Any = None, max_output_tokens: int | None = None,

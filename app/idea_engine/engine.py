@@ -72,6 +72,7 @@ class IdeaEngine:
             llm = LLM(self.store, config=model_config, provider=self.provider)
             prompt = IDEA_PROMPT + f"\nOwner hint (optional): {hint or 'surprise me'}\nGenerate exactly {count} ideas."
             schema = {"type": "OBJECT", "properties": {"ideas": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {field: {"type": "STRING"} for field in IDEA_FIELDS}, "required": list(IDEA_FIELDS)}}}, "required": ["ideas"]}
+            fallback_model = str(model_config.get("models", {}).get("quality") or model_config.get("model"))
             fallback = False
             grounding_reason = None
             try:
@@ -79,12 +80,12 @@ class IdeaEngine:
                 if not result.grounding_available:
                     fallback = True
                     grounding_reason = "grounding unavailable"
-                    result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="bulk")
+                    result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="quality", model=fallback_model)
             except Exception as exc:
                 fallback = True
                 grounding_reason = type(exc).__name__
                 try:
-                    result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="bulk")
+                    result = llm.generate("idea-generation", "ideas_fallback", prompt, grounded=False, json_mode=True, response_schema=schema, max_output_tokens=6000, thinking_budget=0, job_type="quality", model=fallback_model)
                 except Exception as fallback_exc:
                     raise IdeaGenerationError("အကြံများ ထုတ်ပေး၍ မရပါ။ ထပ်ကြိုးစားပါ။") from fallback_exc
             ideas = _parse_ideas(result.text, count)

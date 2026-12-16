@@ -30,7 +30,7 @@ paths:
   ideas: ideas
   model_usage: model-usage.json
 models:
-  bulk: gemini-2.5-flash-lite
+  bulk: gemini-3.5-flash-lite
   quality: gemini-3.8-flash
   prompts: gemini-3.8-flash
 cost_per_million_input_tokens: 0.30
