@@ -79,12 +79,13 @@ def test_finalize_assembles_locked_header_and_visual_bible_injections():
         {"beat": 1, "text": "The traveller walks down the old street."}, bible)
     prompt = _finalize_prompt(decision, bible, {})
     assert prompt.startswith(EXPECTED_HEADER)
-    assert "Locked layout: red door on the left, tea shop on the right." in prompt
-    assert "Palette mood: late afternoon gold." in prompt
-    assert "age stage: young adult" in prompt and "identifying marker: red scarf" in prompt
+    scene_text = prompt[len(EXPECTED_HEADER):]
+    assert "red door on the left, tea shop on the right" in scene_text  # layout woven into prose
+    assert "late afternoon gold" in scene_text.lower() and "light fills the scene" in scene_text
+    assert "young adult" in scene_text and "red scarf" in scene_text  # age/marker in words, no labels
     assert "red scarf and straw hat" in prompt  # costume as visual features
-    assert "Avoid these anachronisms" in prompt and "smartphones" in prompt
-    assert "A red door on the left." in prompt  # selected location feature
+    assert "No smartphones, no modern LED billboards." in scene_text
+    assert "At an old street, red door on the left" in scene_text
 
 
 def test_hostile_gemini_content_cannot_smuggle_a_header():
@@ -100,6 +101,48 @@ def test_hostile_gemini_content_cannot_smuggle_a_header():
     assert "pirates dancing" in prompt  # genuine scene content survives
 
 
+BANNED_LABELS = ("Location:", "Locked layout:", "Palette mood:", "Visible defining features:",
+               "Visible objects:", "Avoid these anachronisms", "age stage:", "identifying marker:")
+HEADER_BOILERPLATE = (
+    "simple stickman characters with very large white round heads, dot eyes, expressive mouths, "
+    "thin black stick arms and legs and small torsos wearing detailed era-accurate costumes")
+
+
+def test_no_label_style_injections_and_no_repeated_boilerplate():
+    bible = rich_bible()
+    beat = {"beat": 1, "text": "The traveller picks up the brass key."}
+    decisions = [
+        _validate_visibility(_decision("wide", visible_character_ids=["traveller"], visible_prop_ids=["key"], content="He walks slowly."), beat, bible),
+        _validate_visibility(_decision("glimpse_pov", visible_character_ids=["traveller"], content="He stares."), beat, bible),
+        _validate_visibility(_decision("object_closeup", visible_prop_ids=["key"], content="The key rests."), beat, bible),
+        _validate_visibility(_decision("hand_closeup", visible_character_ids=["traveller"], visible_prop_ids=["key"], content="A hand lifts it."), beat, bible),
+        _validate_visibility(_decision("environment", content="The street is quiet."), beat, bible),
+        _validate_visibility(_decision("metaphor", content="An orb drifts."), beat, bible),
+    ]
+    for decision in decisions:
+        prompt = _finalize_prompt(decision, bible, {})
+        assert prompt.startswith(LOCKED_FLOW_HEADER)
+        scene_text = prompt[len(LOCKED_FLOW_HEADER):]
+        for label in BANNED_LABELS:
+            assert label not in scene_text, f"{label!r} leaked into {decision['shot_type']} prompt"
+        assert HEADER_BOILERPLATE not in scene_text  # generic stickman text lives only in the header
+        assert prompt.count(HEADER_BOILERPLATE) == 1
+    # Face rule appears only where the face is large (glimpse_pov).
+    glimpse_scene = _finalize_prompt(decisions[1], bible, {})[len(LOCKED_FLOW_HEADER):]
+    assert "dot eyes side by side" in glimpse_scene and "small visible mouth" in glimpse_scene
+    wide_scene = _finalize_prompt(decisions[0], bible, {})[len(LOCKED_FLOW_HEADER):]
+    assert "dot eyes side by side" not in wide_scene
+
+
+def test_metaphor_has_no_location_layout_or_anachronisms():
+    bible = rich_bible()
+    decision = _validate_visibility(_decision("metaphor", content="An orb drifts."), {"beat": 1, "text": "x"}, bible)
+    scene_text = _finalize_prompt(decision, bible, {})[len(LOCKED_FLOW_HEADER):]
+    assert "old street" not in scene_text and "red door" not in scene_text
+    assert "smartphones" not in scene_text
+    assert "memory orbs" in scene_text and "No real-world scene, no characters." in scene_text
+
+
 # ---------------------------------------------------------------- shot grammar
 
 def test_mitten_rule_only_in_close_ups():
@@ -108,12 +151,18 @@ def test_mitten_rule_only_in_close_ups():
     hand = _validate_visibility(_decision("hand_closeup", visible_character_ids=["traveller"],
                                           visible_prop_ids=["key"], content="A hand lifts the key from the dust."), beat, bible)
     hand_prompt = _finalize_prompt(hand, bible, {})
-    assert "Hand close-up" in hand_prompt and "White mitten hands only" in hand_prompt
-    assert "red scarf" in hand_prompt  # sleeve matches the costume character
+    hand_scene = hand_prompt[len(LOCKED_FLOW_HEADER):]
+    assert "White mitten hands only: plain white rounded mitten shapes" in hand_prompt  # exact Task 001 rule
+    assert "costume sleeve" in hand_scene  # garment-only sleeve (no upper garment in this costume)
+    assert "straw hat" not in hand_scene and "red scarf and straw hat" not in hand_scene  # no full character dump
+    assert "dot eyes" not in hand_scene  # no face text in a hand shot
+    assert "brass key" in hand_scene
     obj = _validate_visibility(_decision("object_closeup", visible_prop_ids=["key"], content="The key rests alone on the ground."), beat, bible)
     obj_prompt = _finalize_prompt(obj, bible, {})
-    assert "Object close-up" in obj_prompt and "White mitten hands only" in obj_prompt
-    assert "brass key" in obj_prompt and "traveller" not in obj_prompt.lower().split("scene: ", 1)[-1]
+    obj_scene = obj_prompt[len(LOCKED_FLOW_HEADER):]
+    assert "mitten" not in obj_scene.lower() and "White mitten hands only" not in obj_prompt
+    assert "No people, no hands." in obj_scene
+    assert "brass key" in obj_prompt and "traveller" not in obj_scene.lower()
     wide = _validate_visibility(_decision("wide", visible_character_ids=["traveller"]), beat, bible)
     assert "White mitten hands only" not in _finalize_prompt(wide, bible, {})
 

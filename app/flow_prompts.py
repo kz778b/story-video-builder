@@ -32,11 +32,6 @@ PROMPT_VERSION = "h3-flow-prompts-v7"
 SHOT_TYPES = frozenset({"wide", "glimpse_pov", "object_closeup", "hand_closeup", "environment", "metaphor"})
 LEGACY_SHOT_TYPES = {"character": "wide", "object": "object_closeup"}
 MAX_PROPS_PER_SHOT = 3
-MIN_STICKMAN_DESCRIPTION = (
-    "simple stickman characters with very large white round heads, dot eyes side by side, "
-    "small expressive mouths, a few hair strands, thin black stick arms and legs and small "
-    "torsos wearing detailed era-accurate costumes"
-)
 MITTEN_HAND_RULE = (
     "White mitten hands only: plain white rounded mitten shapes with three short stubby "
     "finger bumps, the same flat white as the head, on thin black stick arms. "
@@ -323,82 +318,209 @@ def _clean_content(content: str) -> str:
     return " ".join(text.split()).strip()
 
 
-def _character_details(bible: dict[str, Any], character_ids: list[str]) -> str:
+def _ensure_period(text: str) -> str:
+    cleaned = text.strip().rstrip()
+    return cleaned if cleaned.endswith((".", "!", "?")) else cleaned + "."
+
+
+def _sentence(text: str) -> str:
+    return _ensure_period(text.strip().rstrip(" ."))
+
+
+def _lower_first(text: str) -> str:
+    return text[:1].lower() + text[1:] if text else text
+
+
+_AGE_STAGE_PHRASES = {
+    "child": "a child", "young adult": "a young adult", "adult": "an adult", "elderly": "elderly",
+}
+
+
+def _character_sentences(bible: dict[str, Any], character_ids: list[str]) -> list[str]:
+    """Only what is specific to each character, in prose. The generic
+    stickman description already lives in the locked header, so it is
+    never repeated here."""
     characters = {item["id"]: item for item in bible["characters"]}
-    parts = []
+    sentences = []
     for identifier in character_ids:
         character = characters[identifier]
-        detail = character["appearance_en"].strip().rstrip(" .")
-        extras = []
-        if character.get("age_stage"):
-            extras.append(f"age stage: {character['age_stage'].strip()}")
-        if character.get("identifying_marker"):
-            extras.append(f"identifying marker: {character['identifying_marker'].strip()}")
-        if extras:
-            detail += " (" + "; ".join(extras) + ")"
-        parts.append(detail)
-    return "; ".join(parts)
+        appearance = character["appearance_en"].strip().rstrip(" .")
+        sentences.append(_sentence(appearance))
+        age_stage = (character.get("age_stage") or "").strip().lower()
+        if age_stage and age_stage not in appearance.lower():
+            phrase = _AGE_STAGE_PHRASES.get(age_stage, age_stage)
+            sentences.append(f"They are {phrase}.")
+        marker = (character.get("identifying_marker") or "").strip().rstrip(" .")
+        if marker and marker.lower() not in appearance.lower():
+            sentences.append(f"A {marker} distinguishes them.")
+    return sentences
 
 
-def _prop_details(bible: dict[str, Any], decision: dict[str, Any], prop_state: dict[str, list[dict[str, str]]]) -> str:
+def _prop_phrases(bible: dict[str, Any], decision: dict[str, Any]) -> list[str]:
+    """Fixed prop designs as noun phrases (appearance text verbatim)."""
     props = {item["id"]: item for item in bible["props"]}
-    parts = []
+    return [props[identifier]["appearance_en"].strip().rstrip(" .") for identifier in decision["visible_prop_ids"]]
+
+
+def _prop_state_sentences(decision: dict[str, Any], prop_state: dict[str, list[dict[str, str]]]) -> list[str]:
+    sentences = []
     for identifier in decision["visible_prop_ids"]:
-        prop = props[identifier]
-        detail = f"{prop['name']}: {prop['appearance_en'].strip().rstrip(' .')}"
-        states = "; ".join(f"{item['name']}: {item['value']}" for item in prop_state.get(identifier, []))
-        if states:
-            detail += f" (established state: {states})"
-        parts.append(detail)
-    return "; ".join(parts)
+        for state in prop_state.get(identifier, []):
+            name = state.get("name", "").strip().lower()
+            value = state.get("value", "").strip().rstrip(" .")
+            if name and value:
+                sentences.append(f"Its {name} is {value}.")
+    return sentences
+
+
+def _prop_sentences(bible: dict[str, Any], decision: dict[str, Any], prop_state: dict[str, list[dict[str, str]]]) -> list[str]:
+    return [_sentence(phrase) for phrase in _prop_phrases(bible, decision)] + _prop_state_sentences(decision, prop_state)
+
+
+def _location_sentences(location: dict[str, Any], features: list[str], *, include_layout: bool, include_features: bool) -> list[str]:
+    name = location["name"].strip()
+    layout = (location.get("layout") or "").strip().rstrip(" .")
+    article = "An" if name[:1].lower() in "aeiou" else "A"
+    opener = f"At {article.lower()} {name}"
+    if include_layout and layout:
+        opener += f", {_lower_first(layout)}"
+    sentences = [opener + "."]
+    if include_features:
+        layout_tokens = set(re.findall(r"[a-z]+", layout.lower())) if layout else set()
+        for feature in features:
+            text = feature.strip().rstrip(" .")
+            feature_tokens = {token for token in re.findall(r"[a-z]+", text.lower()) if len(token) > 3}
+            if layout_tokens and feature_tokens and len(feature_tokens & layout_tokens) >= len(feature_tokens) / 2:
+                continue  # same fact already stated by the layout: keep it once
+            sentences.append(_sentence(text))
+    return sentences
+
+
+def _mood_sentence(mood: str, *, metaphor: bool = False) -> str | None:
+    mood = mood.strip().rstrip(" .")
+    if not mood:
+        return None
+    capitalized = mood[:1].upper() + mood[1:]
+    if metaphor:
+        return f"{capitalized} colours glow softly around the orbs."
+    return f"{capitalized} light fills the scene."
+
+
+def _anachronism_sentence(bible: dict[str, Any]) -> str | None:
+    items = [item.strip().rstrip(" .") for item in bible.get("forbidden_anachronisms", [])
+             if isinstance(item, str) and item.strip()]
+    if not items:
+        return None
+    return "No " + ", no ".join(items) + "."
+
+
+_UPPER_GARMENTS = frozenset({
+    "shirt", "blouse", "jacket", "coat", "sweater", "jumper", "uniform", "tunic", "robe", "vest", "dress", "gown",
+})
+_COLOR_WORDS = frozenset({
+    "white", "black", "red", "blue", "green", "gold", "golden", "brown", "grey", "gray", "dark", "light", "plain", "woven",
+})
+_WRIST_MARKER_WORDS = ("bracelet", "watch", "bangle", "wristband")
+
+
+def _sleeve_sentences(bible: dict[str, Any], character_ids: list[str]) -> list[str]:
+    """Garment-only sleeve for a hand close-up: never the whole character,
+    never age, hair or face text."""
+    characters = {item["id"]: item for item in bible["characters"]}
+    character = characters[character_ids[0]] if character_ids else {}
+    appearance = (character.get("appearance_en") or "").strip()
+    tokens = re.findall(r"[a-z]+", appearance.lower())
+    sleeve = "a costume sleeve"
+    for index, token in enumerate(tokens):
+        if token in _UPPER_GARMENTS:
+            color = tokens[index - 1] if index > 0 and tokens[index - 1] in _COLOR_WORDS else None
+            sleeve = f"a {color} {token} sleeve" if color else f"a {token} sleeve"
+            break
+    if "rolled" in tokens:
+        sleeve += " with rolled cuff"
+    sentences = [f"{_sentence(sleeve).capitalize()[:-1]} reaches into the frame."]
+    marker = (character.get("identifying_marker") or "").strip().rstrip(" .")
+    if marker and any(word in marker.lower() for word in _WRIST_MARKER_WORDS):
+        sentences.append(f"A {marker} sits on the wrist.")
+    return sentences
 
 
 def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any], prop_state: dict[str, list[dict[str, str]]]) -> str:
-    """Assemble one standalone prompt: locked header + Visual Bible
-    injections (locked setting layout, character/costume, fixed props,
-    palette mood, forbidden anachronisms, close-up mitten rule) + the
-    Gemini scene content after "Scene: "."""
+    """Assemble one standalone prompt in natural scene language: the exact
+    locked header first, then flowing prose sentences (shot-specific
+    injections per the Task 002 matrix, no field labels) around the
+    Gemini scene content."""
     shot_type = LEGACY_SHOT_TYPES.get(decision["shot_type"], decision["shot_type"])
     locations = {item["id"]: item for item in bible["locations"]}
     location = locations[decision["location_id"]]
     visible_features = [location["features_en"][int(identifier.rsplit(":", 1)[1])] for identifier in decision["visible_location_feature_ids"]]
-    location_text = f"Location: {location['name']}."
-    if visible_features:
-        location_text += f" Visible defining features: {'; '.join(feature.rstrip(' .') for feature in visible_features)}."
-    layout = (location.get("layout") or "").strip()
-    if layout:
-        location_text += f" Locked layout: {layout.rstrip('.')}."
     scenes = {item["id"]: item for item in bible.get("scenes", [])}
     scene = scenes.get(decision.get("scene_id"), {})
     mood = (scene.get("palette_mood") or bible.get("style", {}).get("palette_mood") or "").strip()
-    mood_text = f" Palette mood: {mood.rstrip('.')}." if mood else ""
+    mood_sentence = _mood_sentence(mood)
     character_ids = decision.get("visible_character_ids", [])
-    if shot_type == "wide":
-        subject = (f"Wide shot, character in the world, full body, setting readable. "
-                   f"{MIN_STICKMAN_DESCRIPTION}: {_character_details(bible, character_ids)}.")
-    elif shot_type == "glimpse_pov":
-        subject = (f"Glimpse/POV shot: over-the-shoulder or face reaction close-up, face upright, "
-                   f"both dot eyes side by side, small visible mouth. {_character_details(bible, character_ids)}.")
-    elif shot_type == "hand_closeup":
-        subject = (f"Hand close-up: a white mitten hand on a thin black stick arm, sleeve matching "
-                   f"the costume ({_character_details(bible, character_ids)}), interacting with the prop. "
-                   f"Visible objects: {_prop_details(bible, decision, prop_state)}. {MITTEN_HAND_RULE}")
-    elif shot_type == "object_closeup":
-        subject = (f"Object close-up: the important prop alone, large in frame, no people. "
-                   f"Show only these visible objects: {_prop_details(bible, decision, prop_state)}. "
-                   f"{MITTEN_HAND_RULE} Show nothing else.")
-    elif shot_type == "metaphor":
-        subject = ("Metaphor shot: inner state only, visualized with glowing memory orbs, "
-                   "a thought bubble and soft emotion marks; no real-world scene, no characters.")
-    else:  # environment
-        subject = ("Environment shot: place only, richly detailed setting, no characters. "
-                   "Show only the setting itself in clean detail. Show nothing else.")
-    forbidden = [item.strip() for item in bible.get("forbidden_anachronisms", []) if isinstance(item, str) and item.strip()]
-    forbidden_text = f" Avoid these anachronisms for this era and country: {'; '.join(forbidden)}." if forbidden else ""
+    prop_ids = decision.get("visible_prop_ids", [])
+    anachronisms = _anachronism_sentence(bible)
     content = _clean_content(decision["content"])
     if not content:
-        raise ValueError(f"beat content is empty after removing style wording")
-    return f"{LOCKED_FLOW_HEADER}{location_text}{mood_text} {subject}{forbidden_text} {content.rstrip('.')}."
+        raise ValueError("beat content is empty after removing style wording")
+    content_sentence = _ensure_period(content)
+
+    sentences: list[str] = []
+    if shot_type == "wide":
+        sentences += _location_sentences(location, visible_features, include_layout=True, include_features=True)
+        sentences.append("Seen from a distance, the whole figure and surroundings are visible.")
+        if mood_sentence:
+            sentences.append(mood_sentence)
+        sentences += _character_sentences(bible, character_ids)
+        sentences += _prop_sentences(bible, decision, prop_state)
+        sentences.append(content_sentence)
+        if anachronisms:
+            sentences.append(anachronisms)
+    elif shot_type == "glimpse_pov":
+        sentences += _location_sentences(location, visible_features, include_layout=bool(visible_features), include_features=True)
+        sentences.append("Seen close over one shoulder.")
+        sentences += _character_sentences(bible, character_ids)
+        sentences.append("The face stays upright with both dot eyes side by side and a small visible mouth.")
+        sentences += _prop_sentences(bible, decision, prop_state)
+        sentences.append(content_sentence)
+        if anachronisms:
+            sentences.append(anachronisms)
+    elif shot_type == "hand_closeup":
+        if visible_features:
+            sentences += _location_sentences(location, visible_features, include_layout=False, include_features=True)
+        sentences += _sleeve_sentences(bible, character_ids)
+        phrases = _prop_phrases(bible, decision)
+        for index, phrase in enumerate(phrases):
+            verb = "touches" if index == 0 else "also touches"
+            sentences.append(f"The mitten hand {verb} {_lower_first(phrase)}.")
+        sentences += _prop_state_sentences(decision, prop_state)
+        sentences.append(MITTEN_HAND_RULE)
+        sentences.append(content_sentence)
+    elif shot_type == "object_closeup":
+        sentences += _prop_sentences(bible, decision, prop_state)
+        subject = "It rests" if len(prop_ids) == 1 else "They rest"
+        sentences.append(f"{subject} large in the frame on a plain surface, with the {location['name'].strip()} softly blurred behind.")
+        if mood_sentence:
+            sentences.append(mood_sentence)
+        sentences.append(content_sentence)
+        sentences.append("No people, no hands.")
+    elif shot_type == "metaphor":
+        metaphor_mood = _mood_sentence(mood, metaphor=True)
+        if metaphor_mood:
+            sentences.append(metaphor_mood)
+        sentences.append("Glowing memory orbs, a thought bubble and soft emotion marks fill the darkness.")
+        sentences.append(content_sentence)
+        sentences.append("No real-world scene, no characters.")
+    else:  # environment
+        sentences += _location_sentences(location, visible_features, include_layout=True, include_features=True)
+        if mood_sentence:
+            sentences.append(mood_sentence)
+        sentences.append(content_sentence)
+        if anachronisms:
+            sentences.append(anachronisms)
+        sentences.append("No people.")
+    return LOCKED_FLOW_HEADER + " ".join(sentences)
 
 
 def _validate_shot_sequence(items: list[dict[str, Any]]) -> None:

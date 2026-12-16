@@ -263,12 +263,12 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     prompts = [item["prompt"] for item in saved["batches"][0]["prompts"]]
     assert prompts[0].startswith(LOCKED_FLOW_HEADER)
-    assert "Wide shot, character in the world" in prompts[0]
+    assert "Seen from a distance, the whole figure and surroundings are visible." in prompts[0]
     assert "distinctive red scarf" in prompts[0]
     assert prompts[1].startswith(LOCKED_FLOW_HEADER)
-    assert "Object close-up" in prompts[1]
+    assert "No people, no hands." in prompts[1]
     assert "red scarf" not in prompts[1]
-    assert "Show nothing else" in prompts[1]
+    assert "mitten" not in prompts[1].lower()
 
 
 def test_second_batch_receives_exactly_last_three_accepted_beats(tmp_path):
@@ -391,10 +391,10 @@ def test_object_only_and_object_focused_action_have_distinct_valid_contracts(tmp
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False, "flow_validation_retries": 0})
     prompts = [item["prompt"] for item in result["batches"][0]["prompts"]]
     assert prompts[0].startswith(LOCKED_FLOW_HEADER)
-    assert "Object close-up" in prompts[0] and "Show only these visible objects" in prompts[0]
-    assert "White mitten hands only" in prompts[0]
-    assert "Wide shot, character in the world" in prompts[1]
-    assert "Object close-up" not in prompts[1]
+    assert "small old brass key" in prompts[0] and "No people, no hands." in prompts[0]
+    assert "mitten" not in prompts[0].lower()
+    assert "distinctive scarf" in prompts[1]
+    assert "No people, no hands." not in prompts[1]
 
 
 def test_object_shot_with_character_and_prop_is_rejected(tmp_path):
@@ -451,8 +451,8 @@ def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
     assert "hesitates" in prompts[1]
     assert "both hands" in prompts[2]
     assert "old key" in prompts[3]
-    assert "Wide shot" not in prompts[3]
-    assert "Object close-up" in prompts[3]
+    assert "Seen from a distance" not in prompts[3]
+    assert "No people, no hands." in prompts[3]
 
 
 def test_empty_environment_shot_has_no_implicit_entities(tmp_path):
@@ -466,8 +466,8 @@ def test_empty_environment_shot_has_no_implicit_entities(tmp_path):
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
     assert all("old key" not in item["prompt"].lower() for item in result["batches"][0]["prompts"])
     prompts = [item["prompt"] for item in result["batches"][0]["prompts"]]
-    assert "Environment shot:" in prompts[0] and "Environment shot:" in prompts[2]
-    assert "Metaphor shot:" in prompts[1] and "Metaphor shot:" in prompts[3]
+    assert "No people." in prompts[0] and "No people." in prompts[2]
+    assert "No real-world scene, no characters." in prompts[1] and "No real-world scene, no characters." in prompts[3]
     assert all("traveller" not in prompt.lower() for prompt in prompts)
 
 
@@ -741,7 +741,7 @@ def test_twenty_beat_draft_has_19_composed_and_one_needs_review_in_order(tmp_pat
             continue
         entry = entries[number]  # entries[0] is the draft header
         assert LOCKED_FLOW_HEADER in entry
-        assert "Location: room." in entry
+        assert "At a room." in entry
         assert "A round-headed explorer" in entry
         assert f"observes quiet moment {number} in the room" in entry
 

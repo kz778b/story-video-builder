@@ -87,11 +87,11 @@ def test_character_prompt_stickman_environment_and_object_prompts_not():
 
     for prompt in (char_prompt, obj_prompt, env_prompt):
         assert prompt.startswith(LOCKED_FLOW_HEADER)
-    assert "Wide shot, character in the world" in char_prompt
+    assert "Seen from a distance" in char_prompt
     assert "round-headed explorer" in char_prompt
-    assert "Object close-up" in obj_prompt and "brass key" in obj_prompt
-    assert "White mitten hands only" in obj_prompt
-    assert "Environment shot:" in env_prompt
+    assert "No people, no hands." in obj_prompt and "brass key" in obj_prompt
+    assert "mitten" not in obj_prompt.lower()
+    assert "No people." in env_prompt and "At a room" in env_prompt
     # No character details leak into the non-character prompts.
     assert "round-headed explorer" not in obj_prompt
     assert "round-headed explorer" not in env_prompt
