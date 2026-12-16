@@ -21,12 +21,14 @@ from .story_bible import get_visual_bible_for_job, save_visual_bible_for_job
 from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
-from .settings import settings
+from .settings import settings, ideas_path
+from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 store = JobStore()
+idea_store = IdeaStore(ideas_path())
 pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
 _ACTIVE_JOBS: set[str] = set()
@@ -421,6 +423,44 @@ def _run_live_flow(job_id: str) -> None:
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(ROOT / "static" / "index.html")
+
+
+@app.get("/ideas", include_in_schema=False)
+def ideas_page() -> FileResponse:
+    return FileResponse(ROOT / "static" / "ideas.html")
+
+
+@app.get("/api/ideas")
+def list_idea_batches() -> dict[str, Any]:
+    return {"batches": idea_store.list_batches()}
+
+
+@app.post("/api/ideas", status_code=201)
+def generate_ideas(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "အချက်အလက်ပုံစံ မမှန်ကန်ပါ။")
+    hint = payload.get("hint", "")
+    count = payload.get("count", 10)
+    if not isinstance(hint, str) or len(hint) > 500:
+        raise HTTPException(422, "အကြံပြုချက်သည် စာသား ၅၀၀ လုံးထက် မပိုရပါ။")
+    if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 30:
+        raise HTTPException(422, "အကြံအရေအတွက်သည် ၁ မှ ၃၀ အတွင်း ဖြစ်ရပါမည်။")
+    try:
+        return IdeaEngine(idea_store, settings()).generate(hint, count)
+    except IdeaGenerationError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, "အကြံများ ထုတ်ပေး၍ မရပါ။ ထပ်ကြိုးစားပါ။") from exc
+
+
+@app.post("/api/ideas/{idea_id}/choose")
+def choose_idea(idea_id: str) -> dict[str, Any]:
+    try:
+        batch, idea = idea_store.choose(idea_id)
+        return {"chosen": idea, "batch_id": batch["id"]}
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "ရွေးချယ်ထားသော အကြံ မတွေ့ပါ။") from exc
+
 
 @app.get("/api/health")
 def health() -> dict[str, str]:

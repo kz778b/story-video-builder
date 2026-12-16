@@ -30,3 +30,9 @@ def jobs_path() -> Path:
     path = ROOT / settings().get("paths", {}).get("jobs", "jobs")
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def ideas_path() -> Path:
+    path = ROOT / settings().get("paths", {}).get("ideas", "ideas")
+    path.mkdir(parents=True, exist_ok=True)
+    return path

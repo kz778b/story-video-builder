@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="my">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ideas · Story Video Builder</title><link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="ideas-page">
+  <main class="ideas-shell">
+    <nav><a href="/">← ဇာတ်လမ်းအလုပ်ခန်း</a></nav>
+    <header class="ideas-hero"><p class="eyebrow">IDEA ROOM</p><h1>ဗီဒီယို အကြံများ</h1><p>မြန်မာပရိသတ်အတွက် စူးစမ်းချင်စရာ ဇာတ်လမ်းအကြံများ ထုတ်ကြည့်ပါ။</p></header>
+    <section class="ideas-control">
+      <label for="idea-hint">စိတ်ကူး သို့မဟုတ် အကြောင်းအရာ (မဖြည့်လည်းရ)</label>
+      <input id="idea-hint" maxlength="500" placeholder="ဥပမာ — လူတွေရဲ့ အလေ့အကျင့်၊ ရှေးဟောင်းမြို့">
+      <div class="ideas-actions"><button id="generate-ideas" type="button">Idea ထုတ်ပေး</button><span id="ideas-message" role="status"></span></div>
+    </section>
+    <section><div class="ideas-heading"><h2>အရင်ထုတ်ထားသော အကြံများ</h2><button id="ideas-refresh" class="secondary" type="button">ပြန်ဖတ်ရန်</button></div><div id="ideas-list"></div></section>
+  </main>
+  <script src="/static/ideas.js"></script>
+</body>
+</html>

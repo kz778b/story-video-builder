@@ -27,6 +27,7 @@ research:
   notes_per_minute: 5
 paths:
   jobs: jobs
+  ideas: ideas
 cost_per_million_input_tokens: 0.30
 cost_per_million_output_tokens: 2.50
 scenes:
