@@ -23,7 +23,7 @@ from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
 from .settings import settings, ideas_path, model_usage_path
 from .quota import DailyModelCounter
-from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, SourcePackEngine, SourcePackError, SourcePackStore
+from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, ScriptWriter, ScriptWriterError, SourcePackEngine, SourcePackError, SourcePackStore
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
@@ -504,6 +504,72 @@ def select_source_pack_ingredients(idea_id: str, payload: dict[str, Any]) -> dic
         return SourcePackEngine(idea_store, source_pack_store, settings()).select(idea_id, selected_ids, selected_texts)
     except FileNotFoundError as exc:
         raise HTTPException(404, "Source pack မရှိသေးပါ။") from exc
+
+
+@app.post("/api/ideas/{idea_id}/script", status_code=201)
+def generate_idea_script(idea_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return ScriptWriter(idea_store, settings()).generate(idea_id, payload.get("length", "normal") if isinstance(payload, dict) else "normal")
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "ရွေးထားသော အကြံ မတွေ့ပါ။") from exc
+    except ScriptWriterError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, "Script ရေး၍ မရပါ။ ထပ်ကြိုးစားပါ။") from exc
+
+
+@app.get("/api/ideas/{idea_id}/script")
+def get_idea_script(idea_id: str) -> dict[str, Any]:
+    try:
+        return ScriptWriter(idea_store, settings()).current(idea_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Script မရှိသေးပါ။") from exc
+    except ScriptWriterError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.put("/api/ideas/{idea_id}/script")
+def save_idea_script(idea_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        raise HTTPException(422, "Script စာသား လိုအပ်ပါသည်။")
+    try:
+        return ScriptWriter(idea_store, settings()).save_edit(idea_id, payload["text"])
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Script မရှိသေးပါ။") from exc
+    except ScriptWriterError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/ideas/{idea_id}/script/restore")
+def restore_idea_script(idea_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return ScriptWriter(idea_store, settings()).restore(idea_id, payload.get("version_id", ""))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Script version မတွေ့ပါ။") from exc
+
+
+@app.get("/api/ideas/{idea_id}/script.txt")
+def download_idea_script(idea_id: str):
+    try:
+        current = ScriptWriter(idea_store, settings()).current(idea_id)["current"]
+    except (FileNotFoundError, ScriptWriterError) as exc:
+        raise HTTPException(404, "Script မရှိသေးပါ။") from exc
+    path = ideas_path() / "scripts" / f"{idea_id}.txt"
+    path.write_text(current["text"], encoding="utf-8")
+    return FileResponse(path, media_type="text/plain; charset=utf-8", filename=f"script-{idea_id}.txt", content_disposition_type="attachment")
+
+
+@app.post("/api/ideas/{idea_id}/script/send-to-job", status_code=202)
+def send_idea_script_to_job(idea_id: str) -> dict[str, Any]:
+    try:
+        current = ScriptWriter(idea_store, settings()).current(idea_id)["current"]
+        idea = idea_store.find_idea(idea_id)[1]
+        state = store.create({"script": current["text"], "genres": [], "duration_minutes": None, "topic": idea.get("title_my")}, origin="live" if not settings().get("stub_mode", True) else "stub")
+        ScriptWriter(idea_store, settings())._save({**ScriptWriter(idea_store, settings()).get(idea_id), "sent_job_id": state["id"]})
+        WORKERS.submit(run_job, state["id"])
+        return {"job_id": state["id"], "script": current["text"]}
+    except (FileNotFoundError, ScriptWriterError) as exc:
+        raise HTTPException(404, "ပို့ရန် Script မရှိသေးပါ။") from exc
 
 
 @app.get("/api/health")

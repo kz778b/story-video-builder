@@ -158,6 +158,9 @@ textarea, input { border-radius: 12px; }
 .idea-card dd { color: #536078; line-height: 1.65; margin: 2px 0 0; }
 .idea-card button { background: #d97706; }
 .source-pack { margin-top: 14px; padding-top: 12px; border-top: 1px solid #eadfca; }
+.script-writer { margin-top: 14px; padding-top: 12px; border-top: 1px solid #eadfca; }
+.script-writer select { margin-top: 6px; }
+.script-writer textarea { min-height: 360px; margin-top: 10px; }
 .source-pack details { margin: 8px 0; color: #536078; font-size: 12px; }
 .ingredient { display: flex; grid-template-columns: auto 1fr; gap: 8px; align-items: flex-start; margin: 9px 0; color: #536078; font-size: 13px; line-height: 1.55; }
 .ingredient input { width: auto; margin-top: 4px; }

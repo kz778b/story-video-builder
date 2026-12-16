@@ -11,11 +11,15 @@ async function api(url, options = {}) {
 function esc(value) { const node = document.createElement('div'); node.textContent = value ?? ''; return node.innerHTML; }
 function card(idea) {
   const chosen = idea.chosen === true;
-  return `<article class="idea-card ${chosen ? 'idea-chosen' : ''}"><h3>${esc(idea.title_my)}</h3><dl><dt>အစပြုမြင်ကွင်း</dt><dd>${esc(idea.hook_my)}</dd><dt>အကြောင်းအရာ</dt><dd>${esc(idea.angle_my)}</dd><dt>စူးစမ်းချင်စရာ</dt><dd>${esc(idea.why_it_works_my)}</dd><dt>ပုံဖော်နိုင်မည့်နေရာ</dt><dd>${esc(idea.setting_my)}</dd></dl><button type="button" data-choose="${esc(idea.id)}" ${chosen ? 'disabled' : ''}>${chosen ? 'ရွေးထားပြီးပါပြီ' : 'ဒါကို ရွေးမယ်'}</button>${chosen ? `<button type="button" class="secondary" data-pack="${esc(idea.id)}">Source pack ထုတ်ပေး</button>` : ''}<div data-pack-area></div></article>`;
+  return `<article class="idea-card ${chosen ? 'idea-chosen' : ''}"><h3>${esc(idea.title_my)}</h3><dl><dt>အစပြုမြင်ကွင်း</dt><dd>${esc(idea.hook_my)}</dd><dt>အကြောင်းအရာ</dt><dd>${esc(idea.angle_my)}</dd><dt>စူးစမ်းချင်စရာ</dt><dd>${esc(idea.why_it_works_my)}</dd><dt>ပုံဖော်နိုင်မည့်နေရာ</dt><dd>${esc(idea.setting_my)}</dd></dl><button type="button" data-choose="${esc(idea.id)}" ${chosen ? 'disabled' : ''}>${chosen ? 'ရွေးထားပြီးပါပြီ' : 'ဒါကို ရွေးမယ်'}</button>${chosen ? `<button type="button" class="secondary" data-script="${esc(idea.id)}">Script ရေးပေး</button><button type="button" class="secondary" data-pack="${esc(idea.id)}">Source pack ထုတ်ပေး</button>` : ''}<div data-script-area></div><div data-pack-area></div></article>`;
 }
 function renderPack(area, pack) {
   const ingredients = Array.isArray(pack.ingredients) ? pack.ingredients : [];
   area.innerHTML = `<div class="source-pack"><p><strong>ရွေးထားသည်: <span data-selected-count>${ingredients.filter(item => item.selected).length}</span> / ${ingredients.length}</strong></p><p class="message">${pack.metadata?.model_only ? 'ရင်းမြစ်များ မရသဖြင့် idea ကိုအခြေခံပြီး model-only ထုတ်ထားသည်။' : `ပါဝင်လာသောရင်းမြစ်: ${esc((pack.metadata?.sources_contributed || []).join(', ') || 'မရှိပါ')}`}</p><details><summary>ရှာဖွေခဲ့သော မေးခွန်းများ</summary><p>${(pack.queries || []).map(esc).join('<br>')}</p></details>${ingredients.map((item, index) => `<label class="ingredient"><input type="checkbox" data-ingredient="${index}" ${item.selected ? 'checked' : ''}><span><strong>${esc(item.kind)}</strong> — ${esc(item.text_my)}<small><a target="_blank" rel="noopener" href="${esc(item.source_url)}">${esc(item.source_title)}</a></small></span></label>`).join('')}<button type="button" class="secondary" data-save-pack>ရွေးချယ်မှု သိမ်းမယ်</button><span class="message" data-pack-message></span></div>`;
+}
+function renderScript(area, data, ideaId) {
+  const current = data.current || {};
+  area.innerHTML = `<div class="script-writer"><label>အရှည်ရွေးပါ<select data-script-length><option value="short">တို — ၆,၀၀၀ လုံးခန့်</option><option value="normal" selected>ပုံမှန် — ၁၁,၀၀၀ လုံးခန့်</option><option value="long">ရှည် — ၁၄,၀၀၀ လုံးခန့်</option></select></label><textarea data-script-text>${esc(current.text || '')}</textarea><p class="message">စာလုံးရေ: ${current.char_count || 0} · ဝါကျရေ: ${current.sentence_count || 0}</p><div class="button-row"><button type="button" data-save-script>သိမ်းမယ်</button><button type="button" class="secondary" data-regenerate-script>ပြန်ရေးပေး</button><button type="button" class="secondary" data-send-script>Job အသစ်အဖြစ် ပို့မယ်</button><a class="link" href="/api/ideas/${encodeURIComponent(ideaId)}/script.txt">Download .txt</a></div><p data-script-message class="message"></p><details><summary>အရင် version များ</summary>${(data.versions || []).map(version => `<button type="button" class="secondary" data-restore-version="${esc(version.id)}">${esc(version.created_at)} · ${version.char_count} လုံး</button>`).join(' ')}</details></div>`;
 }
 function render(data) {
   const batches = Array.isArray(data.batches) ? data.batches : [];
@@ -36,9 +40,40 @@ listEl.addEventListener('click', async event => {
   const choose = event.target.closest('[data-choose]');
   const packButton = event.target.closest('[data-pack]');
   const saveButton = event.target.closest('[data-save-pack]');
+  const scriptButton = event.target.closest('[data-script]');
+  const restoreButton = event.target.closest('[data-restore-version]');
+  const saveScript = event.target.closest('[data-save-script]');
+  const regenerateScript = event.target.closest('[data-regenerate-script]');
+  const sendScript = event.target.closest('[data-send-script]');
   let activePackButton = null;
+  let activeScriptButton = null;
   try {
     if (choose) { choose.disabled = true; await api(`/api/ideas/${encodeURIComponent(choose.dataset.choose)}/choose`, {method: 'POST'}); messageEl.textContent = 'ဒီအကြံကို ရွေးထားပါပြီ။'; await refresh(); await refreshUsage(); return; }
+    if (scriptButton) {
+      activeScriptButton = scriptButton;
+      const area = scriptButton.closest('.idea-card').querySelector('[data-script-area]');
+      scriptButton.disabled = true; scriptButton.textContent = 'ရေးနေသည်… ခဏစောင့်ပါ';
+      renderScript(area, await api(`/api/ideas/${encodeURIComponent(scriptButton.dataset.script)}/script`, {method: 'POST', body: JSON.stringify({length: 'normal'})}), scriptButton.dataset.script);
+      scriptButton.textContent = 'Script ပြန်ရေးပေး'; scriptButton.disabled = false; return;
+    }
+    if (restoreButton) {
+      const card = restoreButton.closest('.idea-card');
+      const ideaId = card.querySelector('[data-script]').dataset.script;
+      renderScript(card.querySelector('[data-script-area]'), await api(`/api/ideas/${encodeURIComponent(ideaId)}/script/restore`, {method: 'POST', body: JSON.stringify({version_id: restoreButton.dataset.restoreVersion})}), ideaId); return;
+    }
+    if (saveScript) {
+      const card = saveScript.closest('.idea-card'); const ideaId = card.querySelector('[data-script]').dataset.script;
+      renderScript(card.querySelector('[data-script-area]'), await api(`/api/ideas/${encodeURIComponent(ideaId)}/script`, {method: 'PUT', body: JSON.stringify({text: card.querySelector('[data-script-text]').value})}), ideaId); return;
+    }
+    if (regenerateScript) {
+      if (!confirm('Quality model quota သုံးပြီး Script ပြန်ရေးမလား?')) return;
+      const card = regenerateScript.closest('.idea-card'); const ideaId = card.querySelector('[data-script]').dataset.script;
+      renderScript(card.querySelector('[data-script-area]'), await api(`/api/ideas/${encodeURIComponent(ideaId)}/script`, {method: 'POST', body: JSON.stringify({length: card.querySelector('[data-script-length]').value})}), ideaId); return;
+    }
+    if (sendScript) {
+      const card = sendScript.closest('.idea-card'); const ideaId = card.querySelector('[data-script]').dataset.script;
+      const sent = await api(`/api/ideas/${encodeURIComponent(ideaId)}/script/send-to-job`, {method: 'POST'}); messageEl.textContent = `Job အသစ် ဖန်တီးပြီးပါပြီ: ${sent.job_id}`; return;
+    }
     if (packButton) {
       activePackButton = packButton;
       packButton.disabled = true; packButton.textContent = 'ထုတ်နေသည်…';
@@ -56,7 +91,7 @@ listEl.addEventListener('click', async event => {
       await api(`/api/ideas/${encodeURIComponent(ideaId)}/source-pack/selection`, {method: 'POST', body: JSON.stringify({selected_ids})});
       area.querySelector('[data-pack-message]').textContent = 'ရွေးချယ်မှု သိမ်းပြီးပါပြီ။';
     }
-  } catch (error) { messageEl.textContent = `${error.message || 'Source pack ထုတ်၍ မရပါ။'} ထပ်ကြိုးစားပါ။`; if (activePackButton) { activePackButton.disabled = false; activePackButton.textContent = 'Source pack ထပ်ထုတ်'; } }
+  } catch (error) { messageEl.textContent = `${error.message || 'လုပ်ဆောင်၍ မရပါ။'} ထပ်ကြိုးစားပါ။`; if (activePackButton) { activePackButton.disabled = false; activePackButton.textContent = 'Source pack ထပ်ထုတ်'; } if (activeScriptButton) { activeScriptButton.disabled = false; activeScriptButton.textContent = 'Script ထပ်ရေးပေး'; } }
 });
 refresh();
 refreshUsage();
