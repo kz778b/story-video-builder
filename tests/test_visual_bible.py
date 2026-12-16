@@ -25,14 +25,8 @@ from app.story_bible import (
 from test_flow_prompts import FakeAdapter, make_job
 
 EXPECTED_HEADER = (
-    "Clean digital storybook illustration with smooth shading and crisp edges, no visible brush "
-    "strokes, no watercolor texture, no paper texture, no hatching, no sketch lines, 16:9: "
-    "simple stickman characters with very large white round heads, dot eyes, expressive mouths, "
-    "thin black stick arms and legs and small torsos wearing detailed era-accurate costumes, "
-    "inside a richly detailed world with detailed architecture, landscape and dramatic sky. "
-    "Saturated earthy gold, green and blue colours, warm cinematic light, clean black outlines. "
-    "One clear focal action, clear space at the top for subtitles. "
-    "No text, no letters, no numbers, no watermark. Scene: "
+    "Clean digital storybook illustration, smooth shading, crisp edges, no brush strokes, "
+    "no watercolor texture, 16:9. No text, no letters, no numbers, no watermark. Scene: "
 )
 
 
@@ -83,7 +77,7 @@ def test_finalize_assembles_locked_header_and_visual_bible_injections():
     assert "red door on the left, tea shop on the right" in scene_text  # layout woven into prose
     assert "late afternoon gold" in scene_text.lower() and "light fills the scene" in scene_text
     assert "young adult" in scene_text and "red scarf" in scene_text  # age/marker in words, no labels
-    assert "red scarf and straw hat" in prompt  # costume as visual features
+    assert "straw hat" not in scene_text  # slim short form: accessory colour kept, hat detail dropped
     assert "No smartphones, no modern LED billboards." in scene_text
     assert "At an old street, red door on the left" in scene_text
 
@@ -125,11 +119,10 @@ def test_no_label_style_injections_and_no_repeated_boilerplate():
         scene_text = prompt[len(LOCKED_FLOW_HEADER):]
         for label in BANNED_LABELS:
             assert label not in scene_text, f"{label!r} leaked into {decision['shot_type']} prompt"
-        assert HEADER_BOILERPLATE not in scene_text  # generic stickman text lives only in the header
-        assert prompt.count(HEADER_BOILERPLATE) == 1
+        assert HEADER_BOILERPLATE not in prompt  # old long header boilerplate is gone entirely (Task 004)
     # Face rule appears only where the face is large (glimpse_pov).
     glimpse_scene = _finalize_prompt(decisions[1], bible, {})[len(LOCKED_FLOW_HEADER):]
-    assert "dot eyes side by side" in glimpse_scene and "small visible mouth" in glimpse_scene
+    assert "dot eyes side by side" in glimpse_scene and "small mouth" in glimpse_scene
     wide_scene = _finalize_prompt(decisions[0], bible, {})[len(LOCKED_FLOW_HEADER):]
     assert "dot eyes side by side" not in wide_scene
 
@@ -152,7 +145,7 @@ def test_mitten_rule_only_in_close_ups():
                                           visible_prop_ids=["key"], content="A hand lifts the key from the dust."), beat, bible)
     hand_prompt = _finalize_prompt(hand, bible, {})
     hand_scene = hand_prompt[len(LOCKED_FLOW_HEADER):]
-    assert "White mitten hands only: plain white rounded mitten shapes" in hand_prompt  # exact Task 001 rule
+    assert "White mitten hand on a thin black stick arm; no skin tone, no realistic hands." in hand_prompt  # short Task 004 clause
     assert "costume sleeve" in hand_scene  # garment-only sleeve (no upper garment in this costume)
     assert "straw hat" not in hand_scene and "red scarf and straw hat" not in hand_scene  # no full character dump
     assert "dot eyes" not in hand_scene  # no face text in a hand shot
@@ -160,11 +153,11 @@ def test_mitten_rule_only_in_close_ups():
     obj = _validate_visibility(_decision("object_closeup", visible_prop_ids=["key"], content="The key rests alone on the ground."), beat, bible)
     obj_prompt = _finalize_prompt(obj, bible, {})
     obj_scene = obj_prompt[len(LOCKED_FLOW_HEADER):]
-    assert "mitten" not in obj_scene.lower() and "White mitten hands only" not in obj_prompt
+    assert "mitten" not in obj_scene.lower() and "no realistic hands" not in obj_prompt
     assert "No people, no hands." in obj_scene
     assert "brass key" in obj_prompt and "traveller" not in obj_scene.lower()
     wide = _validate_visibility(_decision("wide", visible_character_ids=["traveller"]), beat, bible)
-    assert "White mitten hands only" not in _finalize_prompt(wide, bible, {})
+    assert "no realistic hands" not in _finalize_prompt(wide, bible, {})
 
 
 def test_shot_grammar_rejections():

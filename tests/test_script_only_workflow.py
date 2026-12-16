@@ -108,7 +108,7 @@ def _h3_folder(tmp_path: Path, genres):
     bible = {
         "story_summary": "A visual story.",
         "style": {"id": "A1", "selection_reason_my": "ရှင်းလင်းစွာ မြင်နိုင်ရန် ရွေးထားသည်။", "palette": "black and white", "lighting": "clear light", "background": "sparse backgrounds"},
-        "characters": [{"id": "char-001", "appearance_en": "A round-headed explorer.", "script_facts": "An explorer appears.", "design_choices": "A hat stabilizes the silhouette."}],
+        "characters": [{"id": "char-001", "appearance_en": "A round-headed explorer in a green jacket.", "script_facts": "An explorer appears.", "design_choices": "A hat stabilizes the silhouette."}],
         "locations": [{"id": "loc-room", "name": "room", "features_en": [], "script_facts": "The story uses a room.", "design_choices": "No extra furnishings were invented."}],
         "scenes": [{"id": "scene-001", "order": 1, "location": "room", "location_id": "loc-room", "character_ids": ["char-001"], "visual_event": "The explorer observes the room."}],
         "props": [],

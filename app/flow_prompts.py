@@ -20,22 +20,31 @@ from .jobs import read_json, write_json
 from .llm import LLM
 from .story_bible import LOCKED_FLOW_HEADER
 from .story_bible import PROMPT_VERSION as STORY_BIBLE_PROMPT_VERSION
-from .story_bible import STYLE_ID, STYLE_VERSION, canonical_style_block, get_visual_bible_for_job
+from .story_bible import COSTUME_COLOUR_WORDS, STYLE_ID, STYLE_VERSION, canonical_style_block, get_visual_bible_for_job
 from .story_bible import require_visual_bible_approved
 from .story_bible import _validate as validate_story_bible
 from .settings import settings
 
-PROMPT_VERSION = "h3-flow-prompts-v7"
+PROMPT_VERSION = "h3-flow-prompts-v8"
 
 # Locked shot grammar (owner-approved 2026-12-15). Legacy decision values
 # from older artifacts map onto the new types instead of failing.
 SHOT_TYPES = frozenset({"wide", "glimpse_pov", "object_closeup", "hand_closeup", "environment", "metaphor"})
 LEGACY_SHOT_TYPES = {"character": "wide", "object": "object_closeup"}
 MAX_PROPS_PER_SHOT = 3
-MITTEN_HAND_RULE = (
-    "White mitten hands only: plain white rounded mitten shapes with three short stubby "
-    "finger bumps, the same flat white as the head, on thin black stick arms. "
-    "No skin tone, no realistic human hands, no fingernails, no detailed fingers."
+MITTEN_HAND_RULE = "White mitten hand on a thin black stick arm; no skin tone, no realistic hands."
+
+# Pre-Task-004 long header, stripped from Gemini content if it echoes the
+# old wording back (backwards-safe impostor cleanup).
+_LEGACY_LOCKED_HEADER = (
+    "Clean digital storybook illustration with smooth shading and crisp edges, no visible brush "
+    "strokes, no watercolor texture, no paper texture, no hatching, no sketch lines, 16:9: "
+    "simple stickman characters with very large white round heads, dot eyes, expressive mouths, "
+    "thin black stick arms and legs and small torsos wearing detailed era-accurate costumes, "
+    "inside a richly detailed world with detailed architecture, landscape and dramatic sky. "
+    "Saturated earthy gold, green and blue colours, warm cinematic light, clean black outlines. "
+    "One clear focal action, clear space at the top for subtitles. "
+    "No text, no letters, no numbers, no watermark. Scene: "
 )
 BATCH_SIZE = 20
 OUTPUT_NAME = "flow_prompts.json"
@@ -168,6 +177,10 @@ _GENERIC_ENTITY_TERMS = frozenset({
     # beat's content does not mean the entity is depicted.
     "memory", "light", "golden", "glow", "glowing", "young", "man", "woman",
     "viewer", "scene", "world", "protagonist", "someone", "anyone",
+    # Mood/atmosphere adjectives describe tone, never identity (Task 004
+    # beat-5 root cause: "peaceful" in a sleeping character's appearance
+    # flagged a character-free metaphor beat).
+    "peaceful", "calm", "gentle", "gently", "soft", "warm", "deep", "quiet", "serene", "still",
 })
 
 
@@ -404,6 +417,9 @@ def _clean_content(content: str) -> str:
     if text.startswith(LOCKED_FLOW_HEADER.strip()):
         text = text[len(LOCKED_FLOW_HEADER.strip()):].strip()
     text = text.replace(LOCKED_FLOW_HEADER.strip(), " ")
+    if text.startswith(_LEGACY_LOCKED_HEADER.strip()):
+        text = text[len(_LEGACY_LOCKED_HEADER.strip()):].strip()
+    text = text.replace(_LEGACY_LOCKED_HEADER.strip(), " ")
     while text.lower().startswith("scene:"):
         text = text[len("scene:"):].strip()
     lowered = text.lower()
@@ -428,27 +444,87 @@ def _lower_first(text: str) -> str:
 
 
 _AGE_STAGE_PHRASES = {
-    "child": "a child", "young adult": "a young adult", "adult": "an adult", "elderly": "elderly",
+    "child": "A child stickman", "young adult": "A young adult stickman",
+    "adult": "An adult stickman", "elderly": "An elderly stickman",
 }
+
+_GARMENT_WORDS = frozenset({
+    "shirt", "blouse", "jacket", "coat", "sweater", "jumper", "uniform", "tunic", "robe",
+    "vest", "dress", "gown", "pajamas", "pajama", "pyjamas", "sleepwear", "kurta",
+    "suit", "blazer", "cardigan", "hoodie", "trousers", "pants", "skirt", "sari", "kimono",
+    "overalls", "apron", "frock", "nightgown",
+})
+_FABRIC_WORDS = frozenset({"cotton", "silk", "linen", "woollen", "woolen", "velvet", "satin"})
+
+
+def _costume_phrase(character: dict[str, Any]) -> tuple[str, bool]:
+    """Exact colour+garment phrase from the Visual Bible costume text
+    (appearance_en, then identifying_marker), e.g. 'navy blue pajama shirt'
+    from 'navy blue cotton pajama shirt'. Returns (phrase, found_garment).
+    Fabric words are dropped to keep the phrase short; colours and garment
+    nouns are carried verbatim so close-ups never guess a colour."""
+    for source in (character.get("appearance_en", ""), character.get("identifying_marker", "")):
+        tokens = re.findall(r"[a-z]+", str(source).lower())
+        for index, token in enumerate(tokens):
+            if token not in _GARMENT_WORDS:
+                continue
+            start = index
+            while start > 0 and tokens[start - 1] in COSTUME_COLOUR_WORDS | _FABRIC_WORDS | _GARMENT_WORDS:
+                start -= 1
+            end = index
+            while end + 1 < len(tokens) and tokens[end + 1] in _GARMENT_WORDS | _FABRIC_WORDS:
+                end += 1
+            phrase = " ".join(t for t in tokens[start:end + 1] if t not in _FABRIC_WORDS)
+            if phrase:
+                return phrase, True
+    return "", False
+
+
+def _accessory_phrase(character: dict[str, Any]) -> str:
+    """Fallback costume cue when no garment noun exists: a coloured
+    accessory in the appearance text, e.g. 'red scarf'."""
+    tokens = re.findall(r"[a-z]+", str(character.get("appearance_en", "")).lower())
+    stop = {"and", "with", "on", "in", "at", "the", "a", "an", "of"}
+    for index, token in enumerate(tokens):
+        if token in COSTUME_COLOUR_WORDS:
+            phrase = [token]
+            for following in tokens[index + 1:index + 3]:
+                if following in stop or following in COSTUME_COLOUR_WORDS:
+                    break
+                phrase.append(following)
+            if len(phrase) > 1:
+                return " ".join(phrase)
+    return ""
 
 
 def _character_sentences(bible: dict[str, Any], character_ids: list[str]) -> list[str]:
-    """Only what is specific to each character, in prose. The generic
-    stickman description already lives in the locked header, so it is
-    never repeated here."""
+    """Short stickman form with the exact costume (Task 004 slimming): the
+    full appearance prose is no longer injected into every prompt."""
     characters = {item["id"]: item for item in bible["characters"]}
     sentences = []
     for identifier in character_ids:
         character = characters[identifier]
-        appearance = character["appearance_en"].strip().rstrip(" .")
-        sentences.append(_sentence(appearance))
         age_stage = (character.get("age_stage") or "").strip().lower()
-        if age_stage and age_stage not in appearance.lower():
-            phrase = _AGE_STAGE_PHRASES.get(age_stage, age_stage)
-            sentences.append(f"They are {phrase}.")
+        prefix = _AGE_STAGE_PHRASES.get(age_stage, "A stickman" if not age_stage else f"A {age_stage} stickman")
+        costume, has_garment = _costume_phrase(character)
         marker = (character.get("identifying_marker") or "").strip().rstrip(" .")
-        if marker and marker.lower() not in appearance.lower():
-            sentences.append(f"A {marker} distinguishes them.")
+        if has_garment:
+            torso = f"small torso in {costume}"
+            # Marker contributes only a coloured detail the costume phrase
+            # lacks (e.g. 'white trim'), never a restatement of the costume.
+            marker_tokens = re.findall(r"[a-z]+", marker.lower())
+            missing_colours = (COSTUME_COLOUR_WORDS & set(marker_tokens)) - set(costume.split())
+            for index, token in enumerate(marker_tokens):
+                if token in missing_colours and index + 1 < len(marker_tokens) and marker_tokens[index + 1] not in COSTUME_COLOUR_WORDS:
+                    torso += f" with {token} {marker_tokens[index + 1]}"
+                    break
+        elif marker:
+            torso = f"small torso with {_lower_first(marker)}"
+        elif _accessory_phrase(character):
+            torso = f"small torso with {_accessory_phrase(character)}"
+        else:
+            torso = "small torso in a simple costume"
+        sentences.append(f"{prefix}: large white round head, dot eyes, thin black stick limbs, a {torso}.")
     return sentences
 
 
@@ -473,9 +549,29 @@ def _prop_sentences(bible: dict[str, Any], decision: dict[str, Any], prop_state:
     return [_sentence(phrase) for phrase in _prop_phrases(bible, decision)] + _prop_state_sentences(decision, prop_state)
 
 
-def _location_sentences(location: dict[str, Any], features: list[str], *, include_layout: bool, include_features: bool) -> list[str]:
+def _short_mood(mood: str) -> str:
+    """Palette mood trimmed to a short hint (Task 004 slimming): stop at a
+    conjunction/preposition after a few words, hard cap 6 words."""
+    words = mood.strip().rstrip(" .").split()
+    kept = []
+    for word in words:
+        if len(kept) >= 3 and word.strip(",;").lower() in {"with", "and", "under", "over", "while", "inside"}:
+            break
+        kept.append(word)
+        if len(kept) >= 6:
+            break
+    return " ".join(kept).rstrip(",;")
+
+
+def _location_sentences(location: dict[str, Any], features: list[str], *, include_layout: bool, include_features: bool, content: str = "") -> list[str]:
     name = location["name"].strip()
     layout = (location.get("layout") or "").strip().rstrip(" .")
+    if include_layout and len(layout.split()) > 16:
+        # Long multi-clause layouts bury the subject; keep the first clause
+        # as the setting hint (exact layout matching is owner-accepted).
+        layout = layout.split(";")[0].strip()
+        if len(layout.split()) > 16:
+            layout = " ".join(layout.split()[:16]).rstrip(",;:")
     article = "An" if name[:1].lower() in "aeiou" else "A"
     opener = f"At {article.lower()} {name}"
     if include_layout and layout:
@@ -488,12 +584,15 @@ def _location_sentences(location: dict[str, Any], features: list[str], *, includ
             feature_tokens = {token for token in re.findall(r"[a-z]+", text.lower()) if len(token) > 3}
             if layout_tokens and feature_tokens and len(feature_tokens & layout_tokens) >= len(feature_tokens) / 2:
                 continue  # same fact already stated by the layout: keep it once
+            overlap = feature_tokens & _sig_tokens(content)
+            if content and feature_tokens and len(overlap) >= 3 and len(overlap) >= len(feature_tokens) * 0.34:
+                continue  # already said by the scene content: keep it once
             sentences.append(_sentence(text))
     return sentences
 
 
 def _mood_sentence(mood: str, *, metaphor: bool = False) -> str | None:
-    mood = mood.strip().rstrip(" .")
+    mood = _short_mood(mood)
     if not mood:
         return None
     capitalized = mood[:1].upper() + mood[1:]
@@ -519,24 +618,52 @@ _COLOR_WORDS = frozenset({
 _WRIST_MARKER_WORDS = ("bracelet", "watch", "bangle", "wristband")
 
 
-def _sleeve_sentences(bible: dict[str, Any], character_ids: list[str]) -> list[str]:
-    """Garment-only sleeve for a hand close-up: never the whole character,
-    never age, hair or face text."""
+_DEDUPE_STOPWORDS = frozenset({
+    "with", "and", "the", "touches", "touch", "reaching", "reaches", "small", "large",
+    "old", "new", "for", "its", "his", "her", "him", "she", "over", "into", "from", "upon",
+})
+
+
+def _sig_tokens(text: str) -> set[str]:
+    """Content-coverage tokens for dedupe: significant words, lightly
+    stemmed (trailing plural s) so 'orbs' matches 'orb'."""
+    tokens = set()
+    for token in re.findall(r"[a-z]+", text.lower()):
+        if len(token) >= 3 and token not in _DEDUPE_STOPWORDS:
+            tokens.add(token[:-1] if token.endswith("s") and len(token) > 4 else token)
+    return tokens
+
+
+def _prop_described(content: str, phrase: str, name: str) -> bool:
+    """True when the scene content already describes this prop's design
+    (several design tokens plus its name), so assembly must not inject a
+    second description of the same prop."""
+    overlap = _sig_tokens(content) & _sig_tokens(phrase)
+    if len(overlap) >= 4:
+        return True
+    return len(overlap) >= 3 and bool(overlap & _sig_tokens(name))
+
+
+def _sleeve_sentences(bible: dict[str, Any], character_ids: list[str], content: str = "") -> list[str]:
+    """Exact Visual Bible sleeve for a hand close-up (Task 004): colour +
+    garment carried verbatim (e.g. 'navy blue pajama shirt sleeve'), never
+    a guessed 'a shirt sleeve'. Skipped only when the content already
+    states that exact costume."""
     characters = {item["id"]: item for item in bible["characters"]}
     character = characters[character_ids[0]] if character_ids else {}
-    appearance = (character.get("appearance_en") or "").strip()
-    tokens = re.findall(r"[a-z]+", appearance.lower())
-    sleeve = "a costume sleeve"
-    for index, token in enumerate(tokens):
-        if token in _UPPER_GARMENTS:
-            color = tokens[index - 1] if index > 0 and tokens[index - 1] in _COLOR_WORDS else None
-            sleeve = f"a {color} {token} sleeve" if color else f"a {token} sleeve"
-            break
-    if "rolled" in tokens:
-        sleeve += " with rolled cuff"
-    sentences = [f"{_sentence(sleeve).capitalize()[:-1]} reaches into the frame."]
+    costume, has_garment = _costume_phrase(character) if character else ("", False)
+    sentences: list[str] = []
+    if has_garment and costume:
+        appearance = (character.get("appearance_en") or "").lower()
+        if not _sig_tokens(costume) <= _sig_tokens(content):
+            sleeve = f"A {costume} sleeve"
+            if "rolled" in re.findall(r"[a-z]+", appearance):
+                sleeve += " with rolled cuff"
+            sentences.append(f"{sleeve} reaches into the frame.")
+    else:
+        sentences.append("A costume sleeve reaches into the frame.")
     marker = (character.get("identifying_marker") or "").strip().rstrip(" .")
-    if marker and any(word in marker.lower() for word in _WRIST_MARKER_WORDS):
+    if character and marker and any(word in marker.lower() for word in _WRIST_MARKER_WORDS):
         sentences.append(f"A {marker} sits on the wrist.")
     return sentences
 
@@ -562,39 +689,63 @@ def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any], prop_state
         raise ValueError("beat content is empty after removing style wording")
     content_sentence = _ensure_period(content)
 
+    props_by_id = {item["id"]: item for item in bible["props"]}
+
+    def undescribed_props() -> list[str]:
+        """Prop design sentences not already described by the content."""
+        result = []
+        for identifier in decision["visible_prop_ids"]:
+            prop = props_by_id[identifier]
+            phrase = prop["appearance_en"].strip().rstrip(" .")
+            if _prop_described(content, phrase, prop.get("name", identifier)):
+                continue  # content already describes it: state it once
+            result.append(_sentence(phrase))
+        return result + _prop_state_sentences(decision, prop_state)
+
     sentences: list[str] = []
     if shot_type == "wide":
-        sentences += _location_sentences(location, visible_features, include_layout=True, include_features=True)
-        sentences.append("Seen from a distance, the whole figure and surroundings are visible.")
+        sentences += _character_sentences(bible, character_ids)
+        sentences += _location_sentences(location, visible_features, include_layout=True, include_features=True, content=content)
+        sentences += undescribed_props()
+        sentences.append(content_sentence)
         if mood_sentence:
             sentences.append(mood_sentence)
-        sentences += _character_sentences(bible, character_ids)
-        sentences += _prop_sentences(bible, decision, prop_state)
-        sentences.append(content_sentence)
         if anachronisms:
             sentences.append(anachronisms)
+        sentences.append("Clear space at the top for subtitles.")
     elif shot_type == "glimpse_pov":
-        sentences += _location_sentences(location, visible_features, include_layout=bool(visible_features), include_features=True)
-        sentences.append("Seen close over one shoulder.")
-        sentences += _character_sentences(bible, character_ids)
-        sentences.append("The face stays upright with both dot eyes side by side and a small visible mouth.")
-        sentences += _prop_sentences(bible, decision, prop_state)
+        glimpse_char = {item["id"]: item for item in bible["characters"]}[character_ids[0]] if character_ids else {}
+        costume, has_garment = _costume_phrase(glimpse_char) if glimpse_char else ("", False)
+        if has_garment:
+            torso = f"small torso in {costume}"
+        elif glimpse_char.get("identifying_marker"):
+            torso = f"small torso with {_lower_first(glimpse_char['identifying_marker'].strip().rstrip(' .'))}"
+        else:
+            torso = "small torso"
+        sentences.append(f"Over one shoulder, a large white round head with dot eyes side by side and a small mouth; thin black stick limbs and a {torso}.")
+        sentences += _location_sentences(location, visible_features, include_layout=False, include_features=True, content=content)
+        sentences += undescribed_props()
         sentences.append(content_sentence)
         if anachronisms:
             sentences.append(anachronisms)
+        sentences.append("Clear space at the top for subtitles.")
     elif shot_type == "hand_closeup":
-        if visible_features:
-            sentences += _location_sentences(location, visible_features, include_layout=False, include_features=True)
-        sentences += _sleeve_sentences(bible, character_ids)
-        phrases = _prop_phrases(bible, decision)
-        for index, phrase in enumerate(phrases):
-            verb = "touches" if index == 0 else "also touches"
-            sentences.append(f"The mitten hand {verb} {_lower_first(phrase)}.")
-        sentences += _prop_state_sentences(decision, prop_state)
+        sentences += _sleeve_sentences(bible, character_ids, content)
         sentences.append(MITTEN_HAND_RULE)
+        for identifier in decision["visible_prop_ids"]:
+            prop = props_by_id[identifier]
+            phrase = prop["appearance_en"].strip().rstrip(" .")
+            if _prop_described(content, phrase, prop.get("name", identifier)):
+                continue  # content already describes the hand/prop action
+            sentences.append(f"The mitten hand touches {_lower_first(phrase)}.")
+        sentences += _prop_state_sentences(decision, prop_state)
+        place = location["name"].strip()
+        if place and not _sig_tokens(place) <= _sig_tokens(content):
+            hint = place if place.lower().startswith("the ") else f"{'An' if place[:1].lower() in 'aeiou' else 'A'} {place}"
+            sentences.append(f"{hint}, softly blurred behind.")
         sentences.append(content_sentence)
     elif shot_type == "object_closeup":
-        sentences += _prop_sentences(bible, decision, prop_state)
+        sentences += undescribed_props()
         subject = "It rests" if len(prop_ids) == 1 else "They rest"
         sentences.append(f"{subject} large in the frame on a plain surface, with the {location['name'].strip()} softly blurred behind.")
         if mood_sentence:
@@ -605,12 +756,12 @@ def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any], prop_state
         metaphor_mood = _mood_sentence(mood, metaphor=True)
         if metaphor_mood:
             sentences.append(metaphor_mood)
-        sentences.append("Glowing memory orbs, a thought bubble and soft emotion marks fill the darkness.")
+        sentences.append("Glowing memory orbs and a thought bubble in the darkness.")
         sentences.append("Simple and uncluttered, only a few glowing elements on a deep calm background.")
         sentences.append(content_sentence)
         sentences.append("No real-world scene, no characters.")
     else:  # environment
-        sentences += _location_sentences(location, visible_features, include_layout=True, include_features=True)
+        sentences += _location_sentences(location, visible_features, include_layout=True, include_features=True, content=content)
         if mood_sentence:
             sentences.append(mood_sentence)
         sentences.append(content_sentence)
@@ -664,7 +815,10 @@ def _content_direction() -> str:
             "require written labels for the visual to make sense. Content is only the scene action "
             "sentence(s) after the locked header — never write style wording, framing, aspect ratio "
             "or any header text yourself, and never refer to other prompts (\"same style as before\" "
-            "is forbidden; every prompt is standalone). "
+            "is forbidden; every prompt is standalone). Keep each content description short "
+            "(under 25 words): say only what is seen and the action; assembly adds the exact "
+            "costume, setting hints and negatives, so do not repeat a prop's full design or the "
+            "character's costume if you mention them briefly. " 
             "Metaphor shots must stay inside the approved storybook style: describe them as simple "
             "glowing orbs, a thought bubble or soft emotion marks on a deep calm background, only a "
             "few uncluttered elements, in storybook colours from this episode's palette. Never describe "
@@ -921,9 +1075,10 @@ AMBIGUITY_CHECK_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {
                 "type": "object",
-                "required": ["beat", "depicts"],
+                "required": ["beat", "entity_id", "depicts"],
                 "properties": {
                     "beat": {"type": "integer"},
+                    "entity_id": {"type": "string"},
                     "depicts": {"type": "boolean"},
                 },
             },
@@ -960,42 +1115,50 @@ def _call(adapter: Any, job_id: str, prompt: str, *, response_schema: Any = None
     raise ValueError("Flow prompt adapter returned no text")
 
 
-def _check_ambiguous_mentions(adapter: Any, job_id: str, items: list[dict[str, Any]]) -> dict[int, bool]:
+def _check_ambiguous_mentions(adapter: Any, job_id: str, items: list[dict[str, Any]]) -> dict[tuple[int, str], bool]:
     """One batched LLM second check for weak unselected-entity matches.
 
     Items are collector dicts from _validate_visibility (beat, kind,
-    entity_description, content). Returns {beat: depicts}. Raises on any
-    transport/parse failure — callers fall back to flagging, so a checker
-    outage can never crash generation. Kept behind this small function so
-    the model/provider for checks can be changed without touching callers;
-    calls go through the same adapter plumbing (and accounting) as batch
-    generation. Cost: at most one extra call per episode, only when at
-    least one beat is ambiguous."""
+    entity_id, entity_description, content). Returns {(beat, entity_id):
+    depicts} — keyed per mention, not per beat, so two mentions on the
+    same beat cannot overwrite each other's verdict (Task 004 beat-5
+    root cause). Raises on any transport/parse failure — callers then
+    flag mentions as unverified (distinctly), never crash. Kept behind
+    this small function so the model/provider for checks can be changed
+    without touching callers; calls go through the same adapter plumbing
+    (and accounting) as batch generation. Cost: at most one extra call
+    per episode, only when at least one beat is ambiguous."""
     if not items:
         return {}
-    payload = [{"beat": item["beat"], "entity_kind": item["kind"],
+    payload = [{"beat": item["beat"], "entity_id": item["entity_id"], "entity_kind": item["kind"],
                 "entity_description": item["entity_description"], "scene_description": item["content"]}
                for item in items]
     prompt = (
         "For each item below, answer yes or no: does this scene description actually depict "
         "the entity described? A shared generic word (for example a colour, a mood or a common "
-        "noun) is not enough — answer yes only if the description actually shows that entity.\n"
+        "noun) is not enough — answer yes only if the description actually shows that entity. "
+        "Mood, atmosphere or abstract theme words alone (calm, peaceful, organized, hopeful...) "
+        "never count as depicting a character; answer no unless a figure matching the entity "
+        "description is visibly present. Judge each item's entity independently, even when "
+        "several items share the same beat.\n"
         f"ITEMS = {json.dumps(payload, ensure_ascii=False)}\n"
-        'Return JSON only as {"results": [{"beat": number, "depicts": true|false}]} with one result per item beat.'
+        'Return JSON only as {"results": [{"beat": number, "entity_id": string, "depicts": true|false}]} '
+        "with one result per item, echoing its beat and entity_id."
     )
     raw = _call(adapter, job_id, prompt, response_schema=AMBIGUITY_CHECK_SCHEMA, max_output_tokens=1000)
     parsed = _parse_json(raw)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
         raise ValueError("ambiguity check response must contain a results list")
-    verdicts: dict[int, bool] = {}
+    verdicts: dict[tuple[int, str], bool] = {}
     for result in parsed["results"]:
         if not isinstance(result, dict):
             continue
         beat = result.get("beat")
         depicts = result.get("depicts")
+        entity_id = result.get("entity_id")
         if isinstance(beat, bool) or not isinstance(beat, int) or not isinstance(depicts, bool):
             continue
-        verdicts[beat] = depicts
+        verdicts[(beat, entity_id if isinstance(entity_id, str) else "")] = depicts
     if not verdicts:
         raise ValueError("ambiguity check returned no usable verdicts")
     return verdicts
@@ -1435,14 +1598,19 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
             verdicts = {}
         denied_by_batch: dict[int, set[int]] = {}
         for mention in ambiguous_mentions:
-            if verdicts.get(mention["beat"], True):
-                for batch in batches:
-                    for entry in batch.get("prompts", []):
-                        if entry.get("beat") == mention["beat"]:
-                            entry["status"] = "needs_review"
-                            entry["reason"] = mention["message"]
-            else:
+            verdict = verdicts.get((mention["beat"], mention["entity_id"]), verdicts.get((mention["beat"], "")))
+            if verdict is True:
+                reason = mention["message"]  # checker confirmed the mention
+            elif verdict is False:
                 denied_by_batch.setdefault(mention["batch"], set()).add(mention["beat"])
+                continue
+            else:  # checker failed or gave no verdict for this mention
+                reason = mention["message"] + " (ambiguous mention — checker could not verify; review manually)"
+            for batch in batches:
+                for entry in batch.get("prompts", []):
+                    if entry.get("beat") == mention["beat"]:
+                        entry["status"] = "needs_review"
+                        entry["reason"] = reason
         for denied_batch, denied_beats in denied_by_batch.items():
             if denied_batch in raw_by_batch:
                 attempt_no, raw_text = raw_by_batch[denied_batch]

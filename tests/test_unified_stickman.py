@@ -23,7 +23,7 @@ def _bible():
     return {
         "story_summary": "A visual story.",
         "style": dict(LEGACY_BIBLE_STYLE),
-        "characters": [{"id": "char-001", "appearance_en": "A round-headed explorer with a hat.",
+        "characters": [{"id": "char-001", "appearance_en": "A round-headed explorer in a green jacket.",
                         "script_facts": "An explorer appears.", "design_choices": "A hat."}],
         "locations": [{"id": "loc-room", "name": "room", "features_en": ["a plain table"],
                        "script_facts": "A room.", "design_choices": "Plain."}],
@@ -40,7 +40,7 @@ def test_character_header_uses_canonical_stickman_text():
     # Locked storybook header is identical for every shot type.
     assert stickman_prompt_header(True) == LOCKED_FLOW_HEADER
     assert stickman_prompt_header(True).startswith("Clean digital storybook illustration")
-    assert "16:9:" in stickman_prompt_header(True)
+    assert "16:9." in stickman_prompt_header(True)
 
 
 def test_scene_header_omits_all_character_phrasing():
@@ -87,14 +87,14 @@ def test_character_prompt_stickman_environment_and_object_prompts_not():
 
     for prompt in (char_prompt, obj_prompt, env_prompt):
         assert prompt.startswith(LOCKED_FLOW_HEADER)
-    assert "Seen from a distance" in char_prompt
-    assert "round-headed explorer" in char_prompt
+    assert "large white round head" in char_prompt
+    assert "green jacket" in char_prompt
     assert "No people, no hands." in obj_prompt and "brass key" in obj_prompt
     assert "mitten" not in obj_prompt.lower()
     assert "No people." in env_prompt and "At a room" in env_prompt
     # No character details leak into the non-character prompts.
-    assert "round-headed explorer" not in obj_prompt
-    assert "round-headed explorer" not in env_prompt
+    assert "green jacket" not in obj_prompt
+    assert "green jacket" not in env_prompt
 
 
 # -------------------------------------------------------- backwards safety
@@ -124,7 +124,7 @@ def test_validate_rejects_non_string_style_id():
 
 def test_canonical_constants():
     assert STYLE_ID == "stickman"
-    assert STYLE_VERSION == "locked-storybook-v1"
+    assert STYLE_VERSION == "locked-storybook-v2"
     bible = _bible()
     validate_story_bible(bible)
     assert json.loads(json.dumps(bible["style"]))["id"] == "stickman"

@@ -10,6 +10,7 @@ import copy
 import hashlib
 import inspect
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ from .llm import LLM
 from .settings import settings
 
 PROMPT_VERSION = "h2-story-bible-v4"
-STYLE_VERSION = "locked-storybook-v1"
+STYLE_VERSION = "locked-storybook-v2"
 
 # --- Unified stickman style (single canonical system, no presets) ---------
 # Every job uses this one deterministic style. There is no per-job style
@@ -45,19 +46,24 @@ DEFAULT_LIGHTING = "warm cinematic light with clean black outlines"
 DEFAULT_BACKGROUND = "richly detailed architecture, landscape and dramatic sky; clear space at the top for subtitles"
 DEFAULT_PALETTE_MOOD = "saturated earthy gold, green and blue family colours for this scene/era"
 
-# Locked Flow prompt header (owner-approved 2026-12-15, tested in Flow).
+# Locked Flow prompt header (owner-approved; slimmed in Task 004 so the
+# style essentials stay in the header and everything shot-specific —
+# character form, costume, subtitle space — is assembled per shot).
 # Code assembles every final Flow prompt with this exact prefix; Gemini only
 # supplies the scene content that goes after "Scene: " and can never alter it.
 LOCKED_FLOW_HEADER = (
-    "Clean digital storybook illustration with smooth shading and crisp edges, no visible brush "
-    "strokes, no watercolor texture, no paper texture, no hatching, no sketch lines, 16:9: "
-    "simple stickman characters with very large white round heads, dot eyes, expressive mouths, "
-    "thin black stick arms and legs and small torsos wearing detailed era-accurate costumes, "
-    "inside a richly detailed world with detailed architecture, landscape and dramatic sky. "
-    "Saturated earthy gold, green and blue colours, warm cinematic light, clean black outlines. "
-    "One clear focal action, clear space at the top for subtitles. "
-    "No text, no letters, no numbers, no watermark. Scene: "
+    "Clean digital storybook illustration, smooth shading, crisp edges, no brush strokes, "
+    "no watercolor texture, 16:9. No text, no letters, no numbers, no watermark. Scene: "
 )
+
+# Costume colour vocabulary: a Visual Bible costume must state one of these
+# colours explicitly so close-ups/sleeves never have to guess (Task 004).
+COSTUME_COLOUR_WORDS = frozenset({
+    "white", "black", "red", "blue", "green", "gold", "golden", "brown", "grey", "gray",
+    "pink", "orange", "yellow", "purple", "violet", "maroon", "navy", "teal", "turquoise",
+    "azure", "indigo", "crimson", "scarlet", "cream", "beige", "olive", "silver", "bronze",
+    "dark", "light", "bright", "pale", "earthy",
+})
 
 
 def _clean_style_text(value: Any, fallback: str) -> str:
@@ -302,6 +308,14 @@ def _validate(result: dict[str, Any]) -> dict[str, Any]:
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"character.{key} must be a string")
             character[key] = value.strip() if isinstance(value, str) else ""
+        # Costume consistency (Task 004): the costume must state an explicit
+        # colour in the Visual Bible so sleeve/close-up prompts can carry it
+        # exactly instead of inventing one.
+        costume_text = f"{character.get('appearance_en', '')} {character.get('identifying_marker', '')}".lower()
+        if not COSTUME_COLOUR_WORDS & set(re.findall(r"[a-z]+", costume_text)):
+            raise ValueError(
+                f"character {identifier} costume must state a colour in appearance_en "
+                "(e.g. 'navy blue pajamas'); colourless costumes make close-ups guess")
 
     scene_ids: set[str] = set()
     orders: list[int] = []
@@ -385,7 +399,7 @@ def _style_guidance() -> str:
         "The contrast is the look: simple stickman characters (very large white round head, dot eyes side by side, small expressive mouth, a few hair strands, thin black stick arms and legs, small torso) inside a richly detailed world.",
         "Hands are plain white rounded mitten shapes (three short stubby finger bumps), the same flat white as the head, on thin black stick arms. Never describe skin tone, realistic human hands, fingernails or detailed fingers.",
         "One protagonist is the viewer (second-person format). Age variants keep the same face: child, young adult, adult, elderly — only size, posture and hair change (elderly = wispy white hair strands).",
-        "Costume must fit the story's country, era and culture and MUST be described as visual features (headwear shape, garment, colours, gear) in appearance_en — never as a bare label such as \"ancient clothing\" or \"soldier uniform\".",
+        "Costume must fit the story's country, era and culture and MUST be described as visual features (headwear shape, garment, colours, gear) in appearance_en — never as a bare label such as \"ancient clothing\" or \"soldier uniform\". Every character costume MUST state an explicit colour plus garment in appearance_en (e.g. 'navy blue pajama shirt', 'dark green coat'); a colourless costume fails Visual Bible validation because close-up prompts would have to guess the colour.",
         "Saturated storybook colour per scene/era (earthy gold, green and blue family), warm cinematic light, clean black outlines. Genre and mood only tune palette_mood, lighting and background inside this locked style.",
         "Do not invent mechanisms, evidence, conclusions or story events the narration does not state. Use period/setting details only when the script supports them, and list what must be avoided in forbidden_anachronisms.",
     ])

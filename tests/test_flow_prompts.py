@@ -23,7 +23,7 @@ def bible():
     return {
         "story_summary": "A visual story.",
         "style": {"id": "stickman", "selection_reason_my": "ရှင်းလင်းစွာ မြင်နိုင်ရန် ရွေးထားသည်။", "palette": "black and white", "lighting": "clear light", "background": "sparse backgrounds"},
-        "characters": [{"id": "char-001", "appearance_en": "A round-headed explorer.", "script_facts": "An explorer appears.", "design_choices": "A hat stabilizes the silhouette."}],
+        "characters": [{"id": "char-001", "appearance_en": "A round-headed explorer in a green jacket.", "script_facts": "An explorer appears.", "design_choices": "A hat stabilizes the silhouette."}],
         "locations": [{"id": "loc-room", "name": "room", "features_en": [], "script_facts": "The story uses a room.", "design_choices": "No extra furnishings were invented."}],
         "scenes": [{"id": "scene-001", "order": 1, "location": "room", "location_id": "loc-room", "character_ids": ["char-001"], "visual_event": "The explorer observes the room."}],
         "props": [],
@@ -263,8 +263,8 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     prompts = [item["prompt"] for item in saved["batches"][0]["prompts"]]
     assert prompts[0].startswith(LOCKED_FLOW_HEADER)
-    assert "Seen from a distance, the whole figure and surroundings are visible." in prompts[0]
-    assert "distinctive red scarf" in prompts[0]
+    assert "large white round head" in prompts[0]
+    assert "red scarf" in prompts[0]
     assert prompts[1].startswith(LOCKED_FLOW_HEADER)
     assert "No people, no hands." in prompts[1]
     assert "red scarf" not in prompts[1]
@@ -361,7 +361,8 @@ def _four_beat_fixture(tmp_path):
     (folder / "voice_job" / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
     guide = bible()
     guide["characters"][0]["id"] = "traveller"
-    guide["characters"][0]["appearance_en"] = "A traveller with a distinctive scarf and round hat."
+    guide["characters"][0]["appearance_en"] = "A traveller with a distinctive red scarf and round hat."
+    guide["characters"][0]["identifying_marker"] = "red scarf"
     guide["props"] = [{"id": "key", "name": "old key", "appearance_en": "A small old brass key.", "script_facts": "The story includes a key.", "design_choices": "The brass shape stays consistent."}]
     guide["locations"] = [{"id": "loc-house", "name": "old house", "features_en": ["A red door."], "script_facts": "The story names the old house.", "design_choices": "The red door is the visual anchor."}]
     guide["scenes"] = [{"id": f"scene-{index:03d}", "order": index, "location": "old house", "location_id": "loc-house", "character_ids": ["traveller"] if index < 4 else [], "visual_event": text} for index, text in enumerate(texts, 1)]
@@ -393,7 +394,7 @@ def test_object_only_and_object_focused_action_have_distinct_valid_contracts(tmp
     assert prompts[0].startswith(LOCKED_FLOW_HEADER)
     assert "small old brass key" in prompts[0] and "No people, no hands." in prompts[0]
     assert "mitten" not in prompts[0].lower()
-    assert "distinctive scarf" in prompts[1]
+    assert "red scarf" in prompts[1]
     assert "No people, no hands." not in prompts[1]
 
 
@@ -527,10 +528,10 @@ def test_location_features_survive_closeup_return_and_batch_boundary(tmp_path):
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     prompts = {item["beat"]: item["prompt"] for batch in saved["batches"] for item in batch["prompts"]}
-    assert "A blue clock above the ticket window." in prompts[1]
+    assert "blue clock above the ticket window" in prompts[1] and prompts[1].count("blue clock") == 1  # stated once: content already says it
     assert "A blue clock above the ticket window." not in prompts[2]
     assert "A blue clock above the ticket window." not in prompts[10]
-    assert "A blue clock above the ticket window." in prompts[21]
+    assert "blue clock above the ticket window" in prompts[21] and prompts[21].count("blue clock") == 1
     assert "A row of luggage lockers." not in prompts[1]
     assert len(saved["batches"]) == 2
     assert result["completed_batches"] == 2
@@ -742,7 +743,7 @@ def test_twenty_beat_draft_has_19_composed_and_one_needs_review_in_order(tmp_pat
         entry = entries[number]  # entries[0] is the draft header
         assert LOCKED_FLOW_HEADER in entry
         assert "At a room." in entry
-        assert "A round-headed explorer" in entry
+        assert "green jacket" in entry
         assert f"observes quiet moment {number} in the room" in entry
 
 

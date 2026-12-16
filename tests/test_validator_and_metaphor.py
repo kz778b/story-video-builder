@@ -203,7 +203,9 @@ def test_checker_failure_falls_back_to_flagging_and_completes(tmp_path: Path):
     assert adapter.checker_calls == 1
     entry = _entry(result, 1)
     assert entry["status"] == "needs_review"
-    assert entry["reason"] == "beat 1 content mentions unselected prop key"
+    # Unverified fallback is worded distinctly from a confirmed mention.
+    assert entry["reason"].startswith("beat 1 content mentions unselected prop key")
+    assert "checker could not verify" in entry["reason"]
 
 
 def test_two_ambiguous_beats_share_one_checker_call(tmp_path: Path):

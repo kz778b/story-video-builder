@@ -31,7 +31,7 @@ def live_payload(style=STYLE_ID):
             "background": "sparse room background",
         },
         "characters": [{
-            "id": "char-001", "appearance_en": "A small explorer with a round hat.",
+            "id": "char-001", "appearance_en": "A small explorer with a round hat and a blue coat.",
             "script_facts": "The script names an explorer.", "design_choices": "The hat keeps the silhouette stable.",
         }],
         "scenes": [{
