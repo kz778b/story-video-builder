@@ -16,7 +16,8 @@ from .jobs import JobStore, lock_for, now
 from .llm import LLM, sanitize_error
 from .media import import_from, media_root, mp3_duration_seconds, plan_scenes, preview, read_artifact, redo, scene_summary, ensure_script
 from .flow_prompts import export_flow_prompts, live_flow_status, read_flow_prompts_for_job, read_review_draft_for_job
-from .story_bible import STYLE_ID, STYLE_VERSION, build_story_bible_for_job
+from .story_bible import STYLE_ID, STYLE_VERSION, approve_visual_bible_for_job, build_story_bible_for_job
+from .story_bible import get_visual_bible_for_job, save_visual_bible_for_job
 from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
@@ -183,9 +184,17 @@ def _flow_fields(folder: Path) -> dict[str, Any]:
         label = "ကျန်တဲ့ Prompt များ ဆက်ထုတ်ရန်"
     else:
         label = "Gemini နဲ့ Prompt အစစ်ထုတ်ရန်"
-    # One unified stickman style for every job; legacy saved selections
+    # One locked storybook style for every job; legacy saved selections
     # and preset options are gone (no selection state is exposed).
+    try:
+        vb_view = get_visual_bible_for_job(folder)
+    except Exception:
+        vb_view = {"ready": False, "status": "none", "bible": None, "error": "Visual Bible status unavailable."}
+    vb_status = vb_view.get("status", "none")
     return {
+        "flow_visual_bible": {"ready": bool(vb_view.get("ready")), "status": vb_status,
+                              "bible": vb_view.get("bible"), "error": vb_view.get("error")},
+        "visual_bible_approved": vb_status == "approved",
         "flow_prompts_ready": ready,
         "flow_prompts": view if (ready or view.get("draft_ready") or "error" in view) else {"error": view.get("error", "Flow prompts are not ready.")},
         "flow_live_status": snapshot,
@@ -195,6 +204,8 @@ def _flow_fields(folder: Path) -> dict[str, Any]:
                              "remaining_batches": remaining, "total_batches": total_batches,
                              "available_beats": available, "total_beats": total_beats,
                              "style_id": STYLE_ID,
+                             "visual_bible_status": vb_status,
+                             "visual_bible_approved": vb_status == "approved",
                              "h2_needed": bool(live_status.get("h2_needed")), "model": live_status.get("model")},
     }
 
@@ -378,7 +389,10 @@ def _run_live_flow(job_id: str) -> None:
         except ValueError as exc:
             message = str(exc)
             lowered = message.lower()
-            if any(marker in lowered for marker in ("not valid json", "no text", "returned no text", "prompts list")):
+            if "visual bible approval" in lowered:
+                _set_live_flow_status(job_id, running=False, state="error",
+                                      message_my="Visual Bible ကို အရင် Propose → ကြည့်/ပြင် → Approve လုပ်ပါ။ Approve မလုပ်သေးလျှင် Prompt ထုတ်မရပါ။")
+            elif any(marker in lowered for marker in ("not valid json", "no text", "returned no text", "prompts list")):
                 _set_live_flow_status(job_id, running=False, state="error", message_my=_live_flow_error_my(exc))
             else:
                 _set_live_flow_status(job_id, running=False, state="needs_review",
@@ -681,7 +695,8 @@ def flow_live_preflight(job_id: str) -> dict[str, Any]:
     running = bool(snapshot and snapshot.get("running"))
     summary = {key: value for key, value in status.items() if key != "draft"}
     return {**summary, "running": running,
-            "can_start": bool(status.get("beats_available") and status.get("remaining_batches") and not running)}
+            "can_start": bool(status.get("beats_available") and status.get("remaining_batches") and not running
+                              and status.get("visual_bible_approved"))}
 
 @app.put("/api/jobs/{job_id}/flow-style")
 def save_flow_style(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -705,6 +720,94 @@ def save_flow_style(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             "deprecated": True}
 
 
+def _visual_bible_view(job_id: str, view: dict[str, Any]) -> dict[str, Any]:
+    return {"job_id": job_id, "ready": bool(view.get("ready")), "status": view.get("status", "none"),
+            "bible": view.get("bible"), "error": view.get("error")}
+
+
+def _visual_bible_busy(job_id: str) -> bool:
+    with _LIVE_FLOW_LOCK:
+        live_running = job_id in _LIVE_FLOW_RUNNING
+    with _ACTIVE_JOBS_LOCK:
+        pipeline_active = job_id in _ACTIVE_JOBS
+    return live_running or pipeline_active
+
+
+@app.get("/api/jobs/{job_id}/visual-bible")
+def get_visual_bible(job_id: str) -> dict[str, Any]:
+    """Read-only Visual Bible view: never generates, proposes or approves."""
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    return _visual_bible_view(job_id, get_visual_bible_for_job(folder))
+
+
+@app.post("/api/jobs/{job_id}/visual-bible/propose")
+def propose_visual_bible(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Explicit owner action: generate the Visual Bible (H2) once, then stop.
+
+    Existing bibles are returned unchanged unless force=true. A live
+    (paid) proposal requires confirm=true. Never approves and never
+    generates beat prompts.
+    """
+    if not isinstance(payload, dict):
+        payload = {}
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    if _visual_bible_busy(job_id):
+        raise HTTPException(409, "ထုတ်လုပ်နေစဉ်အတွင်း Visual Bible ထုတ်၍မရပါ။ ပြီးဆုံးပြီးမှ ပြောင်းပါ။")
+    existing = get_visual_bible_for_job(folder)
+    if existing.get("ready") and payload.get("force") is not True:
+        return _visual_bible_view(job_id, existing)
+    config = dict(settings())
+    live = not config.get("stub_mode", True)
+    if live and payload.get("confirm") is not True:
+        raise HTTPException(422, "Gemini သို့ ပို့ရန် အရင်ဆုံးအတည်ပြုချက် လိုအပ်သည်။")
+    try:
+        adapter = _make_live_adapter(folder, config) if live else None
+        build_story_bible_for_job(folder, adapter=adapter, config=config, mode="live" if live else "stub")
+    except ValueError as exc:
+        raise HTTPException(422, sanitize_error(str(exc))) from exc
+    return _visual_bible_view(job_id, get_visual_bible_for_job(folder))
+
+
+@app.put("/api/jobs/{job_id}/visual-bible")
+def save_visual_bible(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Save owner-edited Visual Bible JSON; resets approval to pending."""
+    if not isinstance(payload, dict) or "bible" not in payload:
+        raise HTTPException(422, "Visual Bible JSON ကို bible field ဖြင့် ပို့ပါ။")
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    if _visual_bible_busy(job_id):
+        raise HTTPException(409, "ထုတ်လုပ်နေစဉ်အတွင်း Visual Bible ပြင်၍မရပါ။ ပြီးဆုံးပြီးမှ ပြောင်းပါ။")
+    try:
+        view = save_visual_bible_for_job(folder, payload.get("bible"))
+    except ValueError as exc:
+        raise HTTPException(422, sanitize_error(str(exc))) from exc
+    return _visual_bible_view(job_id, view)
+
+
+@app.post("/api/jobs/{job_id}/visual-bible/approve")
+def approve_visual_bible(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Owner approval of the current Visual Bible content (enables H3)."""
+    try:
+        folder = _job_folder(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Job မတွေ့ပါ။") from exc
+    if _visual_bible_busy(job_id):
+        raise HTTPException(409, "ထုတ်လုပ်နေစဉ်အတွင်း Visual Bible approve လုပ်မရပါ။ ပြီးဆုံးပြီးမှ ပြောင်းပါ။")
+    try:
+        view = approve_visual_bible_for_job(folder)
+    except ValueError as exc:
+        raise HTTPException(422, sanitize_error(str(exc))) from exc
+    return _visual_bible_view(job_id, view)
+
+
 @app.post("/api/jobs/{job_id}/flow-prompts/generate-live", status_code=202)
 def start_flow_live(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("confirm") is not True:
@@ -714,7 +817,11 @@ def start_flow_live(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         store.load(job_id)  # existence check; legacy flow_style is ignored
     except FileNotFoundError as exc:
         raise HTTPException(404, "Job မတွေ့ပါ။") from exc
-    # Unified stickman style: no selection is required or accepted. Any
+    # Visual Bible approval gate: beat prompts (paid) may only start after
+    # the owner approved the current Visual Bible content for this job.
+    if get_visual_bible_for_job(folder).get("status") != "approved":
+        raise HTTPException(409, "Visual Bible ကို အရင် Propose → ကြည့်/ပြင် → Approve လုပ်ပါ။ Approve မလုပ်သေးလျှင် Prompt ထုတ်မရပါ။")
+    # Locked storybook style: no selection is required or accepted. Any
     # legacy style_id in the payload (or a saved flow_style on old jobs)
     # is ignored, never a 422.
     with _LIVE_FLOW_LOCK:

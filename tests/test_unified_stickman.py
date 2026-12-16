@@ -6,6 +6,7 @@ import pytest
 from app.flow_prompts import _finalize_prompt, _style_header, _validate_visibility
 from app.story_bible import (
     CHARACTER_STYLE_TEXT,
+    LOCKED_FLOW_HEADER,
     SCENE_STYLE_TEXT,
     STYLE_ID,
     STYLE_VERSION,
@@ -36,34 +37,30 @@ def _bible():
 # ---------------------------------------------------------------- headers
 
 def test_character_header_uses_canonical_stickman_text():
-    header = stickman_prompt_header(True)
-    assert header.startswith(CHARACTER_STYLE_TEXT.rstrip(" ."))
-    assert "16:9 landscape still image" in header
+    # Locked storybook header is identical for every shot type.
+    assert stickman_prompt_header(True) == LOCKED_FLOW_HEADER
+    assert stickman_prompt_header(True).startswith("Clean digital storybook illustration")
+    assert "16:9:" in stickman_prompt_header(True)
 
 
 def test_scene_header_omits_all_character_phrasing():
-    header = stickman_prompt_header(False)
-    assert header.startswith("Minimalist hand-drawn explainer still")
-    for word in ("stickman", "stick figure", "character", "person", "people", "human"):
-        assert word not in header.lower()
+    # Superseded by the locked header: even no-character shots carry the
+    # exact same header (the subject line, not the header, excludes people).
+    assert stickman_prompt_header(False) == LOCKED_FLOW_HEADER
 
 
 def test_headers_are_deterministic_and_keep_legacy_palette_wording():
     first = stickman_prompt_header(True, LEGACY_BIBLE_STYLE)
     second = stickman_prompt_header(True, LEGACY_BIBLE_STYLE)
-    assert first == second
-    assert "Palette: warm period colours." in first
-    assert "Lighting: soft light." in first
-    # Same legacy block, different shot kind -> only the base text changes.
-    scene = stickman_prompt_header(False, LEGACY_BIBLE_STYLE)
-    assert scene.split("16:9")[1] == first.split("16:9")[1]
+    assert first == second == LOCKED_FLOW_HEADER
+    assert stickman_prompt_header(False, LEGACY_BIBLE_STYLE) == first
 
 
 def test_flow_style_header_is_scene_aware():
     bible = _bible()
-    assert _style_header(bible, True).startswith("Minimalist hand-drawn stickman")
-    assert _style_header(bible, False).startswith("Minimalist hand-drawn explainer")
-    assert _style_header(bible).startswith("Minimalist hand-drawn stickman")  # default: character
+    assert _style_header(bible, True) == LOCKED_FLOW_HEADER
+    assert _style_header(bible, False) == LOCKED_FLOW_HEADER
+    assert _style_header(bible) == LOCKED_FLOW_HEADER
 
 
 # ------------------------------------------------------------- finalization
@@ -88,15 +85,13 @@ def test_character_prompt_stickman_environment_and_object_prompts_not():
     obj_prompt = _finalize_prompt(obj, bible, {})
     env_prompt = _finalize_prompt(env, bible, {})
 
-    assert char_prompt.startswith(CHARACTER_STYLE_TEXT.rstrip(" ."))
-    assert "Visible stick figure character details" in char_prompt
-    for prompt in (obj_prompt, env_prompt):
-        assert prompt.startswith(SCENE_STYLE_TEXT.rstrip(" ."))
-        header = prompt.split("Location:")[0]
-        for word in ("stickman", "character", "person", "people"):
-            assert word not in header.lower()
-    assert "Object-only shot" in obj_prompt and "brass key" in obj_prompt
-    assert "Environment-only shot" in env_prompt
+    for prompt in (char_prompt, obj_prompt, env_prompt):
+        assert prompt.startswith(LOCKED_FLOW_HEADER)
+    assert "Wide shot, character in the world" in char_prompt
+    assert "round-headed explorer" in char_prompt
+    assert "Object close-up" in obj_prompt and "brass key" in obj_prompt
+    assert "White mitten hands only" in obj_prompt
+    assert "Environment shot:" in env_prompt
     # No character details leak into the non-character prompts.
     assert "round-headed explorer" not in obj_prompt
     assert "round-headed explorer" not in env_prompt
@@ -129,7 +124,7 @@ def test_validate_rejects_non_string_style_id():
 
 def test_canonical_constants():
     assert STYLE_ID == "stickman"
-    assert STYLE_VERSION == "stickman-v1"
+    assert STYLE_VERSION == "locked-storybook-v1"
     bible = _bible()
     validate_story_bible(bible)
     assert json.loads(json.dumps(bible["style"]))["id"] == "stickman"

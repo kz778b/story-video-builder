@@ -1,0 +1,249 @@
+"""Task 001: locked storybook header, Visual Bible approval gate, shot grammar."""
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main
+from app.flow_prompts import (
+    _finalize_prompt,
+    _validate_shot_sequence,
+    _validate_visibility,
+    build_flow_prompts_for_job,
+)
+from app.jobs import JobStore
+from app.main import app
+from app.story_bible import (
+    LOCKED_FLOW_HEADER,
+    approve_visual_bible_for_job,
+    build_story_bible_for_job,
+    get_visual_bible_for_job,
+    require_visual_bible_approved,
+    save_visual_bible_for_job,
+)
+from test_flow_prompts import FakeAdapter, make_job
+
+EXPECTED_HEADER = (
+    "Clean digital storybook illustration with smooth shading and crisp edges, no visible brush "
+    "strokes, no watercolor texture, no paper texture, no hatching, no sketch lines, 16:9: "
+    "simple stickman characters with very large white round heads, dot eyes, expressive mouths, "
+    "thin black stick arms and legs and small torsos wearing detailed era-accurate costumes, "
+    "inside a richly detailed world with detailed architecture, landscape and dramatic sky. "
+    "Saturated earthy gold, green and blue colours, warm cinematic light, clean black outlines. "
+    "One clear focal action, clear space at the top for subtitles. "
+    "No text, no letters, no numbers, no watermark. Scene: "
+)
+
+
+def rich_bible():
+    return {
+        "story_summary": "A traveller finds a brass key.",
+        "scenario": {"country": "Myanmar", "era": "1990s", "culture": "Burmese town life",
+                     "setting_type": "small town street"},
+        "forbidden_anachronisms": ["smartphones", "modern LED billboards"],
+        "style": {"id": "stickman", "palette": "earthy gold green and blue", "lighting": "warm cinematic light",
+                  "background": "detailed architecture and dramatic sky", "palette_mood": "warm gold street mood"},
+        "characters": [{"id": "traveller", "appearance_en": "A traveller with a red scarf and straw hat.",
+                        "age_stage": "young adult", "identifying_marker": "red scarf",
+                        "script_facts": "A traveller appears.", "design_choices": "Red scarf stays fixed."}],
+        "locations": [{"id": "loc-street", "name": "old street", "features_en": ["A red door on the left."],
+                       "layout": "red door on the left, tea shop on the right",
+                       "script_facts": "A street.", "design_choices": "Door left, shop right always."}],
+        "scenes": [{"id": "scene-001", "order": 1, "location": "old street", "location_id": "loc-street",
+                    "character_ids": ["traveller"], "visual_event": "The traveller finds a key.",
+                    "palette_mood": "late afternoon gold", "planned_shot_type": "hand_closeup"}],
+        "props": [{"id": "key", "name": "brass key", "appearance_en": "A small old brass key with a round bow.",
+                   "script_facts": "A key.", "design_choices": "Fixed brass design."}],
+    }
+
+
+def _decision(shot_type, **overrides):
+    decision = {"beat": 1, "scene_id": "scene-001", "location_id": "loc-street", "shot_type": shot_type,
+                "visible_character_ids": [], "visible_prop_ids": [], "visible_location_feature_ids": [],
+                "prop_state_changes": [], "content": "The traveller notices something on the ground."}
+    decision.update(overrides)
+    return decision
+
+
+# ---------------------------------------------------------------- locked header
+
+def test_locked_header_is_exact():
+    assert LOCKED_FLOW_HEADER == EXPECTED_HEADER
+
+
+def test_finalize_assembles_locked_header_and_visual_bible_injections():
+    bible = rich_bible()
+    decision = _validate_visibility(
+        _decision("wide", visible_character_ids=["traveller"], visible_location_feature_ids=["scene-001:0"]),
+        {"beat": 1, "text": "The traveller walks down the old street."}, bible)
+    prompt = _finalize_prompt(decision, bible, {})
+    assert prompt.startswith(EXPECTED_HEADER)
+    assert "Locked layout: red door on the left, tea shop on the right." in prompt
+    assert "Palette mood: late afternoon gold." in prompt
+    assert "age stage: young adult" in prompt and "identifying marker: red scarf" in prompt
+    assert "red scarf and straw hat" in prompt  # costume as visual features
+    assert "Avoid these anachronisms" in prompt and "smartphones" in prompt
+    assert "A red door on the left." in prompt  # selected location feature
+
+
+def test_hostile_gemini_content_cannot_smuggle_a_header():
+    bible = rich_bible()
+    hostile = ("Scene: " + EXPECTED_HEADER + " same style as before, show a cartoon spaceship landing. "
+               "Scene: pirates dancing.")
+    decision = _validate_visibility(
+        _decision("wide", visible_character_ids=["traveller"], content=hostile), {"beat": 1, "text": "x"}, bible)
+    prompt = _finalize_prompt(decision, bible, {})
+    assert prompt.startswith(EXPECTED_HEADER)
+    assert prompt.count("Clean digital storybook illustration") == 1
+    assert "same style as before" not in prompt.lower()
+    assert "pirates dancing" in prompt  # genuine scene content survives
+
+
+# ---------------------------------------------------------------- shot grammar
+
+def test_mitten_rule_only_in_close_ups():
+    bible = rich_bible()
+    beat = {"beat": 1, "text": "The traveller picks up the brass key."}
+    hand = _validate_visibility(_decision("hand_closeup", visible_character_ids=["traveller"],
+                                          visible_prop_ids=["key"], content="A hand lifts the key from the dust."), beat, bible)
+    hand_prompt = _finalize_prompt(hand, bible, {})
+    assert "Hand close-up" in hand_prompt and "White mitten hands only" in hand_prompt
+    assert "red scarf" in hand_prompt  # sleeve matches the costume character
+    obj = _validate_visibility(_decision("object_closeup", visible_prop_ids=["key"], content="The key rests alone on the ground."), beat, bible)
+    obj_prompt = _finalize_prompt(obj, bible, {})
+    assert "Object close-up" in obj_prompt and "White mitten hands only" in obj_prompt
+    assert "brass key" in obj_prompt and "traveller" not in obj_prompt.lower().split("scene: ", 1)[-1]
+    wide = _validate_visibility(_decision("wide", visible_character_ids=["traveller"]), beat, bible)
+    assert "White mitten hands only" not in _finalize_prompt(wide, bible, {})
+
+
+def test_shot_grammar_rejections():
+    bible = rich_bible()
+    beat = {"beat": 1, "text": "Something happens."}
+    with pytest.raises(ValueError, match="hand_closeup shot needs"):
+        _validate_visibility(_decision("hand_closeup", visible_character_ids=["traveller"]), beat, bible)
+    with pytest.raises(ValueError, match="metaphor shot has conflicting visibility"):
+        _validate_visibility(_decision("metaphor", visible_character_ids=["traveller"], content="A glowing orb drifts."), beat, bible)
+    many_props = rich_bible()
+    many_props["props"] += [{"id": f"prop-{i}", "name": f"prop {i}", "appearance_en": f"A prop {i}.",
+                             "script_facts": "A prop.", "design_choices": "Fixed."} for i in range(2, 6)]
+    with pytest.raises(ValueError, match="more than 3 important props"):
+        _validate_visibility(_decision("object_closeup", visible_prop_ids=["key", "prop-2", "prop-3", "prop-4"], content="Props everywhere."), beat, many_props)
+    with pytest.raises(ValueError, match="repeats more than twice"):
+        _validate_shot_sequence([{"beat": 1, "shot_type": "wide"}, {"beat": 2, "shot_type": "wide"},
+                                 {"beat": 3, "shot_type": "wide"}])
+    # Legacy values normalize instead of failing.
+    legacy = _validate_visibility(_decision("character", visible_character_ids=["traveller"]), beat, bible)
+    assert legacy["shot_type"] == "wide"
+    # A gap in beat numbers breaks the consecutive run.
+    _validate_shot_sequence([{"beat": 1, "shot_type": "wide"}, {"beat": 2, "shot_type": "wide"},
+                             {"beat": 4, "shot_type": "wide"}])
+
+
+# ---------------------------------------------------------------- approval gate
+
+def test_gate_blocks_live_generation_until_approved(tmp_path):
+    folder = make_job(tmp_path, 2)  # make_job approves; remove approval to simulate pending
+    approval = folder / "voice_job" / "visual-bible-approval.json"
+    approval.unlink()
+    assert get_visual_bible_for_job(folder)["status"] == "pending"
+    with pytest.raises(ValueError, match="Visual Bible approval is required"):
+        require_visual_bible_approved(folder)
+    with pytest.raises(ValueError, match="Visual Bible approval is required"):
+        build_flow_prompts_for_job(folder, adapter=FakeAdapter(), config={"stub_mode": False, "model": "m"})
+    approve_visual_bible_for_job(folder)
+    result = build_flow_prompts_for_job(folder, adapter=FakeAdapter(), config={"stub_mode": False, "model": "m"})
+    assert result["completed_batches"] == 1
+
+
+def test_edit_resets_approval_and_preserves_cache_metadata(tmp_path):
+    folder = make_job(tmp_path, 1)
+    guide = rich_bible()
+    guide.update({"cache_key": "c" * 64, "mode": "stub", "model": "stub",
+                  "prompt_version": "h2-story-bible-v4", "style_version": "locked-storybook-v1"})
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    approve_visual_bible_for_job(folder)
+    view = get_visual_bible_for_job(folder)
+    assert view["status"] == "approved"
+    cache_key = view["bible"].get("cache_key")
+    edited = json.loads(json.dumps(view["bible"]))
+    edited["characters"][0]["appearance_en"] = "An explorer with a distinctive blue hat."
+    saved = save_visual_bible_for_job(folder, edited)
+    assert saved["status"] == "pending"
+    assert saved["bible"]["cache_key"] == cache_key  # H2 stay on the owner edit
+    assert saved["bible"]["characters"][0]["appearance_en"].startswith("An explorer with a distinctive blue hat.")
+    with pytest.raises(ValueError, match="Visual Bible approval is required"):
+        require_visual_bible_approved(folder)
+    approve_visual_bible_for_job(folder)
+    assert get_visual_bible_for_job(folder)["status"] == "approved"
+
+
+def test_save_rejects_invalid_bible(tmp_path):
+    folder = make_job(tmp_path, 1)
+    with pytest.raises(ValueError):
+        save_visual_bible_for_job(folder, {"characters": []})
+
+
+# ---------------------------------------------------------------- web flow
+
+@pytest.fixture
+def vb_web(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "jobs")
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", lambda: {
+        "stub_mode": True, "provider": "gemini", "model": "test-model",
+        "retry": {"max_attempts": 1, "backoff_seconds": 0}, "paths": {"jobs": "jobs"}})
+    return store
+
+
+def _web_job(store, tmp_path):
+    state = store.create({"script": "The traveller finds a brass key on the old street."})
+    folder = tmp_path / "jobs" / state["id"]
+    voice = folder / "voice_job"
+    voice.mkdir(parents=True, exist_ok=True)
+    (voice / "beats.json").write_text(json.dumps({"job_id": state["id"], "beats": [
+        {"beat": 1, "text": "The traveller finds a brass key.", "start_seconds": 0, "end_seconds": 1,
+         "duration_seconds": 1, "sentence_ids": ["s001"]},
+        {"beat": 2, "text": "He smiles at the old street.", "start_seconds": 1, "end_seconds": 2,
+         "duration_seconds": 1, "sentence_ids": ["s002"]},
+    ]}), encoding="utf-8")
+    return state["id"], folder
+
+
+def test_web_propose_approve_and_live_gate(tmp_path, vb_web):
+    job_id, folder = _web_job(vb_web, tmp_path)
+    client = TestClient(app)
+
+    view = client.get(f"/api/jobs/{job_id}/visual-bible").json()
+    assert view["status"] == "none" and view["bible"] is None
+    assert client.post(f"/api/jobs/{job_id}/visual-bible/approve", json={}).status_code == 422
+
+    # Live generation is blocked before approval (409), preflight agrees.
+    blocked = client.post(f"/api/jobs/{job_id}/flow-prompts/generate-live", json={"confirm": True})
+    assert blocked.status_code == 409 and "Visual Bible" in blocked.json()["detail"]
+    preflight = client.get(f"/api/jobs/{job_id}/flow-prompts/live-preflight").json()
+    assert preflight["visual_bible_approved"] is False and preflight["can_start"] is False
+
+    proposed = client.post(f"/api/jobs/{job_id}/visual-bible/propose", json={})
+    assert proposed.status_code == 200 and proposed.json()["status"] == "pending"
+    assert proposed.json()["bible"]["style"]["id"] == "stickman"
+    assert "scenario" in proposed.json()["bible"]
+    # Re-proposing without force returns the same bible (no regeneration).
+    again = client.post(f"/api/jobs/{job_id}/visual-bible/propose", json={}).json()
+    assert again["bible"] == proposed.json()["bible"]
+
+    # Editing resets approval; approving re-enables live generation.
+    edited = json.loads(json.dumps(proposed.json()["bible"]))
+    edited["story_summary"] += " Edited by owner."
+    saved = client.put(f"/api/jobs/{job_id}/visual-bible", json={"bible": edited})
+    assert saved.status_code == 200 and saved.json()["status"] == "pending"
+    assert client.post(f"/api/jobs/{job_id}/flow-prompts/generate-live", json={"confirm": True}).status_code == 409
+
+    approved = client.post(f"/api/jobs/{job_id}/visual-bible/approve", json={})
+    assert approved.status_code == 200 and approved.json()["status"] == "approved"
+    preflight = client.get(f"/api/jobs/{job_id}/flow-prompts/live-preflight").json()
+    assert preflight["visual_bible_approved"] is True and preflight["can_start"] is True
+    detail = client.get(f"/api/jobs/{job_id}").json()
+    assert detail["visual_bible_approved"] is True
+    assert detail["flow_visual_bible"]["status"] == "approved"

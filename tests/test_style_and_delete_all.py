@@ -131,8 +131,9 @@ def test_h2_unified_stickman_prompt(tmp_path, web):
     assert f'style.id "{STYLE_ID}"' in prompt
     assert CHARACTER_STYLE_TEXT in prompt and SCENE_STYLE_TEXT in prompt
     assert "MUST use exactly" not in prompt and "monochrome only" not in prompt
-    assert "Do not force monochrome" in prompt
-    assert "dim, moody" in prompt  # genre mood tunes lighting inside the one style
+    assert "Clean digital storybook illustration" in prompt
+    assert "mitten" in prompt.lower()  # locked hands rule in H2 guidance
+    assert "Visual Bible" in prompt  # H2 output is the owner-approved Visual Bible
     # Legacy kwargs are tolerated and ignored.
     assert _prompt("a mystery", ["Mystery"], style_preset="A1") == _prompt("a mystery", ["Mystery"])
 

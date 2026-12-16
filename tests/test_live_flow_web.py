@@ -12,7 +12,7 @@ from app import main
 from app.flow_prompts import build_flow_prompts_for_job
 from app.jobs import JobStore
 from app.main import app
-from app.story_bible import STYLE_ID, STYLE_VERSION, PROMPT_VERSION
+from app.story_bible import STYLE_ID, STYLE_VERSION, PROMPT_VERSION, approve_visual_bible_for_job
 from test_story_bible import live_payload
 
 MODEL = "test-model"
@@ -57,7 +57,7 @@ class FakeLiveAdapter:
         if self.fail_range == (min(numbers), max(numbers)):
             raise RuntimeError("ClientError: 429 RESOURCE_EXHAUSTED quota exceeded")
         prompts = [{
-            "beat": number, "scene_id": "scene-001", "shot_type": "character",
+            "beat": number, "scene_id": "scene-001", "shot_type": "wide" if number % 2 else "glimpse_pov",
             "visible_character_ids": ["char-001"], "visible_prop_ids": [],
             "visible_location_feature_ids": [], "prop_state_changes": [],
             "content": "The explorer reaches toward the record book on the table."
@@ -79,6 +79,7 @@ def make_job(tmp_path, store, count=40, bible_mode="live"):
     bible = {**story_payload(), "cache_key": bible_cache(script, ["documentary"], bible_mode),
              "mode": bible_mode, "model": MODEL, "prompt_version": PROMPT_VERSION, "style_version": STYLE_VERSION}
     (voice / "story_bible.json").write_text(json.dumps(bible, ensure_ascii=False), encoding="utf-8")
+    approve_visual_bible_for_job(folder)  # owner Visual Bible approval (live gate)
     return state["id"], folder
 
 
@@ -127,6 +128,7 @@ def test_live_start_continue_and_reopen_through_endpoints(tmp_path, live_web, mo
         "visible": True, "label_my": "Gemini နဲ့ Prompt အစစ်ထုတ်ရန်", "running": False,
         "remaining_batches": 2, "total_batches": 2, "available_beats": 0,
         "total_beats": 40, "h2_needed": False, "model": MODEL,
+        "visual_bible_status": "approved", "visual_bible_approved": True,
             "style_id": STYLE_ID}
 
     preflight = client.get(f"/api/jobs/{job_id}/flow-prompts/live-preflight").json()
@@ -135,6 +137,8 @@ def test_live_start_continue_and_reopen_through_endpoints(tmp_path, live_web, mo
                          "h2_needed": False, "h2_live_valid": True, "official_ready": True,
                          "official_mode": "stub", "draft_ready": False, "error": None,
                          "style_id": STYLE_ID, "style_version": STYLE_VERSION,
+                         "visual_bible_status": "approved", "visual_bible_approved": True,
+                         "visual_bible_needed": False,
                          "running": False, "can_start": True}
     assert client.post(f"/api/jobs/{job_id}/flow-prompts/generate-live", json={}).status_code == 422
     assert fake.flow_ranges == [] and fake.story_calls == 0
@@ -150,7 +154,7 @@ def test_live_start_continue_and_reopen_through_endpoints(tmp_path, live_web, mo
     assert len(view["entries"]) == 20
     flagged = [e for e in view["entries"] if e["status"] == "needs_review"]
     assert len(flagged) == 1 and flagged[0]["beat"] == 7 and "record book" in flagged[0]["prompt"] and "unselected prop" in flagged[0]["reason"]
-    assert view["entries"][0]["text"] == "beat 1" and "16:9 landscape still image" in view["entries"][0]["prompt"]
+    assert view["entries"][0]["text"] == "beat 1" and view["entries"][0]["prompt"].startswith("Clean digital storybook illustration")
     assert job["flow_live_action"]["label_my"] == "ကျန်တဲ့ Prompt များ ဆက်ထုတ်ရန်"
     assert job["flow_live_action"]["remaining_batches"] == 1
 
@@ -159,7 +163,7 @@ def test_live_start_continue_and_reopen_through_endpoints(tmp_path, live_web, mo
     assert draft_download.status_code == 200
     assert "LIVE REVIEW DRAFT" in draft_download.text and "7. Beat 7 — NEEDS REVIEW" in draft_download.text
     official_download = client.get(f"/api/jobs/{job_id}/flow-prompts.txt")
-    assert official_download.status_code == 200 and "Offline sample visual description" in official_download.text
+    assert official_download.status_code == 200 and "Offline sample" in official_download.text
     client.get("/api/jobs")
     client.get(f"/api/jobs/{job_id}/flow-prompts/live-preflight")
     assert (fake.flow_ranges, fake.story_calls) == calls_before_reads

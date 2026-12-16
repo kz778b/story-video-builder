@@ -18,12 +18,30 @@ from typing import Any
 from .beats import TOLERANCE
 from .jobs import read_json, write_json
 from .llm import LLM
+from .story_bible import LOCKED_FLOW_HEADER
 from .story_bible import PROMPT_VERSION as STORY_BIBLE_PROMPT_VERSION
-from .story_bible import STYLE_ID, STYLE_VERSION, canonical_style_block, stickman_prompt_header
+from .story_bible import STYLE_ID, STYLE_VERSION, canonical_style_block, get_visual_bible_for_job
+from .story_bible import require_visual_bible_approved
 from .story_bible import _validate as validate_story_bible
 from .settings import settings
 
-PROMPT_VERSION = "h3-flow-prompts-v6"
+PROMPT_VERSION = "h3-flow-prompts-v7"
+
+# Locked shot grammar (owner-approved 2026-12-15). Legacy decision values
+# from older artifacts map onto the new types instead of failing.
+SHOT_TYPES = frozenset({"wide", "glimpse_pov", "object_closeup", "hand_closeup", "environment", "metaphor"})
+LEGACY_SHOT_TYPES = {"character": "wide", "object": "object_closeup"}
+MAX_PROPS_PER_SHOT = 3
+MIN_STICKMAN_DESCRIPTION = (
+    "simple stickman characters with very large white round heads, dot eyes side by side, "
+    "small expressive mouths, a few hair strands, thin black stick arms and legs and small "
+    "torsos wearing detailed era-accurate costumes"
+)
+MITTEN_HAND_RULE = (
+    "White mitten hands only: plain white rounded mitten shapes with three short stubby "
+    "finger bumps, the same flat white as the head, on thin black stick arms. "
+    "No skin tone, no realistic human hands, no fingernails, no detailed fingers."
+)
 BATCH_SIZE = 20
 OUTPUT_NAME = "flow_prompts.json"
 
@@ -39,7 +57,7 @@ FLOW_RESPONSE_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "beat": {"type": "integer"},
                     "scene_id": {"type": "string"},
-                    "shot_type": {"type": "string", "enum": ["character", "object", "environment"]},
+                    "shot_type": {"type": "string", "enum": ["wide", "glimpse_pov", "object_closeup", "hand_closeup", "environment", "metaphor"]},
                     "visible_character_ids": {"type": "array", "items": {"type": "string"}},
                     "visible_prop_ids": {"type": "array", "items": {"type": "string"}},
                     "visible_location_feature_ids": {"type": "array", "items": {"type": "string"}},
@@ -130,9 +148,9 @@ def _scene_for_beat(beat: dict[str, Any], bible: dict[str, Any]) -> dict[str, An
     return best[1] if best else None
 
 
-def _style_header(bible: dict[str, Any], has_character: bool = True) -> str:
-    """Unified header: stickman wording only for shots with characters."""
-    return stickman_prompt_header(has_character, bible.get("style") if isinstance(bible, dict) else None)
+def _style_header(bible: dict[str, Any] | None = None, has_character: bool = True) -> str:
+    """The exact locked header every Flow prompt starts with (all shot types)."""
+    return LOCKED_FLOW_HEADER
 
 
 def _entity_terms(value: str) -> set[str]:
@@ -197,8 +215,12 @@ def _validate_visibility(item: dict[str, Any], beat: dict[str, Any], bible: dict
     content = item.get("content")
     if not isinstance(scene_id, str) or not scene_id.strip():
         raise ValueError(f"beat {beat['beat']} scene_id is missing")
-    if shot_type not in {"character", "object", "environment"}:
+    # Legacy shot values (character/object) normalize onto the locked
+    # grammar; anything else unknown is invalid.
+    shot_type = LEGACY_SHOT_TYPES.get(shot_type, shot_type)
+    if shot_type not in SHOT_TYPES:
         raise ValueError(f"beat {beat['beat']} has an invalid shot_type")
+    item["shot_type"] = shot_type  # artifacts carry the locked grammar
     if not isinstance(character_ids, list) or any(not isinstance(value, str) for value in character_ids):
         raise ValueError(f"beat {beat['beat']} visible_character_ids are missing")
     if not isinstance(prop_ids, list) or any(not isinstance(value, str) for value in prop_ids):
@@ -225,12 +247,18 @@ def _validate_visibility(item: dict[str, Any], beat: dict[str, Any], bible: dict
         raise ValueError(f"beat {beat['beat']} references an unknown visible character")
     if len(set(prop_ids)) != len(prop_ids) or any(value not in props for value in prop_ids):
         raise ValueError(f"beat {beat['beat']} references an unknown visible prop")
-    if shot_type == "character" and not character_ids:
-        raise ValueError(f"beat {beat['beat']} character shot has no visible character")
-    if shot_type == "object" and (not prop_ids or character_ids):
-        raise ValueError(f"beat {beat['beat']} object shot has conflicting visibility")
+    if len(prop_ids) > MAX_PROPS_PER_SHOT:
+        raise ValueError(f"beat {beat['beat']} shows more than {MAX_PROPS_PER_SHOT} important props")
+    if shot_type in {"wide", "glimpse_pov"} and not character_ids:
+        raise ValueError(f"beat {beat['beat']} {shot_type} shot has no visible character")
+    if shot_type == "object_closeup" and (not prop_ids or character_ids):
+        raise ValueError(f"beat {beat['beat']} object_closeup shot has conflicting visibility")
+    if shot_type == "hand_closeup" and (not character_ids or not prop_ids):
+        raise ValueError(f"beat {beat['beat']} hand_closeup shot needs a visible character and prop")
     if shot_type == "environment" and (character_ids or prop_ids):
         raise ValueError(f"beat {beat['beat']} environment shot has conflicting visibility")
+    if shot_type == "metaphor" and (character_ids or prop_ids):
+        raise ValueError(f"beat {beat['beat']} metaphor shot has conflicting visibility")
     unselected_character = _mentions_unselected(content, set(character_ids), bible["characters"], "id")
     if unselected_character:
         raise ValueError(f"beat {beat['beat']} content mentions unselected character {unselected_character}")
@@ -272,26 +300,115 @@ def _apply_prop_changes(state: dict[str, list[dict[str, str]]], changes: list[di
     return updated
 
 
-def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any], prop_state: dict[str, list[dict[str, str]]]) -> str:
+_HEADER_IMPOSTOR_PHRASES = (
+    "same style as before", "same style as above", "same as before",
+    "previous prompt", "earlier prompt", "style as before",
+)
+
+
+def _clean_content(content: str) -> str:
+    """Gemini supplies scene content only; it must never smuggle its own
+    header/style wording into the slot after the locked "Scene: "."""
+    text = content.strip()
+    if text.startswith(LOCKED_FLOW_HEADER.strip()):
+        text = text[len(LOCKED_FLOW_HEADER.strip()):].strip()
+    text = text.replace(LOCKED_FLOW_HEADER.strip(), " ")
+    while text.lower().startswith("scene:"):
+        text = text[len("scene:"):].strip()
+    lowered = text.lower()
+    for phrase in _HEADER_IMPOSTOR_PHRASES:
+        if phrase in lowered:
+            text = re.sub(re.escape(phrase), "", text, flags=re.IGNORECASE)
+            lowered = text.lower()
+    return " ".join(text.split()).strip()
+
+
+def _character_details(bible: dict[str, Any], character_ids: list[str]) -> str:
     characters = {item["id"]: item for item in bible["characters"]}
+    parts = []
+    for identifier in character_ids:
+        character = characters[identifier]
+        detail = character["appearance_en"].strip().rstrip(" .")
+        extras = []
+        if character.get("age_stage"):
+            extras.append(f"age stage: {character['age_stage'].strip()}")
+        if character.get("identifying_marker"):
+            extras.append(f"identifying marker: {character['identifying_marker'].strip()}")
+        if extras:
+            detail += " (" + "; ".join(extras) + ")"
+        parts.append(detail)
+    return "; ".join(parts)
+
+
+def _prop_details(bible: dict[str, Any], decision: dict[str, Any], prop_state: dict[str, list[dict[str, str]]]) -> str:
     props = {item["id"]: item for item in bible["props"]}
+    parts = []
+    for identifier in decision["visible_prop_ids"]:
+        prop = props[identifier]
+        detail = f"{prop['name']}: {prop['appearance_en'].strip().rstrip(' .')}"
+        states = "; ".join(f"{item['name']}: {item['value']}" for item in prop_state.get(identifier, []))
+        if states:
+            detail += f" (established state: {states})"
+        parts.append(detail)
+    return "; ".join(parts)
+
+
+def _finalize_prompt(decision: dict[str, Any], bible: dict[str, Any], prop_state: dict[str, list[dict[str, str]]]) -> str:
+    """Assemble one standalone prompt: locked header + Visual Bible
+    injections (locked setting layout, character/costume, fixed props,
+    palette mood, forbidden anachronisms, close-up mitten rule) + the
+    Gemini scene content after "Scene: "."""
+    shot_type = LEGACY_SHOT_TYPES.get(decision["shot_type"], decision["shot_type"])
     locations = {item["id"]: item for item in bible["locations"]}
     location = locations[decision["location_id"]]
     visible_features = [location["features_en"][int(identifier.rsplit(":", 1)[1])] for identifier in decision["visible_location_feature_ids"]]
-    location_text = f"Location: {location['name']}. Visible defining features: {'; '.join(visible_features)}." if visible_features else f"Location: {location['name']}."
-    has_character = decision["shot_type"] == "character" or bool(decision.get("visible_character_ids"))
-    if decision["shot_type"] == "character":
-        details = " ".join(characters[identifier]["appearance_en"] for identifier in decision["visible_character_ids"])
-        subject = f"Visible stick figure character details: {details}."
-    elif decision["shot_type"] == "object":
-        details = "; ".join(f"{props[identifier]['name']}: {props[identifier]['appearance_en'].rstrip(' .')}" for identifier in decision["visible_prop_ids"])
-        states = "; ".join(f"{item['name']}: {item['value']}" for identifier in decision["visible_prop_ids"] for item in prop_state.get(identifier, []))
-        state_text = f" Established state: {states}." if states else ""
-        subject = f"Object-only shot. Show only these visible objects: {details}.{state_text} Show nothing else."
-    else:
-        subject = "Environment-only shot. Show only the setting itself, in clean detail. Show nothing else."
-    content = decision["content"].strip().rstrip(" .")
-    return f"{_style_header(bible, has_character)} {location_text} {subject} {content}. no text, no letters, no numbers, no watermark"
+    location_text = f"Location: {location['name']}."
+    if visible_features:
+        location_text += f" Visible defining features: {'; '.join(feature.rstrip(' .') for feature in visible_features)}."
+    layout = (location.get("layout") or "").strip()
+    if layout:
+        location_text += f" Locked layout: {layout.rstrip('.')}."
+    scenes = {item["id"]: item for item in bible.get("scenes", [])}
+    scene = scenes.get(decision.get("scene_id"), {})
+    mood = (scene.get("palette_mood") or bible.get("style", {}).get("palette_mood") or "").strip()
+    mood_text = f" Palette mood: {mood.rstrip('.')}." if mood else ""
+    character_ids = decision.get("visible_character_ids", [])
+    if shot_type == "wide":
+        subject = (f"Wide shot, character in the world, full body, setting readable. "
+                   f"{MIN_STICKMAN_DESCRIPTION}: {_character_details(bible, character_ids)}.")
+    elif shot_type == "glimpse_pov":
+        subject = (f"Glimpse/POV shot: over-the-shoulder or face reaction close-up, face upright, "
+                   f"both dot eyes side by side, small visible mouth. {_character_details(bible, character_ids)}.")
+    elif shot_type == "hand_closeup":
+        subject = (f"Hand close-up: a white mitten hand on a thin black stick arm, sleeve matching "
+                   f"the costume ({_character_details(bible, character_ids)}), interacting with the prop. "
+                   f"Visible objects: {_prop_details(bible, decision, prop_state)}. {MITTEN_HAND_RULE}")
+    elif shot_type == "object_closeup":
+        subject = (f"Object close-up: the important prop alone, large in frame, no people. "
+                   f"Show only these visible objects: {_prop_details(bible, decision, prop_state)}. "
+                   f"{MITTEN_HAND_RULE} Show nothing else.")
+    elif shot_type == "metaphor":
+        subject = ("Metaphor shot: inner state only, visualized with glowing memory orbs, "
+                   "a thought bubble and soft emotion marks; no real-world scene, no characters.")
+    else:  # environment
+        subject = ("Environment shot: place only, richly detailed setting, no characters. "
+                   "Show only the setting itself in clean detail. Show nothing else.")
+    forbidden = [item.strip() for item in bible.get("forbidden_anachronisms", []) if isinstance(item, str) and item.strip()]
+    forbidden_text = f" Avoid these anachronisms for this era and country: {'; '.join(forbidden)}." if forbidden else ""
+    content = _clean_content(decision["content"])
+    if not content:
+        raise ValueError(f"beat content is empty after removing style wording")
+    return f"{LOCKED_FLOW_HEADER}{location_text}{mood_text} {subject}{forbidden_text} {content.rstrip('.')}."
+
+
+def _validate_shot_sequence(items: list[dict[str, Any]]) -> None:
+    """No shot type may repeat more than twice in a row over consecutive beats."""
+    ordered = sorted((item for item in items if isinstance(item.get("beat"), int) and not isinstance(item.get("beat"), bool)), key=lambda item: item["beat"])
+    normalized = [(item["beat"], LEGACY_SHOT_TYPES.get(item.get("shot_type"), item.get("shot_type"))) for item in ordered]
+    for index in range(len(normalized) - 2):
+        (b1, t1), (b2, t2), (b3, t3) = normalized[index:index + 3]
+        if t1 == t2 == t3 and b2 == b1 + 1 and b3 == b2 + 1:
+            raise ValueError(f"shot type '{t1}' repeats more than twice in a row (beats {b1}-{b3}); vary the shots")
 
 
 def _shot_key(prompt: str) -> str:
@@ -301,7 +418,7 @@ def _shot_key(prompt: str) -> str:
 def _continuity_context(batches: list[dict[str, Any]], beat_by_number: dict[int, dict[str, Any]]) -> list[dict[str, str | int]]:
     accepted = [item for batch in batches for item in batch.get("prompts", [])]
     return [
-        {"beat": item["beat"], "summary": item["prompt"]}
+        {"beat": item["beat"], "shot_type": item.get("shot_type"), "summary": item["prompt"]}
         for item in accepted[-3:]
         if item["beat"] in beat_by_number
     ]
@@ -318,22 +435,28 @@ def _validate_repeated_shots(prompts: list[dict[str, Any]], prior: list[dict[str
 
 
 def _content_direction() -> str:
-    """Unified content direction for every beat (theory and history alike)."""
-    return ("Content direction: explain the actual idea or event in this beat with a clear concrete "
-            "example, comparison or visual metaphor when appropriate; depict narrated settings and "
-            "periods coherently, preferring details supported by the script, avoiding unsupported "
-            "specificity and obvious modern items where the script does not support them; do not "
-            "invent mechanisms, evidence, conclusions or story events, and do not require written "
-            "labels for the visual to make sense.\n")
+    """Shot-grammar direction for every beat (locked header is added by code)."""
+    return ("Content direction: one clear focal action per beat; explain the actual idea or event in "
+            "this beat with a clear concrete example, comparison or visual metaphor when appropriate; "
+            "depict narrated settings and periods coherently using only details supported by the script "
+            "and the approved Visual Bible (scenario, costumes as visual features, locked setting "
+            "layout, fixed prop designs/colours); avoid forbidden anachronisms and unsupported "
+            "specificity; do not invent mechanisms, evidence, conclusions or story events, and do not "
+            "require written labels for the visual to make sense. Content is only the scene action "
+            "sentence(s) after the locked header — never write style wording, framing, aspect ratio "
+            "or any header text yourself, and never refer to other prompts (\"same style as before\" "
+            "is forbidden; every prompt is standalone).\n")
 
 
 def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: list[str], continuity: list[dict[str, Any]] | None = None, prop_state: dict[str, list[dict[str, str]]] | None = None, feedback: str | None = None) -> str:
     context = {
+        "scenario": bible.get("scenario", {}),
         "style": canonical_style_block(bible.get("style")),
         "characters": bible["characters"],
         "props": bible["props"],
         "locations": bible["locations"],
         "scenes": [],
+        "forbidden_anachronisms": bible.get("forbidden_anachronisms", []),
         "genres": genres,
     }
     locations = {location["id"]: location for location in bible["locations"]}
@@ -345,11 +468,10 @@ def _batch_prompt(beats: list[dict[str, Any]], bible: dict[str, Any], genres: li
     prop_state = prop_state or {}
     retry = f"\nValidation feedback to correct only this batch: {feedback}" if feedback else ""
     return f"""Choose a coherent visibility decision and scene-specific content for each supplied narration beat.
-Return JSON only as {{"prompts":[{{"beat": number, "scene_id": string, "shot_type": "character|object|environment", "visible_character_ids": [string], "visible_prop_ids": [string], "visible_location_feature_ids": [string], "content": string}}]}}.
+Return JSON only as {{"prompts":[{{"beat": number, "scene_id": string, "shot_type": "wide|glimpse_pov|object_closeup|hand_closeup|environment|metaphor", "visible_character_ids": [string], "visible_prop_ids": [string], "visible_location_feature_ids": [string], "content": string}}]}}.
 Select an existing scene_id using the beat and narration context; never infer identity from location-name equality or beat number.
 For the selected scene, select only visible location feature IDs; a close-up may select none. Do not copy all location features into every shot.
-Use shot_type character only with one or more visible_character_ids; a character shot may also include visible_prop_ids when the person is interacting with a prop. For an object-focused action, use shot_type character with the interacting character ID and prop ID, and describe the hand/action in content. Use shot_type object only with one or more visible_prop_ids and no characters; object-only means no visible person, hand, or other character. For example: object-only = shot_type object, visible_prop_ids ["prop-key"], visible_character_ids []; object-focused action = shot_type character, visible_character_ids ["char-explorer"], visible_prop_ids ["prop-key"].
-Use environment only with no visible characters and no visible props. An environment may show only a setting.
+Locked shot grammar — the stickman does not need to appear in every shot; vary shots cinematically and NEVER use the same shot_type more than twice in a row (check CONTINUITY_LAST_THREE_ACCEPTED shot types and vary within this batch): wide = character in the world, full body, setting readable (one or more visible_character_ids, may include interacting props); glimpse_pov = over-the-shoulder, POV or face reaction close-up, face upright with both dot eyes side by side and a small visible mouth (one or more visible_character_ids); object_closeup = the important prop alone, large, no people (one to three visible_prop_ids, no visible_character_ids); hand_closeup = white mitten hand on a thin black stick arm interacting with the prop, sleeve matching the costume (one or more visible_character_ids AND one to three visible_prop_ids); environment = place only, no characters and no props; metaphor = inner state only, visualized with glowing memory orbs, a thought bubble or emotion marks (no visible characters or props). Maximum three important props per shot. Follow each scene's planned_shot_type when it fits the beat.
 Content must describe only the current scene event and must not include style, framing, aspect ratio, ending restrictions, or complete prompt boilerplate.
 Do not mention unselected characters or props in content. Preserve each beat's event and do not invent or reveal later events.
 {_content_direction()}
@@ -777,7 +899,9 @@ def live_flow_status(job_folder: Path, *, config: dict[str, Any] | None = None) 
                               "available_beats": 0, "reviewed_batches": [], "remaining_batches": 0,
                               "h2_needed": True, "h2_live_valid": False, "official_ready": False,
                               "official_mode": None, "draft_ready": False, "draft": None, "error": None,
-                              "style_id": STYLE_ID, "style_version": STYLE_VERSION}
+                              "style_id": STYLE_ID, "style_version": STYLE_VERSION,
+                              "visual_bible_status": "none", "visual_bible_approved": False,
+                              "visual_bible_needed": True}
     try:
         job = read_json(folder / "job.json")
         beats = read_json(folder / "voice_job" / "beats.json")
@@ -799,7 +923,17 @@ def live_flow_status(job_folder: Path, *, config: dict[str, Any] | None = None) 
     # Legacy saved flow_style selections in job.json are ignored entirely.
     bible_valid = bool(script and _live_bible_valid(script, genres, bible, model))
     status.update({"h2_live_valid": bible_valid, "h2_needed": not bible_valid})
-    official = read_flow_prompts_for_job(folder, config=config)
+    try:
+        vb = get_visual_bible_for_job(folder)
+        status.update(visual_bible_status=vb.get("status", "none"),
+                      visual_bible_approved=vb.get("status") == "approved",
+                      visual_bible_needed=vb.get("status") != "approved")
+    except Exception:
+        pass  # status reporting must never break the UI
+    try:
+        official = read_flow_prompts_for_job(folder, config=config)
+    except Exception:
+        official = {"ready": False}  # e.g. Visual Bible not proposed yet
     status.update({"official_ready": bool(official.get("ready")), "official_mode": official.get("mode")})
     if official.get("ready") and official.get("mode") == "live":
         status.update({"remaining_batches": 0, "available_beats": total, "reviewed_batches": list(range(1, total_batches + 1))})
@@ -849,6 +983,13 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
     config = dict(config or settings())
     validation_retries = max(0, int(config.get("flow_validation_retries", 1)))
     live = (mode or ("live" if not config.get("stub_mode", True) else "stub")) == "live"
+    # Visual Bible approval gate: paid/live beat-prompt generation must not
+    # run until the owner approved the current bible content for this job.
+    # (Offline stub generation is not paid generation and stays ungated so
+    # the local pipeline/tests keep working; the UI live action and the
+    # pipeline's live image_prompts stage both pass through here.)
+    if live:
+        require_visual_bible_approved(folder)
     mode_name = "live" if live else "stub"
     model = str(config.get("model", "gemini-2.5-flash" if live else "stub"))
     key = _cache_key(script, genres, beats, bible, model, mode_name)
@@ -932,6 +1073,7 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
                         finalized.append({"beat": item["beat"], "prompt": prompt, "shot_type": decision["shot_type"], "prop_state_changes": item["prop_state_changes"]})
                     prior = [item for batch in batches for item in batch.get("prompts", [])]
                     _validate_repeated_shots(finalized, prior)
+                    _validate_shot_sequence([*prior[-2:], *finalized])
                     prompts = finalized
                     next_state = batch_state
                     break
@@ -958,20 +1100,26 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
         else:
             prompts = []
             for beat in selected:
+                # Offline stub: alternate environment/metaphor so the locked
+                # shot grammar (never the same type twice in a row) holds
+                # without inventing characters or props the bible lacks.
+                stub_shot = "environment" if beat["beat"] % 2 else "metaphor"
                 decision = {
                     "scene_id": bible["scenes"][0]["id"],
                     "location_id": bible["scenes"][0]["location_id"],
                     "visible_location_feature_ids": [],
-                    "shot_type": "environment",
+                    "shot_type": stub_shot,
                     "visible_character_ids": [],
                     "visible_prop_ids": [],
                     "prop_state_changes": [],
-                    "content": f"Offline sample visual description unavailable for beat {beat['beat']}; use the narration beat as editorial reference only.",
+                    "content": (f"Offline sample: the story setting for beat {beat['beat']} in clean detail." if stub_shot == "environment"
+                                else f"Offline sample: a glowing memory orb drifting for beat {beat['beat']} as a quiet inner-state metaphor."),
                 }
                 prompt = _finalize_prompt(decision, bible, prop_state)
                 prompts.append({"beat": beat["beat"], "prompt": prompt, "shot_type": decision["shot_type"]})
             prior = [item for batch in batches for item in batch.get("prompts", [])]
             _validate_repeated_shots(prompts, prior)
+            _validate_shot_sequence([*prior[-2:], *prompts])
         if live:
             prop_state = next_state
         batches.append({"batch": batch_number, "start_beat": requested[0], "end_beat": requested[-1],

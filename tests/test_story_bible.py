@@ -137,7 +137,7 @@ def test_location_schema_version_invalidates_existing_cache(tmp_path):
     folder = make_job(tmp_path)
     adapter = FakeAdapter()
     first = build_story_bible_for_job(folder, adapter=adapter, config={"stub_mode": False, "model": "fake-model"})
-    assert first["prompt_version"] == "h2-story-bible-v3"
+    assert first["prompt_version"] == "h2-story-bible-v4"
     saved = json.loads((folder / "voice_job" / "story_bible.json").read_text(encoding="utf-8"))
     saved["prompt_version"] = "h2-story-bible-v1"
     (folder / "voice_job" / "story_bible.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")

@@ -87,13 +87,18 @@ def test_h2_auto_genre_stub_and_prompt(tmp_path):
 
 
 def test_unified_stickman_texts():
-    # One canonical character treatment and one scene treatment; the scene
-    # text carries no character phrasing at all.
-    assert "stick figures with round heads" in CHARACTER_STYLE_TEXT
-    assert "visual metaphor" in CHARACTER_STYLE_TEXT
-    for word in ("stickman", "stick figure", "character", "person", "people", "human"):
+    # Locked storybook texts: large-head stickman characters inside a richly
+    # detailed world; the no-character scene text excludes figures.
+    assert "very large white round" in CHARACTER_STYLE_TEXT
+    assert "era-accurate costumes" in CHARACTER_STYLE_TEXT
+    assert "richly detailed" in SCENE_STYLE_TEXT
+    for word in ("stickman", "stick figure", "person", "people", "human"):
         assert word not in SCENE_STYLE_TEXT.lower()
+    assert SCENE_STYLE_TEXT.rstrip(" .").endswith("no characters")
     assert json.dumps({"id": STYLE_ID}) == '{"id": "stickman"}'
+    from app.story_bible import LOCKED_FLOW_HEADER
+    assert LOCKED_FLOW_HEADER.startswith("Clean digital storybook illustration")
+    assert LOCKED_FLOW_HEADER.endswith("Scene: ")
 
 
 def _h3_folder(tmp_path: Path, genres):
@@ -218,13 +223,9 @@ def test_unified_treatment_reaches_h2_and_h3_prompt():
 
     bible = {"style": {"id": "A7", "palette": "muted sage and ivory", "lighting": "dim vintage light",
                         "background": "richly drawn vintage street"}}
-    char_header = _style_header(bible, has_character=True)
-    assert char_header.startswith("Minimalist hand-drawn stickman explainer still")
-    assert "muted sage" in char_header.lower()  # legacy palette wording kept
-    scene_header = _style_header(bible, has_character=False)
-    assert scene_header.startswith("Minimalist hand-drawn explainer still")
-    for word in ("stickman", "stick figure", "character", "person", "people", "human"):
-        assert word not in scene_header.lower()
+    from app.story_bible import LOCKED_FLOW_HEADER
+    assert _style_header(bible, has_character=True) == LOCKED_FLOW_HEADER
+    assert _style_header(bible, has_character=False) == LOCKED_FLOW_HEADER
     prompt = _prompt(MYSTERY_SCRIPT, [])
     assert "MUST use exactly" not in prompt and CHARACTER_STYLE_TEXT in prompt
     batch = _batch_prompt([], {"characters": [], "props": [], "locations": [], "scenes": [],

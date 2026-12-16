@@ -17,9 +17,11 @@ from app.llm import LLM
 from app.main import app
 from app.story_bible import (
     CHARACTER_STYLE_TEXT,
+    LOCKED_FLOW_HEADER,
     SCENE_STYLE_TEXT,
     STYLE_ID,
     STYLE_REASON_MY,
+    approve_visual_bible_for_job,
     build_story_bible_for_job,
 )
 from app.stages import image_prompts as image_prompts_stage
@@ -96,8 +98,9 @@ def test_same_image_prompts_entry_path_resolves_unified_style(tmp_path, monkeypa
 
     artifact = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     prompt = artifact["batches"][0]["prompts"][0]["prompt"]
-    # Stub H3 decisions are environment shots -> scene (no-character) header.
-    assert prompt.startswith(SCENE_STYLE_TEXT.rstrip(" ."))
+    # Stub H3 alternates environment/metaphor; every prompt starts with the
+    # exact locked header regardless of shot type.
+    assert prompt.startswith(LOCKED_FLOW_HEADER)
     assert artifact["style_id"] == STYLE_ID
 
     detail = TestClient(app).get(f"/api/jobs/{job['id']}").json()
@@ -161,6 +164,9 @@ def test_stage_entry_creates_adapter_for_implicit_live_mode(tmp_path, monkeypatc
         "stub_mode": False, "model": "test-model", "provider": "gemini",
         "gemini_api_key": "test-key", "retry": {"max_attempts": 1, "backoff_seconds": 0}})
     job, folder = _make_job(tmp_path, web_store, legacy_style_id)
+    # Owner flow: propose (build) + approve the Visual Bible before live H3.
+    build_story_bible_for_job(folder, adapter=fake, config={"model": "test-model"}, mode="live")
+    approve_visual_bible_for_job(folder)
 
     result = image_prompts_stage.run({**job, "_job_folder": str(folder)}, {})
     assert result["status"] == "completed" and result["data"]["mode"] == "live"
@@ -168,7 +174,7 @@ def test_stage_entry_creates_adapter_for_implicit_live_mode(tmp_path, monkeypatc
     assert "story_bible" in fake.stages
     artifact = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     assert artifact["style_id"] == STYLE_ID
-    assert artifact["batches"][0]["prompts"][0]["prompt"].startswith(CHARACTER_STYLE_TEXT.rstrip(" ."))
+    assert artifact["batches"][0]["prompts"][0]["prompt"].startswith(LOCKED_FLOW_HEADER)
 
 
 @pytest.mark.parametrize("legacy_style_id", ["B1", "A5"])
@@ -179,6 +185,8 @@ def test_stage_entry_uses_injected_adapter_without_creating_one(tmp_path, monkey
     monkeypatch.setattr(image_prompts_stage, "settings", lambda: {
         "stub_mode": False, "model": "test-model", "retry": {"max_attempts": 1, "backoff_seconds": 0}})
     job, folder = _make_job(tmp_path, web_store, legacy_style_id)
+    build_story_bible_for_job(folder, adapter=fake, config={"model": "test-model"}, mode="live")
+    approve_visual_bible_for_job(folder)
 
     result = image_prompts_stage.run(
         {**job, "_job_folder": str(folder), "image_prompts_adapter": fake}, {})

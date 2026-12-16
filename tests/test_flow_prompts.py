@@ -5,7 +5,18 @@ from pathlib import Path
 import pytest
 
 from app.flow_prompts import BATCH_SIZE, FLOW_RESPONSE_SCHEMA, build_flow_prompts_for_job, read_flow_prompts_for_job
-from app.story_bible import RESPONSE_SCHEMA
+from app.story_bible import LOCKED_FLOW_HEADER, RESPONSE_SCHEMA, approve_visual_bible_for_job
+
+
+def _write_bible(folder, guide):
+    """Write a test bible and approve it (live H3 requires approval)."""
+    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    approve_visual_bible_for_job(folder)
+
+
+def _cycled_shot(beat):
+    """Locked grammar cycle for fakes: no type more than twice in a row."""
+    return {1: "wide", 2: "glimpse_pov", 3: "environment", 0: "metaphor"}[beat % 4]
 
 
 def bible():
@@ -27,6 +38,7 @@ def make_job(tmp_path: Path, count=21):
     (folder / "job.json").write_text(json.dumps({"id": folder.name, "input": {"script": " ".join(texts), "genres": ["documentary"]}}, ensure_ascii=False), encoding="utf-8")
     (voice / "beats.json").write_text(json.dumps({"job_id": folder.name, "beats": [{"beat": index, "text": text, "start_seconds": index - 1, "end_seconds": index, "duration_seconds": 1, "sentence_ids": [f"s{index:03d}"]} for index, text in enumerate(texts, 1)]}, ensure_ascii=False), encoding="utf-8")
     (voice / "story_bible.json").write_text(json.dumps(bible(), ensure_ascii=False), encoding="utf-8")
+    approve_visual_bible_for_job(folder)  # live H3 gate: owner approval first
     return folder
 
 
@@ -41,7 +53,7 @@ class FakeAdapter:
             raise RuntimeError("synthetic provider failure")
         marker = prompt.split("BEATS = ", 1)[1]
         rows = json.loads(marker)
-        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": f"Show the scene for beat {row['beat']}"} for row in rows]})}
+        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": _cycled_shot(row["beat"]), "visible_character_ids": ["char-001"] if _cycled_shot(row["beat"]) in {"wide", "glimpse_pov"} else [], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": f"Show the scene for beat {row['beat']}"} for row in rows]})}
 
 
 def test_reader_uses_published_mode_not_global_stub_default(tmp_path):
@@ -118,7 +130,7 @@ def test_request_exposes_scene_location_feature_ids_and_fake_can_copy_them(tmp_p
         {"id": "scene-001", "order": 1, "location": "first place", "location_id": "loc-a", "character_ids": ["char-001"], "visual_event": "The explorer arrives at the first place."},
         {"id": "scene-002", "order": 2, "location": "second place", "location_id": "loc-b", "character_ids": ["char-001"], "visual_event": "The explorer arrives at the second place."},
     ]
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
     requests = []
 
     class RequestCopyAdapter:
@@ -234,7 +246,7 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     beats["beats"][1]["text"] = "The key rests alone on the table."
     (folder / "job.json").write_text(json.dumps({"id": folder.name, "input": {"script": "The traveller studies the key. The key rests alone on the table.", "genres": ["mystery"]}}, ensure_ascii=False), encoding="utf-8")
     (folder / "voice_job" / "beats.json").write_text(json.dumps(beats, ensure_ascii=False), encoding="utf-8")
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
 
     class MinimalAdapter:
         def generate(self, prompt, **kwargs):
@@ -250,15 +262,11 @@ def test_writer_supplies_standalone_style_and_framing_to_artifact(tmp_path):
     build_flow_prompts_for_job(folder, adapter=MinimalAdapter(), config={"stub_mode": False})
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
     prompts = [item["prompt"] for item in saved["batches"][0]["prompts"]]
-    assert "16:9 landscape" in prompts[0]
-    # Character shot: canonical stickman header, appearance kept verbatim
-    # (no monochrome stripping anymore).
-    assert "Minimalist hand-drawn stickman explainer still" in prompts[0]
+    assert prompts[0].startswith(LOCKED_FLOW_HEADER)
+    assert "Wide shot, character in the world" in prompts[0]
     assert "distinctive red scarf" in prompts[0]
-    assert "16:9 landscape" in prompts[1]
-    assert "Object-only shot" in prompts[1]
-    # Object shot: header omits stickman phrasing entirely.
-    assert "stickman" not in prompts[1].split("Location:")[0].lower()
+    assert prompts[1].startswith(LOCKED_FLOW_HEADER)
+    assert "Object close-up" in prompts[1]
     assert "red scarf" not in prompts[1]
     assert "Show nothing else" in prompts[1]
 
@@ -274,21 +282,23 @@ def test_second_batch_receives_exactly_last_three_accepted_beats(tmp_path):
 
 
 class RepeatedBoundaryAdapter(RecordingAdapter):
+    """Wide shots at beats 19, 20, 21: the third same shot in a row spans
+    the batch boundary and must be rejected by the locked shot grammar."""
     def generate(self, prompt, **kwargs):
         self.requests.append(prompt)
         self.calls += 1
         rows = _rows_from_request(prompt)
         prompts = []
         for row in rows:
-            text = "repeat shot" if (self.calls == 1 and row["beat"] >= 18) or (row["beat"] == 21) else f"unique shot {row['beat']}"
-            prompts.append({"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": text})
+            shot = "glimpse_pov" if (row["beat"] % 3 == 0 and row["beat"] != 21) else "wide"
+            prompts.append({"beat": row["beat"], "scene_id": "scene-001", "shot_type": shot, "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": f"unique shot {row['beat']}"})
         return {"text": json.dumps({"prompts": prompts})}
 
 
-def test_fourth_identical_shot_is_rejected_across_batch_boundary(tmp_path):
+def test_third_same_shot_is_rejected_across_batch_boundary(tmp_path):
     folder = make_job(tmp_path, 21)
     adapter = RepeatedBoundaryAdapter()
-    with pytest.raises(ValueError, match="four consecutive identical shots"):
+    with pytest.raises(ValueError, match="repeats more than twice"):
         build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
     assert adapter.calls == 3
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
@@ -306,7 +316,7 @@ class RetryAdapter(RecordingAdapter):
         rows = _rows_from_request(prompt)
         if self.calls in self.invalid_calls:
             return {"text": '{"prompts": [{"beat": 999, "prompt": "invalid"}]}' }
-        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": f"valid shot {row['beat']}"} for row in rows]})}
+        return {"text": json.dumps({"prompts": [{"beat": row["beat"], "scene_id": "scene-001", "shot_type": "wide" if row["beat"] % 2 else "glimpse_pov", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": [], "prop_state_changes": [], "content": f"valid shot {row['beat']}"} for row in rows]})}
 
 
 def test_invalid_second_batch_retries_once_only(tmp_path):
@@ -355,7 +365,7 @@ def _four_beat_fixture(tmp_path):
     guide["props"] = [{"id": "key", "name": "old key", "appearance_en": "A small old brass key.", "script_facts": "The story includes a key.", "design_choices": "The brass shape stays consistent."}]
     guide["locations"] = [{"id": "loc-house", "name": "old house", "features_en": ["A red door."], "script_facts": "The story names the old house.", "design_choices": "The red door is the visual anchor."}]
     guide["scenes"] = [{"id": f"scene-{index:03d}", "order": index, "location": "old house", "location_id": "loc-house", "character_ids": ["traveller"] if index < 4 else [], "visual_event": text} for index, text in enumerate(texts, 1)]
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
     return folder, texts
 
 
@@ -380,16 +390,17 @@ def test_object_only_and_object_focused_action_have_distinct_valid_contracts(tmp
     })
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False, "flow_validation_retries": 0})
     prompts = [item["prompt"] for item in result["batches"][0]["prompts"]]
-    assert "Object-only shot" in prompts[0] and "Show only these visible objects" in prompts[0]
-    assert "stickman" not in prompts[0].split("Location:")[0].lower()
-    assert "Visible stick figure character details" in prompts[1]
-    assert "Object-only shot" not in prompts[1]
+    assert prompts[0].startswith(LOCKED_FLOW_HEADER)
+    assert "Object close-up" in prompts[0] and "Show only these visible objects" in prompts[0]
+    assert "White mitten hands only" in prompts[0]
+    assert "Wide shot, character in the world" in prompts[1]
+    assert "Object close-up" not in prompts[1]
 
 
 def test_object_shot_with_character_and_prop_is_rejected(tmp_path):
     folder, _ = _four_beat_fixture(tmp_path)
     contradictory = {index: {"shot_type": "object", "visible_character_ids": ["traveller"], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The traveller picks up the key."} for index in range(1, 5)}
-    with pytest.raises(ValueError, match="object shot has conflicting visibility"):
+    with pytest.raises(ValueError, match="object_closeup shot has conflicting visibility"):
         build_flow_prompts_for_job(folder, adapter=VisibilityAdapter(contradictory), config={"stub_mode": False, "flow_validation_retries": 0})
 
 
@@ -429,7 +440,7 @@ def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
     adapter = VisibilityAdapter({
         1: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "prop_state_changes": [], "content": "The traveller arrives at the old house."},
         2: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "prop_state_changes": [], "content": "The traveller hesitates at the closed door."},
-        3: {"shot_type": "character", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "prop_state_changes": [], "content": "The traveller pushes the closed door with both hands."},
+        3: {"shot_type": "glimpse_pov", "visible_character_ids": ["traveller"], "visible_prop_ids": [], "prop_state_changes": [], "content": "The traveller pushes the closed door with both hands."},
         4: {"shot_type": "object", "visible_character_ids": [], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The old key lies on the ground beside the door."},
     })
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
@@ -440,28 +451,31 @@ def test_final_artifact_uses_only_per_beat_visibility_decisions(tmp_path):
     assert "hesitates" in prompts[1]
     assert "both hands" in prompts[2]
     assert "old key" in prompts[3]
-    assert "Visible stick figure character details" not in prompts[3]
-    assert "Object-only shot" in prompts[3]
+    assert "Wide shot" not in prompts[3]
+    assert "Object close-up" in prompts[3]
 
 
 def test_empty_environment_shot_has_no_implicit_entities(tmp_path):
     folder, _ = _four_beat_fixture(tmp_path)
     adapter = VisibilityAdapter({
         1: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The empty hallway is silent."},
-        2: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The empty hallway remains still."},
+        2: {"shot_type": "metaphor", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "A glowing memory orb drifts in the quiet."},
         3: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The closed doorway fills the frame."},
-        4: {"shot_type": "environment", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "The bare ground lies beside the door."},
+        4: {"shot_type": "metaphor", "visible_character_ids": [], "visible_prop_ids": [], "prop_state_changes": [], "content": "A thought bubble forms over the still ground."},
     })
     result = build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
     assert all("old key" not in item["prompt"].lower() for item in result["batches"][0]["prompts"])
-    assert all("Environment-only shot" in item["prompt"] for item in result["batches"][0]["prompts"])
+    prompts = [item["prompt"] for item in result["batches"][0]["prompts"]]
+    assert "Environment shot:" in prompts[0] and "Environment shot:" in prompts[2]
+    assert "Metaphor shot:" in prompts[1] and "Metaphor shot:" in prompts[3]
+    assert all("traveller" not in prompt.lower() for prompt in prompts)
 
 
 def test_contradictory_object_visibility_retries_and_never_completes(tmp_path):
     folder, _ = _four_beat_fixture(tmp_path)
     contradictory = {index: {"shot_type": "object", "visible_character_ids": ["traveller"], "visible_prop_ids": ["key"], "prop_state_changes": [], "content": "The key is shown."} for index in range(1, 5)}
     adapter = VisibilityAdapter(contradictory)
-    with pytest.raises(ValueError, match="object shot has conflicting visibility"):
+    with pytest.raises(ValueError, match="object_closeup shot has conflicting visibility"):
         build_flow_prompts_for_job(folder, adapter=adapter, config={"stub_mode": False})
     assert adapter.calls == 2
     saved = json.loads((folder / "voice_job" / "flow_prompts.json").read_text(encoding="utf-8"))
@@ -482,7 +496,7 @@ def test_location_features_survive_closeup_return_and_batch_boundary(tmp_path):
         *[{"id": f"scene-{index:03d}", "order": index, "location": "station", "location_id": "loc-station-b", "character_ids": [], "visual_event": f"Intervening event {index}."} for index in range(2, 21)],
         {"id": "scene-021", "order": 21, "location": "station", "location_id": "loc-station-a", "character_ids": ["char-001"], "visual_event": "The guard returns to the first station."},
     ]
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
 
     class LocationAdapter(RecordingAdapter):
         def generate(self, prompt, **kwargs):
@@ -496,13 +510,17 @@ def test_location_features_survive_closeup_return_and_batch_boundary(tmp_path):
                 if number in {1, 21}:
                     features = [f"{scene_id}:0"]
                     content = "The guard is at the station with the blue clock above the ticket window."
+                    shot_type, characters = "wide", ["char-001"]
                 elif number == 2:
                     features = []
                     content = "A tight close-up of the guard's hands on a ticket."
+                    shot_type, characters = "glimpse_pov", ["char-001"]
                 else:
                     features = []
                     content = f"Intervening event {number}."
-                decisions.append({"beat": number, "scene_id": scene_id, "shot_type": "character", "visible_character_ids": ["char-001"], "visible_prop_ids": [], "visible_location_feature_ids": features, "prop_state_changes": [], "content": content})
+                    shot_type = "metaphor" if number % 2 else "environment"
+                    characters = []
+                decisions.append({"beat": number, "scene_id": scene_id, "shot_type": shot_type, "visible_character_ids": characters, "visible_prop_ids": [], "visible_location_feature_ids": features, "prop_state_changes": [], "content": content})
             return {"text": json.dumps({"prompts": decisions})}
 
     adapter = LocationAdapter()
@@ -526,7 +544,7 @@ def test_location_scene_and_cross_location_feature_selections_are_rejected(tmp_p
         {"id": "loc-b", "name": "station", "features_en": ["A locker."], "script_facts": "Another station exists.", "design_choices": "The locker distinguishes it."},
     ]
     guide["scenes"] = [{"id": "scene-001", "order": 1, "location": "station", "location_id": "loc-a", "character_ids": ["char-001"], "visual_event": "The guard enters."}]
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
 
     class BadLocationAdapter:
         def __init__(self, scene_id, feature_id): self.scene_id, self.feature_id, self.calls = scene_id, feature_id, 0
@@ -637,7 +655,7 @@ def test_cache_invalidates_when_script_or_bible_changes(tmp_path):
     job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     guide = bible()
     guide["style"]["palette"] = "warm sepia and ink"  # bible change invalidates (a legacy id alone would normalize away)
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
     second = build_flow_prompts_for_job(folder, adapter=adapter, config=config)
     assert second["cache_key"] != first["cache_key"]
     assert adapter.calls == 2
@@ -678,7 +696,7 @@ def test_twenty_beat_draft_has_19_composed_and_one_needs_review_in_order(tmp_pat
     folder = make_job(tmp_path, 20)
     guide = bible()
     guide["props"] = [{"id": "record-book", "name": "record book", "appearance_en": "A bound record book.", "script_facts": "A book exists.", "design_choices": "Stable book."}]
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
     affected = "The explorer reaches toward the record book on the table."
     prompts = []
     for number in range(1, 21):
@@ -722,9 +740,9 @@ def test_twenty_beat_draft_has_19_composed_and_one_needs_review_in_order(tmp_pat
         if number == 7:
             continue
         entry = entries[number]  # entries[0] is the draft header
-        assert "16:9 landscape still image" in entry
+        assert LOCKED_FLOW_HEADER in entry
         assert "Location: room." in entry
-        assert "Visible stick figure character details: A round-headed explorer" in entry
+        assert "A round-headed explorer" in entry
         assert f"observes quiet moment {number} in the room" in entry
 
 
@@ -736,7 +754,7 @@ def test_explicit_continue_advances_past_flagged_batch_without_regenerating_it(t
     folder = make_job(tmp_path, 40)
     guide = bible()
     guide["props"] = [{"id": "record-book", "name": "record book", "appearance_en": "A bound record book.", "script_facts": "A book exists.", "design_choices": "Stable book."}]
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
     complete = folder / "voice_job" / "flow_prompts.json"
     sentinel = b'{"sentinel":"official-output-keep"}'
     complete.write_bytes(sentinel)
@@ -748,7 +766,7 @@ def test_explicit_continue_advances_past_flagged_batch_without_regenerating_it(t
             numbers = [int(n) for n in re.findall(r'"beat": (\d+)', prompt)]
             self.ranges.append((min(numbers), max(numbers)))
             prompts = [{
-                "beat": number, "scene_id": "scene-001", "shot_type": "character",
+                "beat": number, "scene_id": "scene-001", "shot_type": "wide" if number % 2 else "glimpse_pov",
                 "visible_character_ids": ["char-001"], "visible_prop_ids": [],
                 "visible_location_feature_ids": [], "prop_state_changes": [],
                 "content": "The explorer reaches toward the record book on the table." if number == 7 else f"The explorer observes quiet moment {number} in the room.",
@@ -791,7 +809,7 @@ def test_twenty_beat_rejected_response_and_second_attempt_remain_readable(tmp_pa
     folder = make_job(tmp_path, 20)
     guide = bible()
     guide["props"] = [{"id": "record-book", "name": "record book", "appearance_en": "A book.", "script_facts": "A book exists.", "design_choices": "Stable book."}]
-    (folder / "voice_job" / "story_bible.json").write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+    _write_bible(folder, guide)
     payload = {"prompts": []}
     for number in range(1, 21):
         content = "The traveller reaches toward the record book." if number == 1 else f"The traveller observes scene {number}."
