@@ -1,5 +1,6 @@
-"""Task 001: locked storybook header, Visual Bible approval gate, shot grammar."""
+"""Task 001/005: locked header, automatic Visual Bible (no approval gate), shot grammar."""
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -185,18 +186,17 @@ def test_shot_grammar_rejections():
 
 # ---------------------------------------------------------------- approval gate
 
-def test_gate_blocks_live_generation_until_approved(tmp_path):
+def test_generation_not_blocked_by_unapproved_bible(tmp_path):
+    # Task 005: the approval gate is gone — an unapproved (pending) bible
+    # generates exactly like an approved one.
     folder = make_job(tmp_path, 2)  # make_job approves; remove approval to simulate pending
     approval = folder / "voice_job" / "visual-bible-approval.json"
     approval.unlink()
     assert get_visual_bible_for_job(folder)["status"] == "pending"
-    with pytest.raises(ValueError, match="Visual Bible approval is required"):
-        require_visual_bible_approved(folder)
-    with pytest.raises(ValueError, match="Visual Bible approval is required"):
-        build_flow_prompts_for_job(folder, adapter=FakeAdapter(), config={"stub_mode": False, "model": "m"})
-    approve_visual_bible_for_job(folder)
     result = build_flow_prompts_for_job(folder, adapter=FakeAdapter(), config={"stub_mode": False, "model": "m"})
     assert result["completed_batches"] == 1
+    # Generation does not need (or create) an approval sidecar.
+    assert get_visual_bible_for_job(folder)["status"] == "pending"
 
 
 def test_edit_resets_approval_and_preserves_cache_metadata(tmp_path):
@@ -215,8 +215,6 @@ def test_edit_resets_approval_and_preserves_cache_metadata(tmp_path):
     assert saved["status"] == "pending"
     assert saved["bible"]["cache_key"] == cache_key  # H2 stay on the owner edit
     assert saved["bible"]["characters"][0]["appearance_en"].startswith("An explorer with a distinctive blue hat.")
-    with pytest.raises(ValueError, match="Visual Bible approval is required"):
-        require_visual_bible_approved(folder)
     approve_visual_bible_for_job(folder)
     assert get_visual_bible_for_job(folder)["status"] == "approved"
 
@@ -240,7 +238,7 @@ def vb_web(tmp_path, monkeypatch):
 
 
 def _web_job(store, tmp_path):
-    state = store.create({"script": "The traveller finds a brass key on the old street."})
+    state = store.create({"script": "The traveller finds a brass key. He smiles at the old street."})
     folder = tmp_path / "jobs" / state["id"]
     voice = folder / "voice_job"
     voice.mkdir(parents=True, exist_ok=True)
@@ -253,39 +251,54 @@ def _web_job(store, tmp_path):
     return state["id"], folder
 
 
-def test_web_propose_approve_and_live_gate(tmp_path, vb_web):
+class _AutoBibleFake:
+    """Live fake: H2 bible JSON when asked for the bible, beat prompts otherwise."""
+
+    def generate(self, *args, **kwargs):
+        prompt = kwargs.get("prompt") or next(a for a in reversed(args) if isinstance(a, str))
+        if "story_summary" in prompt:
+            return {"text": json.dumps(rich_bible())}
+        rows = json.loads(prompt.split("BEATS = ", 1)[1].splitlines()[0])
+        prompts = [{"beat": row["beat"], "scene_id": "scene-001",
+                    "shot_type": "wide" if row["beat"] % 2 else "glimpse_pov",
+                    "visible_character_ids": ["traveller"], "visible_prop_ids": [],
+                    "visible_location_feature_ids": ["scene-001:0"], "prop_state_changes": [],
+                    "content": f"Scene {row['beat']} unfolds."} for row in rows]
+        return {"text": json.dumps({"prompts": prompts})}
+
+
+def test_web_generate_live_auto_bible_no_gate(tmp_path, vb_web, monkeypatch):
+    # Task 005: no bible + no approval must not block live generation; the
+    # bible is generated automatically inside the same confirmed run.
+    monkeypatch.setattr(main, "_make_live_adapter", lambda folder, config: _AutoBibleFake())
     job_id, folder = _web_job(vb_web, tmp_path)
+    assert not (folder / "voice_job" / "story_bible.json").exists()
     client = TestClient(app)
 
     view = client.get(f"/api/jobs/{job_id}/visual-bible").json()
     assert view["status"] == "none" and view["bible"] is None
     assert client.post(f"/api/jobs/{job_id}/visual-bible/approve", json={}).status_code == 422
 
-    # Live generation is blocked before approval (409), preflight agrees.
-    blocked = client.post(f"/api/jobs/{job_id}/flow-prompts/generate-live", json={"confirm": True})
-    assert blocked.status_code == 409 and "Visual Bible" in blocked.json()["detail"]
     preflight = client.get(f"/api/jobs/{job_id}/flow-prompts/live-preflight").json()
-    assert preflight["visual_bible_approved"] is False and preflight["can_start"] is False
+    assert preflight["visual_bible_approved"] is False and preflight["can_start"] is True
 
-    proposed = client.post(f"/api/jobs/{job_id}/visual-bible/propose", json={})
-    assert proposed.status_code == 200 and proposed.json()["status"] == "pending"
-    assert proposed.json()["bible"]["style"]["id"] == "stickman"
-    assert "scenario" in proposed.json()["bible"]
-    # Re-proposing without force returns the same bible (no regeneration).
-    again = client.post(f"/api/jobs/{job_id}/visual-bible/propose", json={}).json()
-    assert again["bible"] == proposed.json()["bible"]
+    started = client.post(f"/api/jobs/{job_id}/flow-prompts/generate-live", json={"confirm": True})
+    assert started.status_code == 202  # never 409 for a missing/unapproved bible
 
-    # Editing resets approval; approving re-enables live generation.
-    edited = json.loads(json.dumps(proposed.json()["bible"]))
-    edited["story_summary"] += " Edited by owner."
-    saved = client.put(f"/api/jobs/{job_id}/visual-bible", json={"bible": edited})
-    assert saved.status_code == 200 and saved.json()["status"] == "pending"
-    assert client.post(f"/api/jobs/{job_id}/flow-prompts/generate-live", json={"confirm": True}).status_code == 409
-
+    deadline = time.time() + 10
+    detail = {}
+    while time.time() < deadline:
+        detail = client.get(f"/api/jobs/{job_id}").json()
+        if (detail.get("flow_prompts") or {}).get("draft_ready"):
+            break
+        time.sleep(0.05)
+    assert (detail.get("flow_prompts") or {}).get("draft_ready") is True
+    assert len(detail["flow_prompts"]["entries"]) == 2
+    # The bible was auto-generated in the same run and stays unapproved —
+    # yet prompts were still produced.
+    assert (folder / "voice_job" / "story_bible.json").is_file()
+    view = client.get(f"/api/jobs/{job_id}/visual-bible").json()
+    assert view["status"] == "pending" and view["bible"]["style"]["id"] == "stickman"
+    # Backend propose/approve endpoints remain for debugging (UI removed).
     approved = client.post(f"/api/jobs/{job_id}/visual-bible/approve", json={})
     assert approved.status_code == 200 and approved.json()["status"] == "approved"
-    preflight = client.get(f"/api/jobs/{job_id}/flow-prompts/live-preflight").json()
-    assert preflight["visual_bible_approved"] is True and preflight["can_start"] is True
-    detail = client.get(f"/api/jobs/{job_id}").json()
-    assert detail["visual_bible_approved"] is True
-    assert detail["flow_visual_bible"]["status"] == "approved"

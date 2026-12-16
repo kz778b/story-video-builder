@@ -21,7 +21,7 @@ from .llm import LLM
 from .story_bible import LOCKED_FLOW_HEADER
 from .story_bible import PROMPT_VERSION as STORY_BIBLE_PROMPT_VERSION
 from .story_bible import COSTUME_COLOUR_WORDS, STYLE_ID, STYLE_VERSION, canonical_style_block, get_visual_bible_for_job
-from .story_bible import require_visual_bible_approved
+from .story_bible import build_story_bible_for_job
 from .story_bible import _validate as validate_story_bible
 from .settings import settings
 
@@ -1402,9 +1402,23 @@ def live_flow_status(job_folder: Path, *, config: dict[str, Any] | None = None) 
 
 
 def export_flow_prompts(view: dict[str, Any]) -> str:
+    """One plain-text file with every prompt in beat order, its timing and
+    (when available) the Burmese narration line above the prompt text."""
     if not view.get("ready"):
         raise ValueError(view.get("error") or "Flow prompt output is not ready.")
-    return "\n".join(f"{index}. {entry['prompt']}" for index, entry in enumerate(view["entries"], 1)) + "\n"
+    blocks = []
+    for entry in view["entries"]:
+        lines = []
+        try:
+            lines.append(f"Beat {entry['beat']} ({float(entry['start_seconds']):.2f}-{float(entry['end_seconds']):.2f}s)")
+        except (KeyError, TypeError, ValueError):
+            lines.append(f"Beat {entry['beat']}")
+        narration = str(entry.get("text") or "").strip()
+        if narration:
+            lines.append(f"Narration: {narration}")
+        lines.append(str(entry["prompt"]))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
 
 
 def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
@@ -1431,17 +1445,22 @@ def build_flow_prompts_for_job(job_folder: Path, *, adapter: Any = None,
     if continue_from_review_draft and max_batches is not None:
         raise ValueError("continue_from_review_draft cannot be combined with max_batches")
     folder = Path(job_folder)
-    script, genres, job, beats, bible = _input(folder)
     config = dict(config or settings())
     validation_retries = max(0, int(config.get("flow_validation_retries", 1)))
     live = (mode or ("live" if not config.get("stub_mode", True) else "stub")) == "live"
-    # Visual Bible approval gate: paid/live beat-prompt generation must not
-    # run until the owner approved the current bible content for this job.
-    # (Offline stub generation is not paid generation and stays ungated so
-    # the local pipeline/tests keep working; the UI live action and the
-    # pipeline's live image_prompts stage both pass through here.)
-    if live:
-        require_visual_bible_approved(folder)
+    # Visual Bible is automatic (Task 005): when the job has none yet,
+    # generate it first as part of this same confirmed run, then continue
+    # to beat prompts. An existing bible file is reused exactly as-is —
+    # never regenerated here, and its approval state never blocks.
+    if not (folder / "voice_job" / "story_bible.json").is_file():
+        try:
+            build_story_bible_for_job(folder, adapter=adapter, config=config,
+                                     mode="live" if live else "stub")
+        except Exception as exc:
+            raise ValueError(
+                "ပုံဖော်ရန် လိုအပ်သော အချက်အလက်ဖိုင် (Visual Bible) ကို အလိုအလျောက် မဖန်တီးနိုင်ပါ။ "
+                f"အင်တာနက်ချိတ်ဆက်မှု (သို့မဟုတ်) Gemini အခြေအနေကို စစ်ဆေးပြီး ထပ်ကြိုးစားပါ။ ({exc})") from exc
+    script, genres, job, beats, bible = _input(folder)
     mode_name = "live" if live else "stub"
     model = str(config.get("model", "gemini-2.5-flash" if live else "stub"))
     key = _cache_key(script, genres, beats, bible, model, mode_name)

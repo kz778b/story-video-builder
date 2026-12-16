@@ -54,7 +54,7 @@ class JobStore:
         self.base = base or jobs_path()
         self.base.mkdir(parents=True, exist_ok=True)
 
-    def create(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def create(self, inputs: dict[str, Any], origin: str | None = None) -> dict[str, Any]:
         import uuid
         job_id = uuid.uuid4().hex[:12]
         timestamp = now()
@@ -64,6 +64,9 @@ class JobStore:
             "approval": None, "error": None,
             "progress": {"current": 0, "total": len(STAGES), "message": "Queued"},
             "cancel_requested": False,
+            # Backwards-compatible marker: "live" owner jobs / "stub" test
+            # jobs created via the API; absent on legacy jobs (shown).
+            **({"origin": origin} if origin else {}),
             "stages": {stage: {"status": StageStatus.PENDING.value, "error": None} for stage in STAGES},
         }
         path = self.base / job_id

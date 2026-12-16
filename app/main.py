@@ -389,9 +389,8 @@ def _run_live_flow(job_id: str) -> None:
         except ValueError as exc:
             message = str(exc)
             lowered = message.lower()
-            if "visual bible approval" in lowered:
-                _set_live_flow_status(job_id, running=False, state="error",
-                                      message_my="Visual Bible ကို အရင် Propose → ကြည့်/ပြင် → Approve လုပ်ပါ။ Approve မလုပ်သေးလျှင် Prompt ထုတ်မရပါ။")
+            if any(marker in lowered for marker in ("visual bible", "အလိုအလျောက် မဖန်တီးနိုင်ပါ")):
+                _set_live_flow_status(job_id, running=False, state="error", message_my=_live_flow_error_my(exc))
             elif any(marker in lowered for marker in ("not valid json", "no text", "returned no text", "prompts list")):
                 _set_live_flow_status(job_id, running=False, state="error", message_my=_live_flow_error_my(exc))
             else:
@@ -435,13 +434,19 @@ def create_job(request: CreateJobRequest) -> dict:
     # and they are ignored rather than rejected (no 422, no style state).
     payload.pop("style_id", None)
     payload.pop("presentation", None)
-    state = store.create(payload)
+    # Origin marker (Task 005): stub/test jobs are stamped so the UI job
+    # list can hide them; owner jobs (live mode, or legacy jobs without
+    # the marker) always show.
+    state = store.create(payload, origin="stub" if settings().get("stub_mode", True) else "live")
     WORKERS.submit(run_job, state["id"])
     return store.load(state["id"])
 
 @app.get("/api/jobs")
 def list_jobs() -> list[dict]:
-    jobs = store.list()
+    # Only real owner jobs in the UI list: positively-marked stub/test
+    # jobs are hidden (they still open by direct link). Legacy jobs
+    # without an origin marker always show.
+    jobs = [job for job in store.list() if job.get("origin") not in {"stub", "test"}]
     for job in jobs:
         job["voice_chunks_exists"] = (store.path(job["id"]) / "voice_job" / "chunks.json").is_file()
         job.update(_voice_fields(store.path(job["id"])))
@@ -694,9 +699,10 @@ def flow_live_preflight(job_id: str) -> dict[str, Any]:
     snapshot = _live_flow_snapshot(job_id)
     running = bool(snapshot and snapshot.get("running"))
     summary = {key: value for key, value in status.items() if key != "draft"}
+    # Visual Bible approval no longer gates anything (Task 005): a missing
+    # bible is generated automatically inside the confirmed run.
     return {**summary, "running": running,
-            "can_start": bool(status.get("beats_available") and status.get("remaining_batches") and not running
-                              and status.get("visual_bible_approved"))}
+            "can_start": bool(status.get("beats_available") and status.get("remaining_batches") and not running)}
 
 @app.put("/api/jobs/{job_id}/flow-style")
 def save_flow_style(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -817,10 +823,9 @@ def start_flow_live(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         store.load(job_id)  # existence check; legacy flow_style is ignored
     except FileNotFoundError as exc:
         raise HTTPException(404, "Job မတွေ့ပါ။") from exc
-    # Visual Bible approval gate: beat prompts (paid) may only start after
-    # the owner approved the current Visual Bible content for this job.
-    if get_visual_bible_for_job(folder).get("status") != "approved":
-        raise HTTPException(409, "Visual Bible ကို အရင် Propose → ကြည့်/ပြင် → Approve လုပ်ပါ။ Approve မလုပ်သေးလျှင် Prompt ထုတ်မရပါ။")
+    # No Visual Bible approval gate (Task 005): if the job has no bible yet
+    # it is generated automatically as part of this same confirmed run;
+    # an existing bible is reused as-is, approved or not.
     # Locked storybook style: no selection is required or accepted. Any
     # legacy style_id in the payload (or a saved flow_style on old jobs)
     # is ignored, never a 422.
