@@ -22,6 +22,7 @@ def settings() -> dict[str, Any]:
     config["root"] = ROOT
     config["gemini_api_key"] = os.getenv("GEMINI_API_KEY")
     config["openrouter_api_key"] = os.getenv("OPENROUTER_API_KEY")
+    config["youtube_api_key"] = os.getenv("YOUTUBE_API_KEY")
     config["stub_mode"] = bool(config.get("stub_mode", True))
     config.setdefault("provider", "gemini")
     config.setdefault("model", "gemini-2.5-flash")

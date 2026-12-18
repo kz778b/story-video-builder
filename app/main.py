@@ -25,6 +25,7 @@ from .settings import settings, ideas_path, model_usage_path, cost_usage_path
 from .costs import CostLedger
 from .quota import DailyModelCounter
 from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, ScriptWriter, ScriptWriterError, SourcePackEngine, SourcePackError, SourcePackStore
+from .seed_bank import SeedBank, SeedBankError
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
@@ -32,6 +33,7 @@ app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 store = JobStore()
 idea_store = IdeaStore(ideas_path())
 source_pack_store = SourcePackStore(ideas_path())
+seed_bank = SeedBank(ROOT, settings())
 pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
 _ACTIVE_JOBS: set[str] = set()
@@ -431,6 +433,43 @@ def index() -> FileResponse:
 @app.get("/ideas", include_in_schema=False)
 def ideas_page() -> FileResponse:
     return FileResponse(ROOT / "static" / "ideas.html")
+
+
+@app.get("/seeds", include_in_schema=False)
+def seeds_page() -> FileResponse:
+    return FileResponse(ROOT / "static" / "seeds.html")
+
+
+@app.get("/api/seeds")
+def list_seeds() -> dict[str, Any]:
+    return seed_bank.summary()
+
+
+@app.post("/api/seeds/refresh")
+def refresh_seed_selection() -> dict[str, Any]:
+    try:
+        return seed_bank.select(seed_bank.refresh(force=False))
+    except SeedBankError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/seeds/confirm")
+def confirm_seed_selection() -> dict[str, Any]:
+    try:
+        return seed_bank.confirm()
+    except SeedBankError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/seeds/extract")
+def extract_seeds(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    ids = payload.get("video_ids") if isinstance(payload, dict) else None
+    if ids is not None and (not isinstance(ids, list) or not all(isinstance(item, str) for item in ids)):
+        raise HTTPException(422, "Video ID စာရင်း မမှန်ပါ။")
+    try:
+        return seed_bank.extract(ids=ids)
+    except SeedBankError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.get("/api/ideas")

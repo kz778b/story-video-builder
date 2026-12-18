@@ -80,3 +80,66 @@ overlay:
   outline_width: 3
   fade_in_seconds: 0.15
   fade_out_seconds: 0.20
+seed_bank:
+  path: seed-bank
+  fill_limits:
+    1: 13
+    2: 13
+    3: 13
+    5: 13
+    6: 8
+  max_selected: 60
+  estimate_usd_per_video: 0.02
+  channels:
+    - {bucket: 1, name: Kurzgesagt, handle: null, usage_note: cross-tagged bucket 6}
+    - {bucket: 1, name: Ancestral Quirks, handle: null, usage_note: ""}
+    - {bucket: 1, name: MinuteEarth, handle: null, usage_note: ""}
+    - {bucket: 1, name: BrainCraft, handle: null, usage_note: ""}
+    - {bucket: 1, name: Chubbyemu, handle: null, usage_note: ""}
+    - {bucket: 1, name: PBS Eons, handle: null, usage_note: ""}
+    - {bucket: 1, name: SciShow, handle: null, usage_note: ""}
+    - {bucket: 2, name: Sprouts, handle: null, usage_note: ""}
+    - {bucket: 2, name: ColdFusion, handle: null, usage_note: ""}
+    - {bucket: 2, name: LEMMiNO, handle: null, usage_note: ""}
+    - {bucket: 2, name: Charisma on Command, handle: null, usage_note: facts only, never its angle}
+    - {bucket: 2, name: How Money Works, handle: null, usage_note: bucket 2 facts only}
+    - {bucket: 2, name: Internet Historian, handle: null, usage_note: ""}
+    - {bucket: 2, name: Barely Sociable, handle: null, usage_note: ""}
+    - {bucket: 2, name: Wendover Productions, handle: null, usage_note: bucket 2 facts only}
+    - {bucket: 3, name: History Matters, handle: null, usage_note: ""}
+    - {bucket: 3, name: Knowledgia, handle: null, usage_note: ""}
+    - {bucket: 3, name: Feature History, handle: null, usage_note: ""}
+    - {bucket: 3, name: Asianometry, handle: null, usage_note: ""}
+    - {bucket: 3, name: OverSimplified, handle: null, usage_note: ""}
+    - {bucket: 3, name: Untold Asia, handle: null, usage_note: ""}
+    - {bucket: 3, name: Fall of Civilizations, handle: null, usage_note: ""}
+    - {bucket: 3, name: Simple History, handle: null, usage_note: ""}
+    - {bucket: 3, name: Invicta, handle: null, usage_note: ""}
+    - {bucket: 5, name: Asian Boss, handle: null, usage_note: ""}
+    - {bucket: 5, name: Voices of the Past, handle: null, usage_note: ""}
+    - {bucket: 5, name: Townsends, handle: null, usage_note: ""}
+    - {bucket: 5, name: Cults to Consciousness, handle: null, usage_note: ""}
+    - {bucket: 5, name: Matt and Julia, handle: null, usage_note: ""}
+    - {bucket: 5, name: Peter Santenello, handle: null, usage_note: ""}
+    - {bucket: 5, name: CNA Insider, handle: null, usage_note: ""}
+    - {bucket: 5, name: Liberty in North Korea, handle: null, usage_note: ""}
+    - {bucket: 5, name: DW Documentary, handle: null, usage_note: ""}
+    - {bucket: 5, name: Absolute History, handle: null, usage_note: ""}
+    - {bucket: 5, name: Modern History TV, handle: null, usage_note: ""}
+    - {bucket: 5, name: Linfamy, handle: null, usage_note: ""}
+    - {bucket: 5, name: Weird History, handle: null, usage_note: small-use fact-only}
+    - {bucket: 5, name: The Armchair Historian, handle: null, usage_note: small-use fact-only}
+    - {bucket: 5, name: toldinstone, handle: null, usage_note: small-use fact-only}
+    - {bucket: 5, name: Tasting History, handle: null, usage_note: small-use fact-only}
+    - {bucket: 5, name: SandRhoman History, handle: null, usage_note: Soldiers' Lives subset only}
+    - {bucket: 6, name: Astrum, handle: null, usage_note: ""}
+    - {bucket: 6, name: Isaac Arthur, handle: null, usage_note: ""}
+    - {bucket: 6, name: Astrum Earth, handle: null, usage_note: ""}
+    - {bucket: 6, name: ScienceClic, handle: null, usage_note: ""}
+    - {bucket: 6, name: Vsauce, handle: null, usage_note: ""}
+    - {bucket: 6, name: CGP Grey, handle: null, usage_note: ""}
+    - {bucket: 6, name: TED-Ed, handle: null, usage_note: ""}
+    - {bucket: 6, name: PBS Space Time, handle: null, usage_note: ""}
+    - {bucket: 6, name: Natural World Facts, handle: null, usage_note: small-use}
+    - {bucket: 6, name: SmarterEveryDay, handle: null, usage_note: small-use}
+    - {bucket: 6, name: Rational Animations, handle: null, usage_note: small-use}
