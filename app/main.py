@@ -21,7 +21,8 @@ from .story_bible import get_visual_bible_for_job, save_visual_bible_for_job
 from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
 from .pipeline import Pipeline, PipelineError
-from .settings import settings, ideas_path, model_usage_path
+from .settings import settings, ideas_path, model_usage_path, cost_usage_path
+from .costs import CostLedger
 from .quota import DailyModelCounter
 from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, ScriptWriter, ScriptWriterError, SourcePackEngine, SourcePackError, SourcePackStore
 
@@ -440,7 +441,9 @@ def list_idea_batches() -> dict[str, Any]:
 @app.get("/api/usage")
 def model_usage() -> dict[str, Any]:
     configured = settings().get("quota_counter_path") or model_usage_path()
-    return DailyModelCounter(configured).snapshot()
+    snapshot = DailyModelCounter(configured).snapshot()
+    snapshot["cost"] = CostLedger(settings().get("cost_usage_path") or cost_usage_path()).summary()
+    return snapshot
 
 
 @app.post("/api/ideas", status_code=201)

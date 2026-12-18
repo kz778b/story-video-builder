@@ -46,8 +46,15 @@ def write_json(path: Path, value: Any) -> None:
     atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 def read_json(path: Path) -> Any:
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    import time
+    for attempt in range(5):
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 class JobStore:
     def __init__(self, base: Path | None = None):

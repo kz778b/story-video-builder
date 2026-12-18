@@ -5,7 +5,9 @@ import time
 
 from .jobs import JobStore
 from .quota import DailyModelCounter
-from .settings import model_usage_path, settings
+from .settings import cost_usage_path, model_usage_path, settings
+from .model_router import OpenRouterClient, OpenRouterError
+from .costs import CostLedger, calculate_cost, utc_timestamp
 
 def sanitize_error(message: str) -> str:
     message = re.sub(r"(?i)(api[_ -]?key|token|authorization|bearer)\s*[:=]\s*[^\s,;}]+", r"\1=[REDACTED]", str(message))
@@ -42,6 +44,10 @@ class LLMResult:
     error_message: str | None = None
     requested_model: str | None = None
     fallback_used: bool = False
+    route: str = "stub"
+    cost_usd: float = 0.0
+    cost_source: str = "estimate"
+    role: str | None = None
 
 
 class Provider(Protocol):
@@ -158,6 +164,24 @@ class GeminiProvider:
                     "sources": [], "grounding_used": False, "error_type": type(exc).__name__,
                     "error_message": str(exc)}
 
+class OpenRouterProvider:
+    def __init__(self, config: dict[str, Any]):
+        key = config.get("openrouter_api_key")
+        if not key:
+            raise RuntimeError("OPENROUTER_API_KEY မတွေ့ပါ။ .env ထဲတွင် ထည့်ပါ။")
+        router = config.get("openrouter") if isinstance(config.get("openrouter"), dict) else {}
+        self.client = OpenRouterClient(key, timeout_seconds=float(router.get("timeout_seconds", 240)))
+        self.config = config
+
+    def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        model = str(kwargs.get("model") or "")
+        router = self.config.get("openrouter") if isinstance(self.config.get("openrouter"), dict) else {}
+        provider = router.get("deepseek_provider") if model.startswith("deepseek/") else None
+        return self.client.generate(prompt, model=model, max_output_tokens=kwargs.get("max_output_tokens"), provider=provider)
+
+    def generate_vision(self, prompt: str, images: list[tuple[str, bytes]], **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("OpenRouter image calls are not enabled in this stage")
+
 def provider_from_config(config: dict[str, Any]) -> Provider:
     if config.get("stub_mode", True):
         return StubProvider()
@@ -178,16 +202,26 @@ class LLM:
         self.provider = provider or provider_from_config(self.config)
         counter_path = self.config.get("quota_counter_path")
         self.counter = counter or DailyModelCounter(counter_path or model_usage_path())
+        self.ledger = CostLedger(self.config.get("cost_usage_path") or cost_usage_path())
+        self._openrouter: OpenRouterProvider | None = None
 
     def resolve_model(self, job_type: str | None = None, model: str | None = None) -> str:
         if model:
             return model
         models = self.config.get("models")
+        roles = self.config.get("roles")
+        if job_type and isinstance(roles, dict) and roles.get(job_type):
+            return str(roles[job_type])
         if job_type and isinstance(models, dict) and models.get(job_type):
             return str(models[job_type])
         return str(self.config.get("model", "gemini-2.5-flash"))
 
     def _fallback_model(self, primary: str) -> str | None:
+        roles = self.config.get("roles")
+        if isinstance(roles, dict) and primary in {str(value) for value in roles.values()}:
+            if primary.startswith("google/"):
+                return primary
+            return None
         models = self.config.get("models")
         if not isinstance(models, dict):
             return None
@@ -211,17 +245,25 @@ class LLM:
     def _log(self, job_id: str, stage: str, result: LLMResult, started: float) -> None:
         input_rate = float(self.config.get("cost_per_million_input_tokens", 0))
         output_rate = float(self.config.get("cost_per_million_output_tokens", 0))
-        record = {"stage": stage, "provider": result.provider, "model": result.model,
-            "attempts": result.attempts, "elapsed_seconds": round(time.monotonic() - started, 3),
-            "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+        configured_prices = self.config.get("openrouter", {}).get("prices", {}) if isinstance(self.config.get("openrouter"), dict) else {}
+        pricing = configured_prices.get(result.model, {}) if isinstance(configured_prices, dict) else {}
+        calculated = calculate_cost(result.input_tokens, result.output_tokens, pricing)
+        cost = result.cost_usd if result.cost_usd else calculated
+        source = result.cost_source if result.cost_usd else ("estimate" if pricing else "unknown")
+        record = {"stage": stage, "role": result.role or stage, "provider": result.provider, "model": result.model,
+            "route": result.route, "attempts": result.attempts, "elapsed_seconds": round(time.monotonic() - started, 3),
+            "timestamp": utc_timestamp(), "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
             "thoughts_tokens": result.thoughts_tokens, "finish_reason": result.finish_reason,
             "prompt_feedback": result.prompt_feedback, "grounding_used": result.grounding_available,
             "source_count": len(result.sources), "error_type": result.error_type,
-            "error_message": result.error_message,
-            "requested_model": result.requested_model, "fallback_used": result.fallback_used,
-            "estimated_cost": result.input_tokens / 1_000_000 * input_rate + result.output_tokens / 1_000_000 * output_rate}
+            "error_message": result.error_message, "requested_model": result.requested_model,
+            "fallback_used": result.fallback_used, "cost_usd": round(cost, 10), "cost_source": source,
+            "estimated_cost": round(cost, 10)}
         self.store.log_usage(job_id, record)
-        print(f"LLM call stage={stage} model={result.model} finish={result.finish_reason} input={result.input_tokens} output={result.output_tokens} thoughts={result.thoughts_tokens} sources={len(result.sources)} error={result.error_type}: {result.error_message or ''}".rstrip(), flush=True)
+        try:
+            self.ledger.append({**record, "job_id": job_id})
+        except Exception as exc:
+            print(f"WARNING: cost logging failed: {sanitize_error(str(exc))}", flush=True)
 
     def _safe_log(self, job_id: str, stage: str, result: LLMResult, started: float) -> None:
         try:
@@ -263,8 +305,16 @@ class LLM:
             for attempt in range(1, max_attempts + 1):
                 try:
                     self.counter.increment(requested_model)
-                    if hasattr(self.provider, "generate"):
-                        payload = self.provider.generate(prompt, model=requested_model, grounded=grounded, json_mode=json_mode,
+                    call_provider: Provider = self.provider
+                    route = "stub" if isinstance(call_provider, StubProvider) else "ai-studio"
+                    if not isinstance(self.provider, StubProvider) and (requested_model.startswith("deepseek/") or requested_model.startswith("openai/") or (requested_model.startswith("google/") and model_index > 0)):
+                        if self._openrouter is None:
+                            self._openrouter = OpenRouterProvider(self.config)
+                        call_provider = self._openrouter
+                        route = "openrouter"
+                    call_model = requested_model.split("/", 1)[1] if route == "ai-studio" and requested_model.startswith("google/") else requested_model
+                    if hasattr(call_provider, "generate"):
+                        payload = call_provider.generate(prompt, model=call_model, grounded=grounded, json_mode=json_mode,
                                                          response_schema=response_schema, max_output_tokens=budget,
                                                          thinking_budget=thinking_budget, timeout_seconds=timeout_seconds)
                     else:
@@ -288,22 +338,30 @@ class LLM:
                     if not text:
                         error_type = error_type or "EmptyResponse"
                         error_message = error_message or "Provider returned no text"
+                        if route == "openrouter":
+                            raise OpenRouterError(f"{error_type}: {error_message}", billed=True)
                         if attempt < max_attempts:
                             time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
                             continue
                         raise RuntimeError(f"{error_type}: {error_message}")
-                    provider_name = self.config.get("provider", "stub") if not isinstance(self.provider, StubProvider) else "stub"
+                    provider_name = "stub" if isinstance(call_provider, StubProvider) else ("openrouter" if route == "openrouter" else self.config.get("provider", "gemini"))
                     result = LLMResult(text, payload.get("input_tokens", 0), payload.get("output_tokens", 0),
                         attempt, provider_name, requested_model, payload.get("sources", []), bool(payload.get("grounding_used")),
                         payload.get("grounding_error"), payload.get("finish_reason"), payload.get("thoughts_tokens", 0),
-                        payload.get("prompt_feedback"), error_type, error_message, primary_model, fallback_used)
+                        payload.get("prompt_feedback"), error_type, error_message, primary_model, fallback_used,
+                        route, float(payload.get("cost_usd") or 0), "api" if payload.get("cost_usd") is not None else "estimate", job_type or stage)
                     self._safe_log(job_id, stage, result, started)
                     return result
                 except Exception as exc:
                     last_error = exc
                     failed = LLMResult("", 0, 0, attempt, self.config.get("provider", "stub"), requested_model,
                         [], False, None, None, 0, None, type(exc).__name__, sanitize_error(str(exc)), primary_model, fallback_used)
+                    failed.route = route
+                    failed.role = job_type or stage
                     self._safe_log(job_id, stage, failed, started)
+                    if isinstance(exc, OpenRouterError) and exc.billed:
+                        abort_routing = True
+                        break
                     if self._is_quota_error(exc):
                         if model_index == 0 and fallback_model:
                             fallback_used = True

@@ -46,7 +46,9 @@ async function refreshUsage() {
   try {
     const data = await api('/api/usage');
     const rows = Object.entries(data.models || {}).map(([model, count]) => `${esc(model)}: ${count}`).join(' · ') || 'မရှိသေးပါ';
-    usageEl.textContent = `ဒီနေ့ model ခေါ်ဆိုမှု ခန့်မှန်းစာရင်း (local estimate): ${rows}`;
+    const cost = data.cost || {};
+    const roleRows = Object.entries(cost.by_role_usd || {}).map(([role, amount]) => `${esc(role)}: $${Number(amount).toFixed(6)}`).join(' · ') || 'မရှိသေးပါ';
+    usageEl.textContent = `ဒီနေ့ model ခေါ်ဆိုမှု ခန့်မှန်းစာရင်း: ${rows} | ဒီနေ့ကုန်ကျစရိတ် $${Number(cost.today_usd || 0).toFixed(6)} | ဒီလ $${Number(cost.month_usd || 0).toFixed(6)} | Role: ${roleRows}`;
   } catch (error) { usageEl.textContent = 'အသုံးပြုမှုစာရင်း မရနိုင်ပါ။'; }
 }
 generateButton.addEventListener('click', async () => { generateButton.disabled = true; messageEl.textContent = 'အကြံများ ထုတ်နေသည်…'; try { await api('/api/ideas', {method: 'POST', body: JSON.stringify({hint: document.querySelector('#idea-hint').value})}); messageEl.textContent = 'အကြံ batch အသစ် ရပါပြီ။'; await refresh(); await refreshUsage(); } catch (error) { messageEl.textContent = `${error.message} ထပ်ကြိုးစားပါ။`; } finally { generateButton.disabled = false; } });
