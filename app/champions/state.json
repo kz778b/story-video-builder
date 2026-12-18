@@ -1,0 +1,12 @@
+{
+  "rounds": [],
+  "reserve": [],
+  "waiting": [],
+  "rejected": [],
+  "progress": {
+    "state": "stale",
+    "running": false,
+    "message_my": "အရင် round ပြတ်တောက်သွားပါသည်။ Round အသစ် စနိုင်ပါပြီ။",
+    "updated_at": "2026-12-18T09:20:50.404014+00:00"
+  }
+}

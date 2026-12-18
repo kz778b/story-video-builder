@@ -56,7 +56,17 @@ def test_stub_round_and_manual_choice(tmp_path: Path):
     assert service.state()['last_choice']['candidate_id'] == chosen['candidate_id']
 
 
-def test_no_auto_regeneration_and_estimate(tmp_path: Path):
+def test_stale_running_state_recovers(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    service = ChampionService(tmp_path, {'stub_mode': True})
+    old = (datetime.now(timezone.utc) - timedelta(minutes=11)).isoformat()
+    service._save({'rounds': [], 'reserve': [], 'waiting': [], 'rejected': [], 'progress': {'state': 'generating', 'running': True, 'updated_at': old}})
+    assert service.is_running() is False
+    assert service.recover_stale() is True
+    assert service.state()['progress']['running'] is False
+
+
+
     service = ChampionService(tmp_path, {'stub_mode': True})
     assert service.estimate()['generation_calls'] == 5
     assert service.state()['rounds'] == []

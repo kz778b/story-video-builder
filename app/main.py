@@ -464,6 +464,9 @@ def list_champions() -> dict[str, Any]:
 @app.post("/api/champions", status_code=202)
 def generate_champions() -> dict[str, Any]:
     state = champion_service.state()
+    if state.get("progress", {}).get("running") and not champion_service.is_running():
+        champion_service.recover_stale()
+        state = champion_service.state()
     if state.get("progress", {}).get("running"):
         raise HTTPException(409, "Judge panel လုပ်ဆောင်နေဆဲဖြစ်ပါသည်။")
     WORKERS.submit(champion_service.run_round)

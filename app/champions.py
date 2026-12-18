@@ -10,6 +10,7 @@ BUCKETS = (1, 2, 3, 5, 6)
 CANDIDATES_PER_BUCKET = 4
 JUDGE_ROLES = ("viewer_judge", "editor_judge", "skeptic_judge")
 ROUND_ESTIMATE_USD = 0.20
+STALE_ROUND_SECONDS = 10 * 60
 
 CANDIDATE_FIELDS = (
     "title_my", "hook_my", "assumed_answer", "mechanism", "layers",
@@ -130,7 +131,25 @@ class ChampionService:
     def state(self) -> dict[str, Any]:
         return _read(self.state_path, {"rounds": [], "reserve": [], "waiting": [], "rejected": [], "progress": {"state": "idle", "running": False}})
 
-    def _llm(self):
+    def is_running(self) -> bool:
+        progress = self.state().get("progress", {})
+        if not progress.get("running"):
+            return False
+        stamp = progress.get("updated_at")
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(stamp))).total_seconds()
+        except (TypeError, ValueError):
+            age = STALE_ROUND_SECONDS + 1
+        return age <= STALE_ROUND_SECONDS
+
+    def recover_stale(self) -> bool:
+        state = self.state()
+        if not state.get("progress", {}).get("running") or self.is_running():
+            return False
+        state["progress"] = {**state.get("progress", {}), "running": False, "state": "stale", "message_my": "အရင် round ပြတ်တောက်သွားပါသည်။ Round အသစ် စနိုင်ပါပြီ။", "updated_at": utc_now()}
+        self._save(state)
+        return True
+
         from .llm import LLM
         from .idea_engine.store import IdeaStore
         return LLM(IdeaStore(self.base), config=self.config, provider=self.llm_factory() if self.llm_factory else None)
