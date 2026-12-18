@@ -265,15 +265,16 @@ class SeedBank:
         if len(selected) > MAX_SELECTED:
             raise SeedBankError("ရွေးချယ်ထားသော video အရေအတွက်သည် ၆၀ ထက် မကျော်ရပါ။")
         wanted = set(ids or [str(item.get("video_id")) for item in selected])
+        explicit_ids = set(ids or [])
         stored = self.seeds()
         by_id = {str(item.get("source_video_id")): item for item in stored["seeds"]}
         failures = []
         self._save_extraction_progress(total=len(wanted), completed=sum(1 for video_id in wanted if by_id.get(video_id, {}).get("status") == "unused"), failed=0, running=True)
         for video in selected:
             video_id = str(video.get("video_id"))
-            if video_id not in wanted or by_id.get(video_id, {}).get("status") == "unused":
+            if video_id not in wanted or (not explicit_ids and by_id.get(video_id, {}).get("status") == "unused"):
                 continue
-            if by_id.get(video_id, {}).get("status") == "extracted":
+            if explicit_ids and video_id not in explicit_ids:
                 continue
             try:
                 if self.config.get("stub_mode", True):
@@ -283,10 +284,9 @@ class SeedBank:
                             "impact": "သိရှိပြီးနောက် ကမ္ဘာကို ကြည့်ပုံ ပြောင်းလဲနိုင်သည်။", "key_facts": ["Offline stub fact 1", "Offline stub fact 2", "Offline stub fact 3"], "status": "unused"}
                 else:
                     llm = self.llm_factory(self, config=self.config)
-                    prompt = ("Extract facts only from this public YouTube video URL. Do not copy its structure, example order, or conclusion. "
-                              "Low media resolution is locked; use the URL as the source reference only. Return JSON with bucket, source_channel, "
-                              "source_video_id, source_title, question, assumed_answer, mechanism, impact, and key_facts (3 to 6 facts).\nURL: " + str(video.get("url")))
-                    result = llm.generate(video_id, "seed_extraction", prompt, json_mode=True, job_type="extraction", retry_empty=False)
+                    prompt = ("Extract factual seed material from the supplied YouTube video. Watch/listen to the video itself and do not infer facts from the URL, title, or generic assumptions. Return JSON with bucket, source_channel, "
+                              "source_video_id, source_title, question, assumed_answer, mechanism, impact, and key_facts (3 to 6 facts). The question must explain a specific surprising event, mechanism, or human detail from this video.\nVideo URL: " + str(video.get("url")))
+                    result = llm.generate(video_id, "seed_extraction", prompt, json_mode=True, job_type="extraction", retry_empty=False, video_url=str(video.get("url") or ""))
                     parsed = json.loads(result.text)
                     if isinstance(parsed, list):
                         objects = [item for item in parsed if isinstance(item, dict)]

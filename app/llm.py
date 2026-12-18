@@ -101,10 +101,13 @@ class GeminiProvider:
         return "flash-lite" not in model.lower() and "flash_lite" not in model.lower()
 
     def generate(self, prompt: str, *, model: str | None = None, grounded: bool = False, json_mode: bool = False,
-                 response_schema: Any = None, max_output_tokens: int | None = None, thinking_budget: int | None = None, timeout_seconds: float | None = None) -> dict[str, Any]:
+                 response_schema: Any = None, max_output_tokens: int | None = None, thinking_budget: int | None = None, timeout_seconds: float | None = None,
+                 video_url: str | None = None) -> dict[str, Any]:
         from google.genai import types
         kwargs: dict[str, Any] = {}
-        if grounded:
+        contents: Any = prompt
+        if video_url:
+            contents = [prompt, types.Part.from_uri(file_uri=video_url, mime_type="video/mp4")]
             kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
         if json_mode:
             kwargs["responseMimeType"] = "application/json"
@@ -120,7 +123,7 @@ class GeminiProvider:
         client = self._client(timeout_seconds)
         try:
             response = client.models.generate_content(
-                model=model or self.model, contents=prompt, config=types.GenerateContentConfig(**kwargs)
+                model=model or self.model, contents=contents, config=types.GenerateContentConfig(**kwargs)
             )
         finally:
             close = getattr(client, "close", None)
@@ -285,7 +288,7 @@ class LLM:
                  json_mode: bool = False, response_schema: Any = None, max_output_tokens: int | None = None,
                  thinking_budget: int | None = None, retry_empty: bool = False,
                  timeout_seconds: float | None = None, job_type: str | None = None,
-                 model: str | None = None) -> LLMResult:
+                 model: str | None = None, video_url: str | None = None) -> LLMResult:
         retry = self.config.get("retry", {})
         primary_model = self.resolve_model(job_type, model)
         if isinstance(self.provider, StubProvider):
@@ -316,7 +319,8 @@ class LLM:
                     if hasattr(call_provider, "generate"):
                         payload = call_provider.generate(prompt, model=call_model, grounded=grounded, json_mode=json_mode,
                                                          response_schema=response_schema, max_output_tokens=budget,
-                                                         thinking_budget=thinking_budget, timeout_seconds=timeout_seconds)
+                                                         thinking_budget=thinking_budget, timeout_seconds=timeout_seconds,
+                                                         video_url=video_url)
                     else:
                         payload = {"text": ""}
                     text = payload.get("text", "")
