@@ -56,6 +56,10 @@ class OpenRouterClient:
         if max_output_tokens is not None:
             body["max_tokens"] = max_output_tokens
         if provider:
+            provider = dict(provider)
+            max_price = provider.get("max_price")
+            if isinstance(max_price, (int, float)):
+                provider["max_price"] = {"prompt": float(max_price), "completion": float(max_price)}
             body["provider"] = provider
         request = urllib.request.Request(
             self.base_url,

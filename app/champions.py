@@ -159,13 +159,20 @@ class ChampionService:
         if self.config.get("stub_mode", True):
             return [_stub_candidate(bucket, index, seeds[index % len(seeds)] if seeds else {}) for index in range(CANDIDATES_PER_BUCKET)]
         prompt = (f"Generate exactly 4 original Burmese story candidate cards for bucket {bucket}. Use only the supplied seeds as factual ingredients; build a new angle and do not copy source structure, order, or conclusion. "
-                  'Return JSON object {"candidates":[...]} with title_my, hook_my, assumed_answer, mechanism, layers (4 or 5 escalating strings), concrete_example, changed_view, source_seed_ids. Apply all bucket rules from the task.\nSEEDS:\n' + json.dumps(seeds, ensure_ascii=False))
+                  'Return JSON object {"candidates":[...]} with title_my, hook_my, assumed_answer, mechanism, layers (4 or 5 escalating strings), concrete_example, changed_view, and source_seed_ids as an array of the exact supplied source_video_id values. Do not omit source_seed_ids. Apply all bucket rules from the task.\nSUPPLIED SEEDS (use these IDs):\n' + json.dumps(seeds, ensure_ascii=False))
         result = self._llm().generate(f"champions-bucket-{bucket}", "champion_generation", prompt, json_mode=True, job_type="candidate", retry_empty=False, timeout_seconds=120)
         parsed = json.loads(result.text)
         values = parsed.get("candidates") if isinstance(parsed, dict) else parsed
         if not isinstance(values, list) or len(values) != CANDIDATES_PER_BUCKET:
             raise ValueError(f"bucket {bucket} candidate count is invalid")
-        return [validate_candidate(value, bucket) | {"bucket": bucket, "candidate_id": f"b{bucket}-c{index + 1}"} for index, value in enumerate(values)]
+        fallback_ids = [str(seed.get("source_video_id")) for seed in seeds if seed.get("source_video_id")]
+        normalized = []
+        for index, value in enumerate(values):
+            value = dict(value)
+            raw_ids = value.get("source_seed_ids") or value.get("seed_ids") or value.get("source_seeds")
+            value["source_seed_ids"] = [str(item) for item in raw_ids] if isinstance(raw_ids, list) and raw_ids else fallback_ids
+            normalized.append(validate_candidate(value, bucket) | {"bucket": bucket, "candidate_id": f"b{bucket}-c{index + 1}"})
+        return normalized
 
     def _judge(self, role: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self.config.get("stub_mode", True):
@@ -223,6 +230,9 @@ class ChampionService:
                     generation_failures.append({"bucket": str(bucket), "error": f"{type(exc).__name__}: {exc}"})
         for bucket, generated in generated_by_bucket.items():
             cards.extend(validate_candidate(item, bucket) | {"bucket": bucket, "candidate_id": f"b{bucket}-c{index + 1}"} for index, item in enumerate(generated))
+        state["generated_candidates"] = [dict(card) for card in cards if not card.get("_reserve")]
+        state["generation_failures"] = generation_failures
+        self._save({**state, "progress": progress})
         progress.update({"state": "judging", "message_my": "Judge panel က စစ်ဆေးနေသည်…", "updated_at": utc_now()})
         self._save({**state, "progress": progress})
         judge_results: dict[str, list[dict[str, Any]]] = {}
