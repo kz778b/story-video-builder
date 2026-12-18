@@ -21,6 +21,7 @@ def settings() -> dict[str, Any]:
     config.update(local)
     config["root"] = ROOT
     config["gemini_api_key"] = os.getenv("GEMINI_API_KEY")
+    config["openrouter_api_key"] = os.getenv("OPENROUTER_API_KEY")
     config["stub_mode"] = bool(config.get("stub_mode", True))
     config.setdefault("provider", "gemini")
     config.setdefault("model", "gemini-2.5-flash")
@@ -40,5 +41,11 @@ def ideas_path() -> Path:
 
 def model_usage_path() -> Path:
     path = ROOT / settings().get("paths", {}).get("model_usage", "model-usage.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cost_usage_path() -> Path:
+    path = ROOT / settings().get("paths", {}).get("cost_usage", "model-costs.jsonl")
     path.parent.mkdir(parents=True, exist_ok=True)
     return path

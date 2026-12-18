@@ -29,10 +29,42 @@ paths:
   jobs: jobs
   ideas: ideas
   model_usage: model-usage.json
+  cost_usage: model-costs.jsonl
 models:
   bulk: gemini-3.5-flash-lite
   quality: gemini-3.8-flash
   prompts: gemini-3.8-flash
+roles:
+  viewer_judge: google/gemini-3.8-flash
+  draft: google/gemini-3.8-flash
+  revision: google/gemini-3.8-flash
+  image_prompts: google/gemini-3.8-flash
+  editor_judge: deepseek/deepseek-v4-pro-0813
+  research: deepseek/deepseek-v4-pro-0813
+  outline: deepseek/deepseek-v4-pro-0813
+  critique: deepseek/deepseek-v4-pro-0813
+  skeptic_judge: openai/gpt-6.1-terra
+  bulk: google/gemini-3.5-flash-lite
+  extraction: google/gemini-3.5-flash-lite
+openrouter:
+  timeout_seconds: 240
+  max_attempts: 2
+  deepseek_provider:
+    order: []
+    allow_fallbacks: false
+  prices:
+    google/gemini-3.8-flash:
+      prompt: 0.000000825
+      completion: 0.000004125
+    deepseek/deepseek-v4-pro-0813:
+      prompt: 0.00000132
+      completion: 0.00000396
+    openai/gpt-6.1-terra:
+      prompt: 0.000001
+      completion: 0.000005
+    google/gemini-3.5-flash-lite:
+      prompt: 0.0000003
+      completion: 0.0000025
 cost_per_million_input_tokens: 0.30
 cost_per_million_output_tokens: 2.50
 scenes:
