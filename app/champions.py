@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -139,7 +140,7 @@ class ChampionService:
             return [_stub_candidate(bucket, index, seeds[index % len(seeds)] if seeds else {}) for index in range(CANDIDATES_PER_BUCKET)]
         prompt = (f"Generate exactly 4 original Burmese story candidate cards for bucket {bucket}. Use only the supplied seeds as factual ingredients; build a new angle and do not copy source structure, order, or conclusion. "
                   'Return JSON object {"candidates":[...]} with title_my, hook_my, assumed_answer, mechanism, layers (4 or 5 escalating strings), concrete_example, changed_view, source_seed_ids. Apply all bucket rules from the task.\nSEEDS:\n' + json.dumps(seeds, ensure_ascii=False))
-        result = self._llm().generate(f"champions-bucket-{bucket}", "champion_generation", prompt, json_mode=True, job_type="candidate", retry_empty=False)
+        result = self._llm().generate(f"champions-bucket-{bucket}", "champion_generation", prompt, json_mode=True, job_type="candidate", retry_empty=False, timeout_seconds=120)
         parsed = json.loads(result.text)
         values = parsed.get("candidates") if isinstance(parsed, dict) else parsed
         if not isinstance(values, list) or len(values) != CANDIDATES_PER_BUCKET:
@@ -150,7 +151,7 @@ class ChampionService:
         if self.config.get("stub_mode", True):
             return [{"candidate_id": card["candidate_id"], "decision": "pass" if (index + len(role)) % 3 else "reject", "weakest_point": "အလွှာတစ်ခု ထပ်မံတိကျစေရန်လိုသည်။"} for index, card in enumerate(cards)]
         prompt = ('Judge all candidate cards independently. Return JSON {"judgments":[{"candidate_id":string,"decision":"pass"|"waiting"|"reject","weakest_point":string]}. Do not score numerically.\n' + json.dumps(cards, ensure_ascii=False))
-        result = self._llm().generate(f"champions-judge-{role}", "champion_judge", prompt, json_mode=True, job_type=role, retry_empty=False)
+        result = self._llm().generate(f"champions-judge-{role}", "champion_judge", prompt, json_mode=True, job_type=role, retry_empty=False, timeout_seconds=120)
         parsed = json.loads(result.text)
         values = parsed.get("judgments") if isinstance(parsed, dict) else parsed
         if not isinstance(values, list):
@@ -180,14 +181,27 @@ class ChampionService:
         state["reserve"] = []
         reserve_cards = list(reserve_pool)
         cards: list[dict[str, Any]] = list(reserve_cards)
+        fresh_by_bucket: dict[int, list[dict[str, Any]]] = {}
         for bucket in BUCKETS:
             bucket_seeds = [item for item in unused if str(item.get("bucket")) == str(bucket)][:4]
             if bucket == 6 and self._bucket6_capped(state):
                 continue
+            fresh_by_bucket[bucket] = bucket_seeds
+        generated_by_bucket: dict[int, list[dict[str, Any]]] = {}
+        generation_failures: list[dict[str, str]] = []
+        def generate_one(bucket: int, bucket_seeds: list[dict[str, Any]]):
             if self.config.get("stub_mode", True):
-                generated = [_stub_candidate(bucket, index, bucket_seeds[index % len(bucket_seeds)] if bucket_seeds else {}) for index in range(CANDIDATES_PER_BUCKET)]
-            else:
-                generated = self._generate_bucket(bucket, bucket_seeds)
+                return [_stub_candidate(bucket, index, bucket_seeds[index % len(bucket_seeds)] if bucket_seeds else {}) for index in range(CANDIDATES_PER_BUCKET)]
+            return self._generate_bucket(bucket, bucket_seeds)
+        with ThreadPoolExecutor(max_workers=len(fresh_by_bucket) or 1) as pool:
+            futures = {pool.submit(generate_one, bucket, seeds): bucket for bucket, seeds in fresh_by_bucket.items()}
+            for future in as_completed(futures):
+                bucket = futures[future]
+                try:
+                    generated_by_bucket[bucket] = future.result(timeout=120)
+                except Exception as exc:
+                    generation_failures.append({"bucket": str(bucket), "error": f"{type(exc).__name__}: {exc}"})
+        for bucket, generated in generated_by_bucket.items():
             cards.extend(validate_candidate(item, bucket) | {"bucket": bucket, "candidate_id": f"b{bucket}-c{index + 1}"} for index, item in enumerate(generated))
         progress.update({"state": "judging", "message_my": "Judge panel က စစ်ဆေးနေသည်…", "updated_at": utc_now()})
         self._save({**state, "progress": progress})
@@ -196,11 +210,14 @@ class ChampionService:
         fresh_cards = [card for card in cards if not card.get("_reserve")]
         for card in fresh_cards:
             card.pop("_reserve", None)
-        for role in JUDGE_ROLES:
-            try:
-                judge_results[role] = self._judge(role, fresh_cards)
-            except Exception as exc:
-                judge_failures.append({"role": role, "error": f"{type(exc).__name__}: {exc}"})
+        with ThreadPoolExecutor(max_workers=len(JUDGE_ROLES)) as pool:
+            futures = {pool.submit(self._judge, role, fresh_cards): role for role in JUDGE_ROLES}
+            for future in as_completed(futures):
+                role = futures[future]
+                try:
+                    judge_results[role] = future.result(timeout=120)
+                except Exception as exc:
+                    judge_failures.append({"role": role, "error": f"{type(exc).__name__}: {exc}"})
         if fresh_cards and len(judge_results) < 2:
             raise ValueError("Judge panel မှ အနည်းဆုံး judge နှစ်ဦး၏ အဖြေလိုအပ်ပါသည်။")
         judged_fresh = judge_candidates(fresh_cards, judge_results, required_votes=len(judge_results)) if fresh_cards else []
@@ -214,7 +231,7 @@ class ChampionService:
                 card["dissent"] = [v.get("weakest_point") for v in card["judge_votes"].values() if v.get("decision") != "pass" and v.get("weakest_point")]
 
         shown = select_champions(judged)
-        round_record = {"id": f"round-{len(state['rounds']) + 1}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}", "created_at": utc_now(), "cards": judged, "shown": shown, "actual_cost_usd": 0.0, "estimated_cost_usd": ROUND_ESTIMATE_USD, "judge_failures": judge_failures, "degraded": bool(judge_failures)}
+        round_record = {"id": f"round-{len(state['rounds']) + 1}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}", "created_at": utc_now(), "cards": judged, "shown": shown, "actual_cost_usd": 0.0, "estimated_cost_usd": ROUND_ESTIMATE_USD, "judge_failures": judge_failures, "generation_failures": generation_failures, "degraded": bool(judge_failures or generation_failures)}
         state["rounds"].append(round_record)
         state["reserve"].extend([{**card, "non_selection_count": int(card.get("non_selection_count", 0)) + 1} for card in shown])
         state["progress"] = {"state": "complete", "running": False, "message_my": "ပြီးပါပြီ။", "updated_at": utc_now()}
