@@ -442,7 +442,7 @@ def seeds_page() -> FileResponse:
 
 @app.get("/api/seeds")
 def list_seeds() -> dict[str, Any]:
-    return seed_bank.summary()
+    return {**seed_bank.summary(), "extraction_progress": seed_bank.extraction_progress()}
 
 
 @app.post("/api/seeds/refresh")

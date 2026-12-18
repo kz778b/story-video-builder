@@ -5,6 +5,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -55,11 +56,23 @@ class YouTubeClient:
             return {}
         if not self.api_key:
             raise SeedBankError("YOUTUBE_API_KEY မတွေ့ပါ။ .env ထဲတွင် YOUTUBE_API_KEY ထည့်ပါ။")
-        query = urlencode({key: value for key, value in params.items() if value is not None})
+        query = urlencode({key: value for key, value in {**params, "key": self.api_key}.items() if value is not None})
         request = Request(f"{API_ROOT}/{resource}?{query}", headers={"Accept": "application/json"})
         try:
             with self.opener(request, timeout=30) as response:
                 payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            reason, message = "unknown", str(exc.reason or "HTTP error")
+            try:
+                payload = json.loads(exc.read().decode("utf-8"))
+                errors = payload.get("error", {}).get("errors", []) if isinstance(payload, dict) else []
+                if errors and isinstance(errors[0], dict):
+                    reason = str(errors[0].get("reason") or reason)
+                if isinstance(payload, dict):
+                    message = str(payload.get("error", {}).get("message") or message)
+            except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+                pass
+            raise SeedBankError(f"YouTube API HTTP {exc.code}: reason={reason}; message={message}") from exc
         except Exception as exc:
             raise SeedBankError(f"YouTube API ခေါ်ဆိုမှု မအောင်မြင်ပါ: {type(exc).__name__}") from exc
         if isinstance(payload, dict) and payload.get("error"):
@@ -117,6 +130,7 @@ class SeedBank:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.selection_path = self.base / "selection.json"
         self.seeds_path = self.base / "seeds.json"
+        self.extraction_progress_path = self.base / "extraction-progress.json"
         self.client = client or YouTubeClient(self.config.get("youtube_api_key"), stub_mode=bool(self.config.get("stub_mode", True)))
         self.llm_factory = llm_factory or LLM
 
@@ -147,26 +161,59 @@ class SeedBank:
 
     def select(self, listing: dict[str, Any] | None = None) -> dict[str, Any]:
         listing = listing or self.refresh()
-        candidates = [video for channel in listing.get("channels", []) for video in channel.get("videos", [])
-                      if int(video.get("duration_seconds", 0) or 0) <= MAX_DURATION_SECONDS]
-        candidates.sort(key=lambda video: (int(video.get("view_count", 0) or 0), str(video.get("published_at", ""))), reverse=True)
+        diagnostics: dict[str, dict[str, Any]] = {str(bucket): {"fetched": 0, "duration_passed": 0,
+            "scored": 0, "selected": 0, "rejected": {}} for bucket in BUCKET_LIMITS}
+        candidates = []
+        for channel_result in listing.get("channels", []):
+            channel_name = str(channel_result.get("channel", ""))
+            channel_bucket = channel_result.get("bucket")
+            for raw_video in channel_result.get("videos", []):
+                video = dict(raw_video)
+                # Older caches stored bucket/channel only on the channel wrapper.
+                # Hydrate those fields before applying selection rules.
+                video.setdefault("bucket", channel_bucket)
+                video.setdefault("channel", channel_name)
+                bucket = str(video.get("bucket", ""))
+                if bucket in diagnostics:
+                    diagnostics[bucket]["fetched"] += 1
+                else:
+                    continue
+                if int(video.get("duration_seconds", 0) or 0) > MAX_DURATION_SECONDS:
+                    diagnostics[bucket]["rejected"]["over_20_minutes"] = diagnostics[bucket]["rejected"].get("over_20_minutes", 0) + 1
+                    continue
+                diagnostics[bucket]["duration_passed"] += 1
+                # The score is deterministic: views dominate, publish time breaks ties.
+                video["_selection_score"] = (int(video.get("view_count", 0) or 0), str(video.get("published_at", "")))
+                candidates.append(video)
+        candidates.sort(key=lambda video: video["_selection_score"], reverse=True)
+        for video in candidates:
+            bucket = str(video.get("bucket", ""))
+            diagnostics[bucket]["scored"] += 1
         selected, per_channel, per_bucket = [], {}, {}
         for video in candidates:
             bucket = int(video.get("bucket", 0) or 0)
             if bucket not in BUCKET_LIMITS or per_bucket.get(bucket, 0) >= BUCKET_LIMITS[bucket]:
+                if str(bucket) in diagnostics:
+                    rejected = diagnostics[str(bucket)]["rejected"]
+                    rejected["bucket_cap"] = rejected.get("bucket_cap", 0) + 1
                 continue
             channel = str(video.get("channel", ""))
             if per_channel.get(channel, 0) >= 2:
+                rejected = diagnostics[str(bucket)]["rejected"]
+                rejected["channel_cap"] = rejected.get("channel_cap", 0) + 1
                 continue
             video = dict(video)
+            video.pop("_selection_score", None)
             video["url"] = video.get("url") or f"https://www.youtube.com/watch?v={video.get('video_id', '')}"
             selected.append(video)
             per_channel[channel] = per_channel.get(channel, 0) + 1
             per_bucket[bucket] = per_bucket.get(bucket, 0) + 1
+            diagnostics[str(bucket)]["selected"] += 1
             if len(selected) >= MAX_SELECTED:
                 break
         result = {"created_at": utc_now(), "confirmed": False, "selected": selected,
                   "counts": {str(bucket): per_bucket.get(bucket, 0) for bucket in BUCKET_LIMITS},
+                  "selection_diagnostics": diagnostics,
                   "unresolved": listing.get("unresolved", []), "estimated_cost_usd": round(len(selected) * 0.02, 2)}
         self.selection_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return result
@@ -185,6 +232,21 @@ class SeedBank:
 
     def _save_seeds(self, seeds: dict[str, Any]) -> None:
         self.seeds_path.write_text(json.dumps(seeds, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def _save_extraction_progress(self, *, total: int, completed: int, failed: int, running: bool) -> None:
+        progress = {"total": total, "completed": completed, "failed": failed, "running": running, "updated_at": utc_now()}
+        self.extraction_progress_path.write_text(json.dumps(progress, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def extraction_progress(self) -> dict[str, Any]:
+        progress = _safe_json(self.extraction_progress_path)
+        if progress and progress.get("running"):
+            return progress
+        selected = self.selection().get("selected", [])
+        records = self.seeds().get("seeds", [])
+        selected_ids = {str(item.get("video_id")) for item in selected}
+        extracted_ids = {str(item.get("source_video_id")) for item in records if item.get("status") == "unused"}
+        failed = sum(1 for item in records if str(item.get("source_video_id")) in selected_ids and item.get("status") == "failed")
+        return {"total": len(selected_ids), "completed": len(selected_ids & extracted_ids), "failed": failed, "running": False}
 
     def log_usage(self, job_id: str, record: dict[str, Any]) -> None:
         path = self.base / "usage.jsonl"
@@ -206,6 +268,7 @@ class SeedBank:
         stored = self.seeds()
         by_id = {str(item.get("source_video_id")): item for item in stored["seeds"]}
         failures = []
+        self._save_extraction_progress(total=len(wanted), completed=sum(1 for video_id in wanted if by_id.get(video_id, {}).get("status") == "unused"), failed=0, running=True)
         for video in selected:
             video_id = str(video.get("video_id"))
             if video_id not in wanted or by_id.get(video_id, {}).get("status") == "unused":
@@ -225,6 +288,11 @@ class SeedBank:
                               "source_video_id, source_title, question, assumed_answer, mechanism, impact, and key_facts (3 to 6 facts).\nURL: " + str(video.get("url")))
                     result = llm.generate(video_id, "seed_extraction", prompt, json_mode=True, job_type="extraction", retry_empty=False)
                     parsed = json.loads(result.text)
+                    if isinstance(parsed, list):
+                        objects = [item for item in parsed if isinstance(item, dict)]
+                        parsed = next((item for item in objects if str(item.get("source_video_id", "")) == video_id), objects[0] if objects else None)
+                    if not isinstance(parsed, dict):
+                        raise SeedBankError("Seed output သည် object သို့မဟုတ် list မဟုတ်ပါ။")
                     seed = {field: parsed.get(field) for field in SEED_FIELDS if field != "status"}
                     seed["status"] = "unused"
                 if not all(seed.get(field) for field in SEED_FIELDS if field not in {"key_facts", "status"}) or not isinstance(seed.get("key_facts"), list) or not 3 <= len(seed["key_facts"]) <= 6:
@@ -236,8 +304,10 @@ class SeedBank:
                            "source_title": video.get("title", ""), "status": "failed", "error": str(exc), "failed_at": utc_now()}
                 by_id[video_id] = failure
                 failures.append({"video_id": video_id, "error": str(exc)})
+            self._save_extraction_progress(total=len(wanted), completed=sum(1 for wanted_id in wanted if by_id.get(wanted_id, {}).get("status") == "unused"), failed=sum(1 for wanted_id in wanted if by_id.get(wanted_id, {}).get("status") == "failed"), running=True)
         stored = {"updated_at": utc_now(), "seeds": list(by_id.values())}
         self._save_seeds(stored)
+        self._save_extraction_progress(total=len(wanted), completed=sum(1 for video_id in wanted if by_id.get(video_id, {}).get("status") == "unused"), failed=sum(1 for video_id in wanted if by_id.get(video_id, {}).get("status") == "failed"), running=False)
         return {"seeds": stored["seeds"], "failed": failures}
 
     def summary(self) -> dict[str, Any]:
