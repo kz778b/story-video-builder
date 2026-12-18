@@ -39,10 +39,10 @@ roles:
   draft: google/gemini-3.8-flash
   revision: google/gemini-3.8-flash
   image_prompts: google/gemini-3.8-flash
-  editor_judge: deepseek/deepseek-v4-pro-0813
-  research: deepseek/deepseek-v4-pro-0813
-  outline: deepseek/deepseek-v4-pro-0813
-  critique: deepseek/deepseek-v4-pro-0813
+  editor_judge: deepseek/deepseek-v4.1-flash-1214
+  research: deepseek/deepseek-v4.1-flash-1214
+  outline: deepseek/deepseek-v4.1-flash-1214
+  critique: deepseek/deepseek-v4.1-flash-1214
   skeptic_judge: openai/gpt-6.1-terra
   bulk: google/gemini-3.5-flash-lite
   extraction: google/gemini-3.5-flash-lite
@@ -52,14 +52,14 @@ openrouter:
   deepseek_provider:
     order: []
     allow_fallbacks: true
-    max_price: 0.00000396
+    max_price: 0.00000046
   prices:
     google/gemini-3.8-flash:
       prompt: 0.000000825
       completion: 0.000004125
-    deepseek/deepseek-v4-pro-0813:
-      prompt: 0.00000132
-      completion: 0.00000396
+    deepseek/deepseek-v4.1-flash-1214:
+      prompt: 0.000000034
+      completion: 0.00000046
     openai/gpt-6.1-terra:
       prompt: 0.000001
       completion: 0.000005

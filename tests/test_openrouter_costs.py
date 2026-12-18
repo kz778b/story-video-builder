@@ -63,7 +63,7 @@ def test_missing_openrouter_key_is_plain_burmese_error(tmp_path):
         def generate(self, prompt, **kwargs):
             return {"text": "unused"}
     try:
-        LLM(JobStore(tmp_path / "jobs"), config=config, provider=Provider()).generate("j", "stage", "p", model="deepseek/deepseek-v4-pro-0813")
+        LLM(JobStore(tmp_path / "jobs"), config=config, provider=Provider()).generate("j", "stage", "p", model="deepseek/deepseek-v4.1-flash-1214")
     except RuntimeError as exc:
         assert "OPENROUTER_API_KEY" in str(exc)
     else:
