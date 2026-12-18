@@ -53,7 +53,9 @@ openrouter:
   deepseek_provider:
     order: []
     allow_fallbacks: true
-    max_price: 0.00000046
+    max_price:
+      prompt: 0.04
+      completion: 0.55
   prices:
     google/gemini-3.8-flash:
       prompt: 0.000000825

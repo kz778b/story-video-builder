@@ -62,6 +62,27 @@ def test_gemini_quota_falls_back_to_openrouter_and_logs_route(tmp_path, monkeypa
     assert json.loads(records[-1])["route"] == "openrouter"
 
 
+def test_openrouter_provider_max_price_uses_prompt_and_completion_caps():
+    seen = {}
+
+    def opener(request, timeout):
+        seen["body"] = json.loads(request.data)
+        return Response({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    OpenRouterClient("test-key", opener=opener).generate(
+        "prompt", model="deepseek/deepseek-v4.1-flash-1214",
+        provider={"order": [], "allow_fallbacks": True, "max_price": {"prompt": 0.04, "completion": 0.55}},
+    )
+    assert seen["body"]["provider"]["max_price"] == {"prompt": 0.04, "completion": 0.55}
+
+
+def test_champions_ui_clears_errors_when_new_round_starts():
+    from pathlib import Path
+    source = (Path(__file__).parents[1] / "app" / "static" / "champions.js").read_text(encoding="utf-8")
+    assert "startingRound = true" in source
+    assert "if (startingRound || progress.running) messageEl.textContent = '';" in source
+
+
 def test_missing_openrouter_key_is_plain_burmese_error(tmp_path):
     config = {"stub_mode": False, "provider": "fake", "model": "x", "retry": {"max_attempts": 1},
               "quota_counter_path": tmp_path / "counts.json"}
