@@ -26,6 +26,7 @@ from .costs import CostLedger
 from .quota import DailyModelCounter
 from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, ScriptWriter, ScriptWriterError, SourcePackEngine, SourcePackError, SourcePackStore
 from .seed_bank import SeedBank, SeedBankError
+from .champions import ChampionService
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
@@ -34,6 +35,7 @@ store = JobStore()
 idea_store = IdeaStore(ideas_path())
 source_pack_store = SourcePackStore(ideas_path())
 seed_bank = SeedBank(ROOT, settings())
+champion_service = ChampionService(ROOT, settings())
 pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
 _ACTIVE_JOBS: set[str] = set()
@@ -440,9 +442,45 @@ def seeds_page() -> FileResponse:
     return FileResponse(ROOT / "static" / "seeds.html")
 
 
+@app.get("/seeds", include_in_schema=False)
+def seeds_page() -> FileResponse:
+    return FileResponse(ROOT / "static" / "seeds.html")
+
+
 @app.get("/api/seeds")
 def list_seeds() -> dict[str, Any]:
     return {**seed_bank.summary(), "extraction_progress": seed_bank.extraction_progress()}
+
+
+@app.get("/champions", include_in_schema=False)
+def champions_page() -> FileResponse:
+    return FileResponse(ROOT / "static" / "champions.html")
+
+
+@app.get("/api/champions")
+def list_champions() -> dict[str, Any]:
+    state = champion_service.state()
+    current = state.get("rounds", [])[-1] if state.get("rounds") else None
+    return {"estimate": champion_service.estimate(), "progress": state.get("progress", {}), "round": current,
+            "champions": (current or {}).get("shown", []), "reserve_count": len(state.get("reserve", [])),
+            "last_choice": state.get("last_choice"), "error": state.get("error")}
+
+
+@app.post("/api/champions", status_code=202)
+def generate_champions() -> dict[str, Any]:
+    state = champion_service.state()
+    if state.get("progress", {}).get("running"):
+        raise HTTPException(409, "Judge panel လုပ်ဆောင်နေဆဲဖြစ်ပါသည်။")
+    WORKERS.submit(champion_service.run_round)
+    return {"accepted": True, "estimate": champion_service.estimate(), "progress": {"state": "generating", "running": True}}
+
+
+@app.post("/api/champions/{candidate_id}/choose")
+def choose_champion(candidate_id: str) -> dict[str, Any]:
+    try:
+        return {"chosen": champion_service.choose(candidate_id)}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.post("/api/seeds/refresh")
