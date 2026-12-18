@@ -38,6 +38,51 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _normalize_channel(value: Any) -> str:
+    return "".join(character for character in str(value or "").casefold() if character.isalnum())
+
+
+def _seed_bucket(seed: dict[str, Any], channel_buckets: dict[str, int]) -> int | None:
+    raw_bucket = seed.get("bucket")
+    try:
+        bucket = int(raw_bucket)
+        if bucket in BUCKETS:
+            return bucket
+    except (TypeError, ValueError):
+        pass
+    channel = _normalize_channel(seed.get("source_channel"))
+    if not channel:
+        return None
+    if channel in channel_buckets:
+        return channel_buckets[channel]
+    for configured, bucket in channel_buckets.items():
+        if configured and (configured in channel or channel in configured):
+            return bucket
+    return None
+
+
+def _normalize_model_candidate(value: Any, bucket: int, index: int, fallback_ids: list[str]) -> dict[str, Any]:
+    value = dict(value)
+    raw_ids = value.get("source_seed_ids") or value.get("seed_ids") or value.get("source_seeds")
+    source_ids = [str(item) for item in raw_ids if str(item)] if isinstance(raw_ids, list) else []
+    logline = _text(value.get("logline"))
+    plot = _text(value.get("plot_summary"))
+    setting = _text(value.get("setting"))
+    themes = [_text(item) for item in value.get("themes", [])] if isinstance(value.get("themes"), list) else []
+    value["source_seed_ids"] = source_ids or fallback_ids
+    value["hook_my"] = _text(value.get("hook_my")) or logline or _text(value.get("title_my"))
+    value["assumed_answer"] = _text(value.get("assumed_answer")) or plot or logline
+    value["mechanism"] = _text(value.get("mechanism")) or plot or logline
+    value["layers"] = value.get("layers") if isinstance(value.get("layers"), list) else (themes + [plot, logline])
+    value["layers"] = [item for item in value["layers"] if _text(item)][:5]
+    while len(value["layers"]) < 4:
+        value["layers"].append(plot or logline or _text(value.get("title_my")))
+    value["concrete_example"] = _text(value.get("concrete_example")) or setting or plot
+    value["changed_view"] = _text(value.get("changed_view")) or (" → ".join(themes[:2]) if themes else plot or logline)
+    value["title_my"] = _text(value.get("title_my")) or _text(value.get("title_en"))
+    return value
+
+
 def validate_candidate(value: Any, bucket: int | None = None) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("candidate must be an object")
@@ -127,6 +172,8 @@ class ChampionService:
         self.base = self.root / str(config.get("champions", {}).get("path", "champions"))
         self.state_path = self.base / "state.json"
         self.llm_factory = llm_factory
+        configured = self.config.get("seed_bank", {}).get("channels", [])
+        self.channel_buckets = {_normalize_channel(item.get("name")): int(item["bucket"]) for item in configured if isinstance(item, dict) and item.get("name") and str(item.get("bucket", "")).isdigit()}
 
     def state(self) -> dict[str, Any]:
         return _read(self.state_path, {"rounds": [], "reserve": [], "waiting": [], "rejected": [], "progress": {"state": "idle", "running": False}})
@@ -168,9 +215,7 @@ class ChampionService:
         fallback_ids = [str(seed.get("source_video_id")) for seed in seeds if seed.get("source_video_id")]
         normalized = []
         for index, value in enumerate(values):
-            value = dict(value)
-            raw_ids = value.get("source_seed_ids") or value.get("seed_ids") or value.get("source_seeds")
-            value["source_seed_ids"] = [str(item) for item in raw_ids] if isinstance(raw_ids, list) and raw_ids else fallback_ids
+            value = _normalize_model_candidate(value, bucket, index, fallback_ids)
             normalized.append(validate_candidate(value, bucket) | {"bucket": bucket, "candidate_id": f"b{bucket}-c{index + 1}"})
         return normalized
 
@@ -199,6 +244,8 @@ class ChampionService:
         self._save(state)
         seeds_data = _read(self.root / "seed-bank" / "seeds.json", {"seeds": []})
         unused = [item for item in seeds_data.get("seeds", []) if item.get("status") == "unused" and not item.get("cooldown_until")]
+        for item in unused:
+            item["_numeric_bucket"] = _seed_bucket(item, self.channel_buckets)
         reserve_pool = []
         for item in state.get("reserve", []):
             if int(item.get("non_selection_count", 0)) >= 3:
@@ -210,7 +257,7 @@ class ChampionService:
         cards: list[dict[str, Any]] = list(reserve_cards)
         fresh_by_bucket: dict[int, list[dict[str, Any]]] = {}
         for bucket in BUCKETS:
-            bucket_seeds = [item for item in unused if str(item.get("bucket")) == str(bucket)][:4]
+            bucket_seeds = [item for item in unused if item.get("_numeric_bucket") == bucket][:4]
             if bucket == 6 and self._bucket6_capped(state):
                 continue
             fresh_by_bucket[bucket] = bucket_seeds

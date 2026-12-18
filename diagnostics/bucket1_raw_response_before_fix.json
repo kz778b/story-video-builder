@@ -1,0 +1,110 @@
+[
+  {
+    "candidate_id": "b1_story_001",
+    "bucket": 1,
+    "source_seed_ids": [],
+    "title_my": "သစ်စေးပန်းချီ၏ လျှို့ဝှက်ချက်",
+    "title_en": "The Secret of the Lacquer Artisan",
+    "logline": "An ambitious apprentice in Bagan risks losing his family's generational lacquerware legacy when he attempts to shortcut the sacred seven-layer polishing ritual.",
+    "setting": "New Bagan and the historic pagoda plains, Central Myanmar",
+    "characters": [
+      {
+        "name": "Min Thant",
+        "role": "Protagonist",
+        "description": "An impatient, talented young craftsman eager to modernize the family workshop."
+      },
+      {
+        "name": "U Pho Hla",
+        "role": "Mentor",
+        "description": "Min Thant's grandfather and a master artisan dedicated to traditional methods."
+      }
+    ],
+    "plot_summary": "Eager to win a prestigious commission for a royal replica alms bowl, Min Thant uses modern chemical driers instead of waiting months for the natural sap to cure in the underground drying cellars. When the lacquer cracks during an exhibition, he must travel into the Shan hills to harvest authentic wild raw lacquer and humbly learn the virtue of patience before his family's workshop is sold.",
+    "themes": [
+      "Patience versus haste",
+      "Preservation of ancestral crafts",
+      "Generational reconciliation"
+    ]
+  },
+  {
+    "candidate_id": "b1_story_002",
+    "bucket": 1,
+    "source_seed_ids": [],
+    "title_my": "မန္တလေးလက်ဖက်ရည်ဆိုင်မှ စာမျက်နှာဟောင်းများ",
+    "title_en": "Lost Pages of the Mandalay Tea House",
+    "logline": "A retired schoolteacher and a young delivery rider piece together a forgotten romance and a historical manuscript left behind in a lively Mandalay tea shop.",
+    "setting": "Mandalay city, around 26th Street and the palace moat",
+    "characters": [
+      {
+        "name": "Saya U Win Maung",
+        "role": "Protagonist",
+        "description": "A meticulous retired Burmese literature teacher who frequents the tea shop daily."
+      },
+      {
+        "name": "Ko Aung",
+        "role": "Deuteragonist",
+        "description": "An observant motorcycle delivery youth with sharp street knowledge."
+      }
+    ],
+    "plot_summary": "Inside a bustling neighborhood tea shop, Saya Win Maung finds a worn, handwritten journal containing poems from the 1960s describing a hidden family heirloom. Joined by Ko Aung, he sets out across Mandalay's book markets and monastery libraries to return the journal to its rightful owner, discovering that the writer was his own long-lost childhood friend.",
+    "themes": [
+      "Community connections",
+      "Urban memory and literature",
+      "Friendship across generations"
+    ]
+  },
+  {
+    "candidate_id": "b1_story_003",
+    "bucket": 1,
+    "source_seed_ids": [],
+    "title_my": "အင်းလေးကန်ပေါ်မှ ခြေတစ်ဖက်လှေလှော်သမား",
+    "title_en": "The Leg-Rower of Inle Lake",
+    "logline": "A veteran Intha fisherman must teach his urbanite granddaughter the endangered art of one-legged rowing to save their floating tomato farm during a sudden drought.",
+    "setting": "Inle Lake, Shan State, encompassing floating villages and reed waterways",
+    "characters": [
+      {
+        "name": "U Zaw Lin",
+        "role": "Protagonist",
+        "description": "An aging Intha fisherman renowned for his balance and traditional lake wisdom."
+      },
+      {
+        "name": "May Myat",
+        "role": "Granddaughter",
+        "description": "A tech-savvy university graduate forced to return home after losing her city job."
+      }
+    ],
+    "plot_summary": "As seasonal water levels drop and motorboat fuel prices soar, the community relies on unmotorized rowing to navigate narrow irrigation channels between floating garden islands. May Myat initially struggles with lake life, but through her grandfather's patient instruction in balance, wind patterns, and communal teamwork, she helps rally the village to repair the water gates and preserve their ecological sanctuary.",
+    "themes": [
+      "Ecological harmony",
+      "Adapting traditional skills to modern survival",
+      "Rural identity and pride"
+    ]
+  },
+  {
+    "candidate_id": "b1_story_004",
+    "bucket": 1,
+    "source_seed_ids": [],
+    "title_my": "ရုပ်စုံကြိုးဆွဲဆရာ၏ နောက်ဆုံးကပွဲ",
+    "title_en": "The Marionette Master's Final Dance",
+    "logline": "Facing eviction from his riverside stage, an elderly puppeteer attempts to stage one last epic performance with the help of his skeptical breakdancer nephew.",
+    "setting": "Amarapura near U Bein Bridge, on the shores of Taungthaman Lake",
+    "characters": [
+      {
+        "name": "U San Tin",
+        "role": "Protagonist",
+        "description": "A traditional Yokthe pwe (string puppeteer) guardian of 28-string mythical puppets."
+      },
+      {
+        "name": "Thura",
+        "role": "Nephew",
+        "description": "A street dancer who considers puppetry outdated until he recognizes the physical rhythm shared between both arts."
+      }
+    ],
+    "plot_summary": "When a commercial developer threatens to demolish the riverside theatre, U San Tin decides to hold a free festival performance of the Nat dance. Realizing his hands shake too much to control the lead marionette, he recruits Thura. As Thura maps hip-hop footwork to the intricate marionette strings, the pair develop a hybrid performance that captivates the local youth and secures community protection for the venue.",
+    "themes": [
+      "Artistic reinvention",
+      "Cultural survival",
+      "Mutual respect between modern and classical arts"
+    ]
+  }
+]

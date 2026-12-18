@@ -72,6 +72,20 @@ def test_stale_running_state_recovers(tmp_path: Path):
     assert service.state()['rounds'] == []
 
 
+def test_live_response_shape_with_empty_source_ids_is_normalized(tmp_path: Path):
+    raw = json.loads((Path(__file__).parents[1] / "diagnostics" / "bucket1_raw_response_before_fix.json").read_text(encoding="utf-8"))
+    class FakeProvider:
+        def generate(self, prompt, **kwargs):
+            return {"text": json.dumps(raw, ensure_ascii=False), "input_tokens": 1, "output_tokens": 1, "finish_reason": "STOP"}
+    config = {"stub_mode": False, "provider": "fake", "model": "fake", "roles": {"candidate": "candidate"}, "retry": {"max_attempts": 1}}
+    service = ChampionService(tmp_path, config, llm_factory=lambda: FakeProvider())
+    generated = service._generate_bucket(1, [{"source_video_id": "seed-1"}])
+    assert len(generated) == 4
+    assert generated[0]["source_seed_ids"] == ["seed-1"]
+    assert generated[0]["hook_my"]
+    assert 4 <= len(generated[0]["layers"]) <= 5
+
+
 def test_live_path_wires_candidate_and_judge_calls(tmp_path: Path):
     class FakeProvider:
         def __init__(self):
