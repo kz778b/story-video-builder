@@ -72,6 +72,30 @@ def test_stale_running_state_recovers(tmp_path: Path):
     assert service.state()['rounds'] == []
 
 
+def test_live_path_wires_candidate_and_judge_calls(tmp_path: Path):
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+        def generate(self, prompt, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs.get('model') == 'candidate':
+                bucket = int(prompt.split('bucket ', 1)[1].split('.', 1)[0])
+                return {'text': json.dumps({'candidates': [candidate(bucket, f'generated-{bucket}-{i}') for i in range(4)]}, ensure_ascii=False), 'input_tokens': 1, 'output_tokens': 1, 'finish_reason': 'STOP'}
+            cards = json.loads(prompt.split('Do not score numerically.\n', 1)[-1])
+            return {'text': json.dumps({'judgments': [{'candidate_id': card['candidate_id'], 'decision': 'pass', 'weakest_point': ''} for card in cards]}, ensure_ascii=False), 'input_tokens': 1, 'output_tokens': 1, 'finish_reason': 'STOP'}
+        def generate_vision(self, prompt, images, **kwargs):
+            raise AssertionError('vision is not used')
+    provider = FakeProvider()
+    config = {'stub_mode': False, 'provider': 'fake', 'model': 'fake', 'roles': {'candidate': 'candidate', 'viewer_judge': 'viewer', 'editor_judge': 'editor', 'skeptic_judge': 'skeptic'}, 'retry': {'max_attempts': 1}}
+    service = ChampionService(tmp_path, config, llm_factory=lambda: provider)
+    generated = service._generate_bucket(1, [])
+    judged = service._judge('viewer_judge', generated)
+    assert len(generated) == 4
+    assert len(judged) == 4
+    assert any(call.get('model') == 'candidate' for call in provider.calls)
+    assert any(call.get('model') == 'viewer' for call in provider.calls)
+
+
 def test_reserve_keeps_original_votes_without_rejudging(tmp_path: Path, monkeypatch):
     service = ChampionService(tmp_path, {'stub_mode': True})
     original = candidate(1, 'reserved', 2, 0)

@@ -306,6 +306,7 @@ class LLM:
         for model_index, requested_model in enumerate(models_to_try):
             max_attempts = 1 if model_index else primary_attempts
             for attempt in range(1, max_attempts + 1):
+                route = "unknown"
                 try:
                     self.counter.increment(requested_model)
                     call_provider: Provider = self.provider

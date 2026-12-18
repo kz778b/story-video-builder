@@ -150,6 +150,7 @@ class ChampionService:
         self._save(state)
         return True
 
+    def _llm(self):
         from .llm import LLM
         from .idea_engine.store import IdeaStore
         return LLM(IdeaStore(self.base), config=self.config, provider=self.llm_factory() if self.llm_factory else None)
