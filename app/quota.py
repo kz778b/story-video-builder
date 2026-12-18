@@ -8,10 +8,18 @@ from typing import Callable
 class DailyModelCounter:
     """Small local estimate of model calls, grouped by UTC calendar date."""
 
+    _locks_guard = Lock()
+    _locks: dict[str, Lock] = {}
+
+    @classmethod
+    def _lock_for(cls, path: Path) -> Lock:
+        key = str(path.resolve())
+        with cls._locks_guard:
+            return cls._locks.setdefault(key, Lock())
     def __init__(self, path: Path, today: Callable[[], str] | None = None):
         self.path = Path(path)
         self.today = today or (lambda: date.today().isoformat())
-        self._lock = Lock()
+        self._lock = self._lock_for(self.path)
 
     def _read(self) -> dict:
         try:

@@ -20,7 +20,13 @@ class Response:
         return None
 
 
-def test_openrouter_stub_response_parses_usage_and_api_cost():
+def test_openrouter_user_not_found_is_plain_error():
+    from app.model_router import OpenRouterError, explain_openrouter_error
+    assert 'OpenRouter' in explain_openrouter_error('User not found.')
+    assert 'User not found' not in explain_openrouter_error('User not found.')
+
+
+
     seen = {}
     def opener(request, timeout):
         seen["body"] = json.loads(request.data)

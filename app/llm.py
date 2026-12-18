@@ -23,6 +23,10 @@ def explain_provider_error(message: str) -> str:
             "ထောက်ပံ့သောဒေသရှိ Google project/API key သုံးပါ၊ သို့မဟုတ် offline စမ်းသပ်ရန် "
             "stub_mode: true ပြောင်းပါ။"
         )
+    if "User not found" in safe:
+        return "OpenRouter အကောင့် သို့မဟုတ် API key အတည်ပြုမှု မအောင်မြင်ပါ။ Model route ကို အစားထိုးမထားဘဲ ပြင်ဆင်ပါ။"
+    if "OPENROUTER_API_KEY" in safe:
+        return "OPENROUTER_API_KEY မတွေ့ပါ။ .env ထဲတွင် ထည့်ပါ။"
     return safe
 
 

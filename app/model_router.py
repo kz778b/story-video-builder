@@ -10,6 +10,11 @@ from typing import Any, Callable
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
+def explain_openrouter_error(message: str) -> str:
+    if "user not found" in str(message).lower():
+        return "OpenRouter အကောင့် သို့မဟုတ် model route ကို အတည်ပြု၍ မရပါ။"
+    return str(message)
+
 class OpenRouterError(RuntimeError):
     def __init__(self, message: str, *, billed: bool = False, status: int | None = None):
         super().__init__(message)
@@ -66,7 +71,7 @@ class OpenRouterClient:
             raw = exc.read()
             status = int(exc.code)
             message = _error_message(raw) or str(exc.reason)
-            raise OpenRouterError(message, billed=status >= 500, status=status) from exc
+            raise OpenRouterError(explain_openrouter_error(message), billed=status >= 500, status=status) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise OpenRouterError(str(exc), billed=False) from exc
         try:
@@ -75,7 +80,7 @@ class OpenRouterClient:
             raise OpenRouterError("OpenRouter returned invalid JSON", billed=status >= 500, status=status) from exc
         if status >= 400 or data.get("error"):
             error = data.get("error") if isinstance(data.get("error"), dict) else {}
-            raise OpenRouterError(str(error.get("message") or "OpenRouter request failed"), billed=status >= 500, status=status)
+            raise OpenRouterError(explain_openrouter_error(str(error.get("message") or "OpenRouter request failed")), billed=status >= 500, status=status)
         choices = data.get("choices") or []
         message = choices[0].get("message", {}) if choices else {}
         text = message.get("content", "") if isinstance(message, dict) else ""

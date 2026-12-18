@@ -66,7 +66,15 @@ def test_non_quota_error_does_not_switch_models(tmp_path):
     assert provider.calls == ["bulk-model"]
 
 
-def test_daily_counter_resets_for_new_date(tmp_path: Path):
+def test_daily_counter_is_shared_across_instances(tmp_path: Path):
+    path = tmp_path / 'counts.json'
+    first = DailyModelCounter(path)
+    second = DailyModelCounter(path)
+    assert first.increment('model') == {'model': 1}
+    assert second.increment('model') == {'model': 2}
+
+
+
     current = ["2026-12-16"]
     counter = DailyModelCounter(tmp_path / "counts.json", today=lambda: current[0])
     assert counter.increment("bulk-model") == {"bulk-model": 1}
