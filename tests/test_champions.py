@@ -22,13 +22,45 @@ def candidate(bucket=1, candidate_id='c1', passes=None, rejects=0):
     return value
 
 
-def test_candidate_validation_enforces_bucket_rules():
-    for bucket in (1, 2, 3, 5, 6):
-        validate_candidate(candidate(bucket), bucket)
-    invalid_bucket_3 = candidate(3)
-    invalid_bucket_3.pop('named_place_event', None)
-    with pytest.raises(ValueError):
-        validate_candidate(invalid_bucket_3, 3)
+def test_candidate_validation_warns_on_bucket_rules_without_rejecting():
+    invalid = candidate(3)
+    invalid.pop('named_place_event', None)
+    invalid.pop('when', None)
+    result = validate_candidate(invalid, 3)
+    assert result['bucket_warnings'] == ['bucket 3 missing named_place_event', 'bucket 3 missing when']
+
+    invalid = candidate(5)
+    invalid.pop('life_course_milestones', None)
+    result = validate_candidate(invalid, 5)
+    assert 'bucket 5 missing life_course_milestones' in result['bucket_warnings']
+
+    invalid = candidate(6)
+    invalid.pop('room_scale_scenes', None)
+    result = validate_candidate(invalid, 6)
+    assert 'bucket 6 missing room_scale_scenes' in result['bucket_warnings']
+
+
+def test_structurally_broken_candidate_still_rejects():
+    invalid = candidate(1)
+    invalid.pop('title_my')
+    with pytest.raises(ValueError, match='missing candidate field: title_my'):
+        validate_candidate(invalid, 1)
+
+
+def test_judge_prompt_receives_validation_warnings(tmp_path: Path):
+    class FakeProvider:
+        def __init__(self):
+            self.prompt = ''
+        def generate(self, prompt, **kwargs):
+            self.prompt = prompt
+            return {'text': json.dumps({'judgments': []}), 'input_tokens': 1, 'output_tokens': 1, 'finish_reason': 'STOP'}
+    provider = FakeProvider()
+    service = ChampionService(tmp_path, {'stub_mode': False, 'provider': 'fake', 'model': 'fake', 'roles': {'viewer_judge': 'viewer'}, 'retry': {'max_attempts': 1}}, llm_factory=lambda: provider)
+    card = validate_candidate(candidate(3), 3)
+    card['bucket_warnings'] = ['bucket 3 missing named_place_event']
+    service._judge('viewer_judge', [card])
+    assert 'Treat validation_warnings and bucket_warnings as evidence' in provider.prompt
+    assert 'bucket 3 missing named_place_event' in provider.prompt
 
 
 def test_judge_gate_and_fewer_champions():

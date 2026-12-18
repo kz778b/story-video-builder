@@ -87,7 +87,7 @@ def validate_candidate(value: Any, bucket: int | None = None) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("candidate must be an object")
     result = {field: value.get(field) for field in CANDIDATE_FIELDS}
-    for field in ("title_my", "hook_my", "assumed_answer", "mechanism", "concrete_example", "changed_view"):
+    for field in ("title_my", "hook_my"):
         result[field] = _text(result[field])
         if not result[field]:
             raise ValueError(f"missing candidate field: {field}")
@@ -96,23 +96,38 @@ def validate_candidate(value: Any, bucket: int | None = None) -> dict[str, Any]:
     result["layers"] = [_text(item) for item in result["layers"]]
     if any(not item for item in result["layers"]):
         raise ValueError("candidate layers must be non-empty")
+    warnings: list[str] = []
+    for field in ("assumed_answer", "mechanism", "concrete_example", "changed_view"):
+        result[field] = _text(result[field])
+        if not result[field]:
+            warnings.append(f"missing candidate field: {field}")
     if not isinstance(result["source_seed_ids"], list) or not result["source_seed_ids"]:
-        raise ValueError("candidate must name source seed ids")
+        warnings.append("missing source seed ids")
+        result["source_seed_ids"] = []
     result["source_seed_ids"] = [str(item) for item in result["source_seed_ids"] if str(item)]
-    if bucket == 3 and not (_text(value.get("named_place_event")) and _text(value.get("when"))):
-        raise ValueError("bucket 3 requires a named place/event and when")
+    if bucket == 3:
+        if not _text(value.get("named_place_event")):
+            warnings.append("bucket 3 missing named_place_event")
+        if not _text(value.get("when")):
+            warnings.append("bucket 3 missing when")
     if bucket == 5:
         milestones = value.get("life_course_milestones")
-        if not isinstance(milestones, list) or len(milestones) < 3 or not value.get("viewer_life_comparisons"):
-            raise ValueError("bucket 5 requires life-course milestones and viewer comparisons")
+        if not isinstance(milestones, list) or len(milestones) < 3:
+            warnings.append("bucket 5 missing life_course_milestones")
+        if not value.get("viewer_life_comparisons"):
+            warnings.append("bucket 5 missing viewer_life_comparisons")
         if not value.get("past_or_controlled_society"):
-            raise ValueError("bucket 5 requires a past or controlled society")
+            warnings.append("bucket 5 missing past_or_controlled_society")
     if bucket == 6:
         scenes = value.get("room_scale_scenes")
-        if not isinstance(scenes, list) or len(scenes) < 3 or not value.get("real_anchor"):
-            raise ValueError("bucket 6 requires 3 room-scale scenes and a real anchor")
+        if not isinstance(scenes, list) or len(scenes) < 3:
+            warnings.append("bucket 6 missing room_scale_scenes")
+        if not value.get("real_anchor"):
+            warnings.append("bucket 6 missing real_anchor")
         if not (value.get("unknown_place_or_world") or value.get("changed_world_rule")):
-            raise ValueError("bucket 6 requires an unknown world or changed rule")
+            warnings.append("bucket 6 missing unknown_place_or_world_or_changed_world_rule")
+    result["validation_warnings"] = warnings
+    result["bucket_warnings"] = [warning for warning in warnings if warning.startswith("bucket ")]
     return result | {key: value[key] for key in ("named_place_event", "when", "life_course_milestones", "viewer_life_comparisons", "past_or_controlled_society", "room_scale_scenes", "real_anchor", "unknown_place_or_world", "changed_world_rule") if key in value}
 
 
@@ -222,7 +237,7 @@ class ChampionService:
     def _judge(self, role: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self.config.get("stub_mode", True):
             return [{"candidate_id": card["candidate_id"], "decision": "pass" if (index + len(role)) % 3 else "reject", "weakest_point": "အလွှာတစ်ခု ထပ်မံတိကျစေရန်လိုသည်။"} for index, card in enumerate(cards)]
-        prompt = ('Judge all candidate cards independently. Return JSON {"judgments":[{"candidate_id":string,"decision":"pass"|"waiting"|"reject","weakest_point":string]}. Do not score numerically.\n' + json.dumps(cards, ensure_ascii=False))
+        prompt = ('Judge all candidate cards independently. Treat validation_warnings and bucket_warnings as evidence to weigh, not automatic rejection criteria. Return JSON {"judgments":[{"candidate_id":string,"decision":"pass"|"waiting"|"reject","weakest_point":string]}. Do not score numerically.\n' + json.dumps(cards, ensure_ascii=False))
         result = self._llm().generate(f"champions-judge-{role}", "champion_judge", prompt, json_mode=True, job_type=role, retry_empty=False, timeout_seconds=120)
         parsed = json.loads(result.text)
         values = parsed.get("judgments") if isinstance(parsed, dict) else parsed
