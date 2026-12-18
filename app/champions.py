@@ -165,7 +165,9 @@ def judge_candidates(candidates: list[dict[str, Any]], judge_results: dict[str, 
                 votes[role] = {"decision": item.get("decision", "waiting"), "weakest_point": _text(item.get("weakest_point"))}
         passes = sum(item.get("decision") == "pass" for item in votes.values())
         rejects = sum(item.get("decision") == "reject" for item in votes.values())
-        status = "champion" if len(votes) == required_votes and passes == required_votes else "waiting" if passes >= 1 else "rejected"
+        completed = len(votes)
+        champion = (completed == len(JUDGE_ROLES) and passes >= 2) or (completed == 2 and passes == 2)
+        status = "champion" if champion else "waiting" if passes >= 1 else "rejected"
         by_id[cid] = {**candidate, "judge_votes": votes, "passes": passes, "rejects": rejects,
                       "status": status, "dissent": [item["weakest_point"] for item in votes.values() if item.get("decision") != "pass" and item.get("weakest_point")]}
     return list(by_id.values())
@@ -220,8 +222,15 @@ class ChampionService:
     def _generate_bucket(self, bucket: int, seeds: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self.config.get("stub_mode", True):
             return [_stub_candidate(bucket, index, seeds[index % len(seeds)] if seeds else {}) for index in range(CANDIDATES_PER_BUCKET)]
-        prompt = (f"Generate exactly 4 original Burmese story candidate cards for bucket {bucket}. Use only the supplied seeds as factual ingredients; build a new angle and do not copy source structure, order, or conclusion. "
-                  'Return JSON object {"candidates":[...]} with title_my, hook_my, assumed_answer, mechanism, layers (4 or 5 escalating strings), concrete_example, changed_view, and source_seed_ids as an array of the exact supplied source_video_id values. Do not omit source_seed_ids. Apply all bucket rules from the task.\nSUPPLIED SEEDS (use these IDs):\n' + json.dumps(seeds, ensure_ascii=False))
+        bucket_definition = {
+            1: "Bucket 1: body, mind, or death. Candidates must stay inside these subjects.",
+            2: "Bucket 2: people controlling or manipulating each other. Candidates must stay inside this subject.",
+            3: "Bucket 3: the past determining the present. Requires named_place_event and when.",
+            5: "Bucket 5: other lives. Requires life_course_milestones (>=3), viewer_life_comparisons, and past_or_controlled_society.",
+            6: "Bucket 6: an unknown world or one rule changes. Requires room_scale_scenes (>=3), real_anchor, and unknown_place_or_world or changed_world_rule.",
+        }[bucket]
+        prompt = (f"Generate exactly 4 original Burmese story candidate cards for bucket {bucket}. {bucket_definition} Use only the supplied seeds as factual ingredients; build a new angle and do not copy source structure, order, or conclusion. "
+                  'Return JSON object {"candidates":[...]} with title_my, hook_my, assumed_answer, mechanism, layers (4 or 5 escalating strings), concrete_example, changed_view, and source_seed_ids as an array of the exact supplied source_video_id values. Do not omit source_seed_ids. Apply the bucket definition and required fields above.\nSUPPLIED SEEDS (use these IDs):\n' + json.dumps(seeds, ensure_ascii=False))
         result = self._llm().generate(f"champions-bucket-{bucket}", "champion_generation", prompt, json_mode=True, job_type="candidate", retry_empty=False, timeout_seconds=120)
         parsed = json.loads(result.text)
         values = parsed.get("candidates") if isinstance(parsed, dict) else parsed
@@ -237,7 +246,12 @@ class ChampionService:
     def _judge(self, role: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self.config.get("stub_mode", True):
             return [{"candidate_id": card["candidate_id"], "decision": "pass" if (index + len(role)) % 3 else "reject", "weakest_point": "အလွှာတစ်ခု ထပ်မံတိကျစေရန်လိုသည်။"} for index, card in enumerate(cards)]
-        prompt = ('Judge all candidate cards independently. Treat validation_warnings and bucket_warnings as evidence to weigh, not automatic rejection criteria. Return JSON {"judgments":[{"candidate_id":string,"decision":"pass"|"waiting"|"reject","weakest_point":string]}. Do not score numerically.\n' + json.dumps(cards, ensure_ascii=False))
+        prompt = {
+            "viewer_judge": "Viewer judge only: Will the viewer's view change after watching? What is lost if they never learn this? A generic 'gain knowledge' claim is not a pass.",
+            "editor_judge": "Editor judge only: Do the layers genuinely escalate and sustain a 10-minute script without repetition?",
+            "skeptic_judge": "Skeptic judge only: Is this already done/seen, predictable from the title, a single-fact idea, or a comfort/lecture angle?",
+        }[role]
+        prompt += " This is NOT fact-checking. Do not vote waiting/reject only because a claim needs verification or caveats; judge the idea. Treat validation_warnings and bucket_warnings as evidence to weigh, not automatic rejection criteria. Return JSON {\"judgments\":[{\"candidate_id\":string,\"decision\":\"pass\"|\"waiting\"|\"reject\",\"weakest_point\":string}]}. The weakest point must be within your own role's criterion. Do not score numerically.\n" + json.dumps(cards, ensure_ascii=False)
         result = self._llm().generate(f"champions-judge-{role}", "champion_judge", prompt, json_mode=True, job_type=role, retry_empty=False, timeout_seconds=120)
         parsed = json.loads(result.text)
         values = parsed.get("judgments") if isinstance(parsed, dict) else parsed

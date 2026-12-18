@@ -63,7 +63,56 @@ def test_judge_prompt_receives_validation_warnings(tmp_path: Path):
     assert 'bucket 3 missing named_place_event' in provider.prompt
 
 
-def test_judge_gate_and_fewer_champions():
+def test_two_of_three_passes_is_selectable_champion():
+    cards = [candidate(1, 'a')]
+    decisions = {
+        'viewer_judge': [{'candidate_id': 'a', 'decision': 'pass', 'weakest_point': 'viewer point'}],
+        'editor_judge': [{'candidate_id': 'a', 'decision': 'pass', 'weakest_point': 'editor point'}],
+        'skeptic_judge': [{'candidate_id': 'a', 'decision': 'waiting', 'weakest_point': 'skeptic point'}],
+    }
+    judged = judge_candidates(cards, decisions)
+    assert judged[0]['status'] == 'champion'
+    assert [card['candidate_id'] for card in select_champions(judged)] == ['a']
+    assert judged[0]['dissent'] == ['skeptic point']
+
+
+def test_judge_prompts_are_role_specific(tmp_path: Path):
+    class FakeProvider:
+        def __init__(self):
+            self.prompts = []
+        def generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return {'text': json.dumps({'judgments': []}), 'input_tokens': 1, 'output_tokens': 1, 'finish_reason': 'STOP'}
+    provider = FakeProvider()
+    service = ChampionService(tmp_path, {'stub_mode': False, 'provider': 'fake', 'model': 'fake', 'roles': {'viewer_judge': 'viewer', 'editor_judge': 'editor', 'skeptic_judge': 'skeptic'}, 'retry': {'max_attempts': 1}}, llm_factory=lambda: provider)
+    for role in ('viewer_judge', 'editor_judge', 'skeptic_judge'):
+        service._judge(role, [candidate(1)])
+    assert "Will the viewer's view change" in provider.prompts[0]
+    assert 'sustain a 10-minute script without repetition' in provider.prompts[1]
+    assert 'already done/seen, predictable from the title' in provider.prompts[2]
+    for prompt in provider.prompts:
+        assert 'NOT fact-checking' in prompt
+        assert 'validation_warnings and bucket_warnings' in prompt
+        assert 'weakest point must be within your own role' in prompt
+
+
+def test_generation_prompt_contains_explicit_bucket_rules(tmp_path: Path):
+    class FakeProvider:
+        def __init__(self):
+            self.prompt = ''
+        def generate(self, prompt, **kwargs):
+            self.prompt = prompt
+            return {'text': json.dumps({'candidates': [candidate(1, f'c{i}') for i in range(4)]}, ensure_ascii=False), 'input_tokens': 1, 'output_tokens': 1, 'finish_reason': 'STOP'}
+    provider = FakeProvider()
+    service = ChampionService(tmp_path, {'stub_mode': False, 'provider': 'fake', 'model': 'fake', 'roles': {'candidate': 'candidate'}, 'retry': {'max_attempts': 1}}, llm_factory=lambda: provider)
+    service._generate_bucket(1, [])
+    assert 'Bucket 1: body, mind, or death' in provider.prompt
+    assert 'title_my, hook_my, assumed_answer, mechanism, layers' in provider.prompt
+    for text in ('Bucket 2: people controlling or manipulating each other', 'Bucket 3: the past determining the present', 'Bucket 5: other lives', 'Bucket 6: an unknown world or one rule changes'):
+        assert text not in provider.prompt
+
+
+
     cards = [candidate(1, 'a'), candidate(2, 'b')]
     decisions = {role: [{'candidate_id': 'a', 'decision': 'pass', 'weakest_point': ''}, {'candidate_id': 'b', 'decision': 'reject', 'weakest_point': 'weak'}] for role in ('viewer_judge', 'editor_judge', 'skeptic_judge')}
     judged = judge_candidates(cards, decisions)
