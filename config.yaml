@@ -91,55 +91,54 @@ seed_bank:
   max_selected: 60
   estimate_usd_per_video: 0.02
   channels:
-    - {bucket: 1, name: Kurzgesagt, handle: null, usage_note: cross-tagged bucket 6}
-    - {bucket: 1, name: Ancestral Quirks, handle: null, usage_note: ""}
-    - {bucket: 1, name: MinuteEarth, handle: null, usage_note: ""}
-    - {bucket: 1, name: BrainCraft, handle: null, usage_note: ""}
-    - {bucket: 1, name: Chubbyemu, handle: null, usage_note: ""}
-    - {bucket: 1, name: PBS Eons, handle: null, usage_note: ""}
-    - {bucket: 1, name: SciShow, handle: null, usage_note: ""}
-    - {bucket: 2, name: Sprouts, handle: null, usage_note: ""}
-    - {bucket: 2, name: ColdFusion, handle: null, usage_note: ""}
-    - {bucket: 2, name: LEMMiNO, handle: null, usage_note: ""}
-    - {bucket: 2, name: Charisma on Command, handle: null, usage_note: facts only, never its angle}
-    - {bucket: 2, name: How Money Works, handle: null, usage_note: bucket 2 facts only}
-    - {bucket: 2, name: Internet Historian, handle: null, usage_note: ""}
-    - {bucket: 2, name: Barely Sociable, handle: null, usage_note: ""}
-    - {bucket: 2, name: Wendover Productions, handle: null, usage_note: bucket 2 facts only}
-    - {bucket: 3, name: History Matters, handle: null, usage_note: ""}
-    - {bucket: 3, name: Knowledgia, handle: null, usage_note: ""}
-    - {bucket: 3, name: Feature History, handle: null, usage_note: ""}
-    - {bucket: 3, name: Asianometry, handle: null, usage_note: ""}
-    - {bucket: 3, name: OverSimplified, handle: null, usage_note: ""}
-    - {bucket: 3, name: Untold Asia, handle: null, usage_note: ""}
-    - {bucket: 3, name: Fall of Civilizations, handle: null, usage_note: ""}
-    - {bucket: 3, name: Simple History, handle: null, usage_note: ""}
-    - {bucket: 3, name: Invicta, handle: null, usage_note: ""}
-    - {bucket: 5, name: Asian Boss, handle: null, usage_note: ""}
-    - {bucket: 5, name: Voices of the Past, handle: null, usage_note: ""}
-    - {bucket: 5, name: Townsends, handle: null, usage_note: ""}
-    - {bucket: 5, name: Cults to Consciousness, handle: null, usage_note: ""}
-    - {bucket: 5, name: Matt and Julia, handle: null, usage_note: ""}
-    - {bucket: 5, name: Peter Santenello, handle: null, usage_note: ""}
-    - {bucket: 5, name: CNA Insider, handle: null, usage_note: ""}
-    - {bucket: 5, name: Liberty in North Korea, handle: null, usage_note: ""}
-    - {bucket: 5, name: DW Documentary, handle: null, usage_note: ""}
-    - {bucket: 5, name: Absolute History, handle: null, usage_note: ""}
-    - {bucket: 5, name: Modern History TV, handle: null, usage_note: ""}
-    - {bucket: 5, name: Linfamy, handle: null, usage_note: ""}
-    - {bucket: 5, name: Weird History, handle: null, usage_note: small-use fact-only}
-    - {bucket: 5, name: The Armchair Historian, handle: null, usage_note: small-use fact-only}
-    - {bucket: 5, name: toldinstone, handle: null, usage_note: small-use fact-only}
-    - {bucket: 5, name: Tasting History, handle: null, usage_note: small-use fact-only}
-    - {bucket: 5, name: SandRhoman History, handle: null, usage_note: Soldiers' Lives subset only}
-    - {bucket: 6, name: Astrum, handle: null, usage_note: ""}
-    - {bucket: 6, name: Isaac Arthur, handle: null, usage_note: ""}
-    - {bucket: 6, name: Astrum Earth, handle: null, usage_note: ""}
-    - {bucket: 6, name: ScienceClic, handle: null, usage_note: ""}
-    - {bucket: 6, name: Vsauce, handle: null, usage_note: ""}
-    - {bucket: 6, name: CGP Grey, handle: null, usage_note: ""}
-    - {bucket: 6, name: TED-Ed, handle: null, usage_note: ""}
-    - {bucket: 6, name: PBS Space Time, handle: null, usage_note: ""}
-    - {bucket: 6, name: Natural World Facts, handle: null, usage_note: small-use}
-    - {bucket: 6, name: SmarterEveryDay, handle: null, usage_note: small-use}
-    - {bucket: 6, name: Rational Animations, handle: null, usage_note: small-use}
+    - {bucket: 1, name: Kurzgesagt, handle: "@kurzgesagt", usage_note: cross-tagged bucket 6}
+    - {bucket: 1, name: Ancestral Quirks, handle: "@ancestralquirks", usage_note: ""}
+    - {bucket: 1, name: MinuteEarth, handle: "@minuteearth", usage_note: ""}
+    - {bucket: 1, name: BrainCraft, handle: "@braincraft", usage_note: ""}
+    - {bucket: 1, name: Chubbyemu, handle: "@chubbyemu", usage_note: ""}
+    - {bucket: 1, name: PBS Eons, handle: "@eons", usage_note: ""}
+    - {bucket: 1, name: SciShow, handle: "@scishow", usage_note: ""}
+    - {bucket: 2, name: Sprouts, handle: "@sprouts", usage_note: ""}
+    - {bucket: 2, name: ColdFusion, handle: "@coldfusion", usage_note: ""}
+    - {bucket: 2, name: LEMMiNO, handle: "@lemmino", usage_note: ""}
+    - {bucket: 2, name: Charisma on Command, handle: "@charismaoncommand", usage_note: facts only, never its angle}
+    - {bucket: 2, name: How Money Works, handle: "@howmoneyworks", usage_note: bucket 2 facts only}
+    - {bucket: 2, name: Internet Historian, handle: "@internethistorian", usage_note: ""}
+    - {bucket: 2, name: Barely Sociable, handle: "@barelysociable", usage_note: ""}
+    - {bucket: 2, name: Wendover Productions, handle: "@wendoverproductions", usage_note: bucket 2 facts only}
+    - {bucket: 3, name: History Matters, handle: "@historymatters", usage_note: ""}
+    - {bucket: 3, name: Knowledgia, handle: "@knowledgia", usage_note: ""}
+    - {bucket: 3, name: Feature History, handle: "@featurehistory", usage_note: ""}
+    - {bucket: 3, name: Asianometry, handle: "@asianometry", usage_note: ""}
+    - {bucket: 3, name: OverSimplified, handle: "@oversimplified", usage_note: ""}
+    - {bucket: 3, name: Fall of Civilizations, handle: "@fallofcivilizations", usage_note: ""}
+    - {bucket: 3, name: Simple History, handle: "@simplehistory", usage_note: ""}
+    - {bucket: 3, name: Invicta, handle: "@invictahistory", usage_note: ""}
+    - {bucket: 5, name: Asian Boss, handle: "@asianboss", usage_note: ""}
+    - {bucket: 5, name: Voices of the Past, handle: "@voicesofthepast", usage_note: ""}
+    - {bucket: 5, name: Townsends, handle: "@townsends", usage_note: ""}
+    - {bucket: 5, name: Cults to Consciousness, handle: "@cultstoconsciousness", usage_note: ""}
+    - {bucket: 5, name: Matt and Julia, handle: "@mattandjulia", usage_note: ""}
+    - {bucket: 5, name: Peter Santenello, handle: "@petersantenello", usage_note: ""}
+    - {bucket: 5, name: CNA Insider, handle: "@cnainsider", usage_note: ""}
+    - {bucket: 5, name: Liberty in North Korea, handle: "@libertyinnorthkorea", usage_note: ""}
+    - {bucket: 5, name: DW Documentary, handle: "@dwdocumentary", usage_note: ""}
+    - {bucket: 5, name: Absolute History, handle: "@absolutehistory", usage_note: ""}
+    - {bucket: 5, name: Modern History TV, handle: "@modernknight", usage_note: ""}
+    - {bucket: 5, name: Linfamy, handle: "@linfamy", usage_note: ""}
+    - {bucket: 5, name: Weird History, handle: "@weirdhistory", usage_note: small-use fact-only}
+    - {bucket: 5, name: The Armchair Historian, handle: "@thearmchairhistorian", usage_note: small-use fact-only}
+    - {bucket: 5, name: toldinstone, handle: "@toldinstone", usage_note: small-use fact-only}
+    - {bucket: 5, name: Tasting History, handle: "@tastinghistory", usage_note: small-use fact-only}
+    - {bucket: 5, name: SandRhoman History, handle: "@sandrhomanhistory", usage_note: Soldiers' Lives subset only}
+    - {bucket: 6, name: Astrum, handle: "@astrumspace", usage_note: ""}
+    - {bucket: 6, name: Isaac Arthur, handle: "@isaacarthursfia", usage_note: ""}
+    - {bucket: 6, name: Astrum Earth, handle: "@astrumearth", usage_note: ""}
+    - {bucket: 6, name: ScienceClic, handle: "@scienceclicen", usage_note: ""}
+    - {bucket: 6, name: Vsauce, handle: "@vsauce", usage_note: ""}
+    - {bucket: 6, name: CGP Grey, handle: "@cgpgrey", usage_note: ""}
+    - {bucket: 6, name: TED-Ed, handle: "@teded", usage_note: ""}
+    - {bucket: 6, name: PBS Space Time, handle: "@pbsspacetime", usage_note: ""}
+    - {bucket: 6, name: Natural World Facts, handle: "@naturalworldfacts", usage_note: small-use}
+    - {bucket: 6, name: SmarterEveryDay, handle: "@smartereveryday", usage_note: small-use}
+    - {bucket: 6, name: Rational Animations, handle: "@rationalanimations", usage_note: small-use}
