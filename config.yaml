@@ -36,6 +36,7 @@ models:
   prompts: gemini-3.8-flash
 roles:
   viewer_judge: google/gemini-3.8-flash
+  candidate: google/gemini-3.8-flash
   draft: google/gemini-3.8-flash
   revision: google/gemini-3.8-flash
   image_prompts: google/gemini-3.8-flash

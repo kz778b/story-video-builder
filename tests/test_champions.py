@@ -60,3 +60,32 @@ def test_no_auto_regeneration_and_estimate(tmp_path: Path):
     service = ChampionService(tmp_path, {'stub_mode': True})
     assert service.estimate()['generation_calls'] == 5
     assert service.state()['rounds'] == []
+
+
+def test_reserve_keeps_original_votes_without_rejudging(tmp_path: Path, monkeypatch):
+    service = ChampionService(tmp_path, {'stub_mode': True})
+    original = candidate(1, 'reserved', 2, 0)
+    original['judge_votes'] = {'viewer_judge': {'decision': 'pass', 'weakest_point': ''}, 'editor_judge': {'decision': 'pass', 'weakest_point': ''}}
+    original['status'] = 'champion'
+    service._save({'rounds': [], 'reserve': [{**original, 'non_selection_count': 0}], 'waiting': [], 'rejected': [], 'progress': {'state': 'idle', 'running': False}})
+    calls = []
+    monkeypatch.setattr(service, '_judge', lambda role, cards: calls.append(role) or [])
+    result = service.run_round()
+    reserved = next(card for card in result['cards'] if card['candidate_id'] == 'reserved')
+    assert reserved['judge_votes'] == original['judge_votes']
+    assert calls == ['viewer_judge', 'editor_judge', 'skeptic_judge']
+
+
+def test_judge_route_failure_requires_two_of_two(tmp_path: Path, monkeypatch):
+    service = ChampionService(tmp_path, {'stub_mode': True})
+    calls = []
+    def fail_skeptic(role, cards):
+        calls.append(role)
+        if role == 'skeptic_judge':
+            raise RuntimeError('endpoint unavailable')
+        return [{'candidate_id': card['candidate_id'], 'decision': 'pass', 'weakest_point': ''} for card in cards]
+    monkeypatch.setattr(service, '_judge', fail_skeptic)
+    result = service.run_round()
+    assert result['judge_failures'][0]['role'] == 'skeptic_judge'
+    assert result['shown']
+    assert all(card['passes'] == 2 for card in result['shown'])

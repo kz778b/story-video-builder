@@ -442,11 +442,6 @@ def seeds_page() -> FileResponse:
     return FileResponse(ROOT / "static" / "seeds.html")
 
 
-@app.get("/seeds", include_in_schema=False)
-def seeds_page() -> FileResponse:
-    return FileResponse(ROOT / "static" / "seeds.html")
-
-
 @app.get("/api/seeds")
 def list_seeds() -> dict[str, Any]:
     return {**seed_bank.summary(), "extraction_progress": seed_bank.extraction_progress()}
@@ -478,7 +473,13 @@ def generate_champions() -> dict[str, Any]:
 @app.post("/api/champions/{candidate_id}/choose")
 def choose_champion(candidate_id: str) -> dict[str, Any]:
     try:
-        return {"chosen": champion_service.choose(candidate_id)}
+        chosen = champion_service.choose(candidate_id)
+        created_at = now()
+        batch_id = f"champion-{candidate_id}-{created_at.replace(':', '').replace('+', '')}"
+        idea = {"id": f"idea-{candidate_id}", "title_my": chosen["title_my"], "hook_my": chosen["hook_my"], "angle_my": chosen["mechanism"], "why_it_works_my": chosen["changed_view"], "setting_my": chosen["concrete_example"], "chosen": True, "champion_id": candidate_id, "source_seed_ids": chosen.get("source_seed_ids", [])}
+        batch = {"id": batch_id, "created_at": created_at, "updated_at": created_at, "hint": "Task 014 champion", "count": 1, "metadata": {"mode": "champion", "bucket": chosen.get("bucket")}, "chosen_idea_id": idea["id"], "ideas": [idea]}
+        idea_store.save_batch(batch)
+        return {"chosen": chosen, "idea_id": idea["id"], "batch_id": batch_id}
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 

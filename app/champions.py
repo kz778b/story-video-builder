@@ -91,7 +91,7 @@ def _stub_candidate(bucket: int, index: int, seed: dict[str, Any]) -> dict[str, 
     return candidate
 
 
-def judge_candidates(candidates: list[dict[str, Any]], judge_results: dict[str, list[dict[str, Any]]] | None = None) -> list[dict[str, Any]]:
+def judge_candidates(candidates: list[dict[str, Any]], judge_results: dict[str, list[dict[str, Any]]] | None = None, required_votes: int = 3) -> list[dict[str, Any]]:
     judge_results = judge_results or {}
     by_id: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
@@ -103,7 +103,7 @@ def judge_candidates(candidates: list[dict[str, Any]], judge_results: dict[str, 
                 votes[role] = {"decision": item.get("decision", "waiting"), "weakest_point": _text(item.get("weakest_point"))}
         passes = sum(item.get("decision") == "pass" for item in votes.values())
         rejects = sum(item.get("decision") == "reject" for item in votes.values())
-        status = "champion" if len(votes) >= 2 and passes >= 2 else "waiting" if passes == 1 else "rejected"
+        status = "champion" if len(votes) == required_votes and passes == required_votes else "waiting" if passes >= 1 else "rejected"
         by_id[cid] = {**candidate, "judge_votes": votes, "passes": passes, "rejects": rejects,
                       "status": status, "dissent": [item["weakest_point"] for item in votes.values() if item.get("decision") != "pass" and item.get("weakest_point")]}
     return list(by_id.values())
@@ -139,7 +139,7 @@ class ChampionService:
             return [_stub_candidate(bucket, index, seeds[index % len(seeds)] if seeds else {}) for index in range(CANDIDATES_PER_BUCKET)]
         prompt = (f"Generate exactly 4 original Burmese story candidate cards for bucket {bucket}. Use only the supplied seeds as factual ingredients; build a new angle and do not copy source structure, order, or conclusion. "
                   'Return JSON object {"candidates":[...]} with title_my, hook_my, assumed_answer, mechanism, layers (4 or 5 escalating strings), concrete_example, changed_view, source_seed_ids. Apply all bucket rules from the task.\nSEEDS:\n' + json.dumps(seeds, ensure_ascii=False))
-        result = self._llm().generate(f"champions-bucket-{bucket}", "champion_generation", prompt, json_mode=True, job_type="bulk", retry_empty=False)
+        result = self._llm().generate(f"champions-bucket-{bucket}", "champion_generation", prompt, json_mode=True, job_type="candidate", retry_empty=False)
         parsed = json.loads(result.text)
         values = parsed.get("candidates") if isinstance(parsed, dict) else parsed
         if not isinstance(values, list) or len(values) != CANDIDATES_PER_BUCKET:
@@ -176,9 +176,10 @@ class ChampionService:
             if int(item.get("non_selection_count", 0)) >= 3:
                 state.setdefault("waiting", []).append({**item, "status": "waiting", "reason": "၃ ကြိမ် မရွေးချယ်ခံရပါ။"})
             else:
-                reserve_pool.append(item)
+                reserve_pool.append({**item, "_reserve": True})
         state["reserve"] = []
-        cards: list[dict[str, Any]] = list(reserve_pool)
+        reserve_cards = list(reserve_pool)
+        cards: list[dict[str, Any]] = list(reserve_cards)
         for bucket in BUCKETS:
             bucket_seeds = [item for item in unused if str(item.get("bucket")) == str(bucket)][:4]
             if bucket == 6 and self._bucket6_capped(state):
@@ -191,16 +192,34 @@ class ChampionService:
         progress.update({"state": "judging", "message_my": "Judge panel က စစ်ဆေးနေသည်…", "updated_at": utc_now()})
         self._save({**state, "progress": progress})
         judge_results: dict[str, list[dict[str, Any]]] = {}
+        judge_failures: list[dict[str, str]] = []
+        fresh_cards = [card for card in cards if not card.get("_reserve")]
+        for card in fresh_cards:
+            card.pop("_reserve", None)
         for role in JUDGE_ROLES:
-            judge_results[role] = self._judge(role, cards)
-        judged = judge_candidates(cards, judge_results)
+            try:
+                judge_results[role] = self._judge(role, fresh_cards)
+            except Exception as exc:
+                judge_failures.append({"role": role, "error": f"{type(exc).__name__}: {exc}"})
+        if fresh_cards and len(judge_results) < 2:
+            raise ValueError("Judge panel မှ အနည်းဆုံး judge နှစ်ဦး၏ အဖြေလိုအပ်ပါသည်။")
+        judged_fresh = judge_candidates(fresh_cards, judge_results, required_votes=len(judge_results)) if fresh_cards else []
+        judged = list(reserve_cards) + judged_fresh
+        for card in judged:
+            if card in reserve_cards:
+                card["status"] = "champion"
+                card.setdefault("judge_votes", {})
+                card["passes"] = sum(v.get("decision") == "pass" for v in card["judge_votes"].values())
+                card["rejects"] = sum(v.get("decision") == "reject" for v in card["judge_votes"].values())
+                card["dissent"] = [v.get("weakest_point") for v in card["judge_votes"].values() if v.get("decision") != "pass" and v.get("weakest_point")]
+
         shown = select_champions(judged)
-        round_record = {"id": f"round-{len(state['rounds']) + 1}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}", "created_at": utc_now(), "cards": judged, "shown": shown, "actual_cost_usd": 0.0, "estimated_cost_usd": ROUND_ESTIMATE_USD}
+        round_record = {"id": f"round-{len(state['rounds']) + 1}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}", "created_at": utc_now(), "cards": judged, "shown": shown, "actual_cost_usd": 0.0, "estimated_cost_usd": ROUND_ESTIMATE_USD, "judge_failures": judge_failures, "degraded": bool(judge_failures)}
         state["rounds"].append(round_record)
         state["reserve"].extend([{**card, "non_selection_count": int(card.get("non_selection_count", 0)) + 1} for card in shown])
         state["progress"] = {"state": "complete", "running": False, "message_my": "ပြီးပါပြီ။", "updated_at": utc_now()}
         self._save(state)
-        return {**round_record, "reserve_count": len(state["reserve"]), "progress": state["progress"]}
+        return {**round_record, "reserve_count": len(state["reserve"]), "progress": state["progress"], "judge_failures": judge_failures}
 
     def _bucket6_capped(self, state: dict[str, Any]) -> bool:
         month = datetime.now(timezone.utc).strftime("%Y-%m")

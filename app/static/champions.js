@@ -9,6 +9,7 @@ function render(data) {
   document.querySelector('#champion-progress').textContent = progress.message_my || (progress.running ? progress.state : 'အဆင်သင့်');
   document.querySelector('#reserve-count').textContent = `Reserve bank: ${data.reserve_count || 0}`;
   const cards = data.champions || [];
+  if ((data.round || {}).judge_failures?.length) messageEl.textContent = `Judge route failure: ${(data.round.judge_failures || []).map(item => esc(item.role) + ' — ' + esc(item.error)).join(' · ')}`;
   listEl.innerHTML = cards.length ? cards.map(card => `<article class="idea-card"><h3>${esc(card.title_my)}</h3><p><strong>Hook:</strong> ${esc(card.hook_my)}</p><p><strong>Mechanism:</strong> ${esc(card.mechanism)}</p><ol>${(card.layers || []).map(layer => `<li>${esc(layer)}</li>`).join('')}</ol><p><strong>Example:</strong> ${esc(card.concrete_example)}</p><p><strong>ပြောင်းလဲမြင်ပုံ:</strong> ${esc(card.changed_view)}</p><p><strong>Judge votes:</strong> ${card.passes || 0}/3</p>${(card.dissent || []).length ? `<p class="message">Dissent: ${esc(card.dissent.join(' · '))}</p>` : ''}<button type="button" data-choose="${esc(card.candidate_id)}">ဒါကို ရွေးမယ်</button></article>`).join('') : '<p>အောင်မြင်သော champion မရှိသေးပါ။</p>';
 }
 async function refresh() { try { render(await api('/api/champions')); } catch (error) { messageEl.textContent = error.message; } }
