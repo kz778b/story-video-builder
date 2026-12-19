@@ -52,6 +52,8 @@ exa:
   results_per_query: 3
   max_pages: 5
   max_page_chars: 20000
+  pack_total_chars: 24000
+  pack_page_chars: 6000
 openrouter:
   timeout_seconds: 240
   max_attempts: 2

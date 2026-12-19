@@ -5,6 +5,7 @@ const progressEl = document.querySelector('#research-progress');
 const outputEl = document.querySelector('#research-output');
 const versionsEl = document.querySelector('#research-versions');
 const runButton = document.querySelector('#run-research');
+const resumeButton = document.querySelector('#resume-research');
 let timer = null;
 let pinnedVersion = null;
 let lastKey = '';
@@ -31,6 +32,8 @@ function renderChampion(data) {
     championEl.innerHTML = `<p class="message">${esc(data.progress?.message_my || 'Champion မရွေးရသေးပါ။')}</p>`;
     runButton.hidden = true;
     runButton.disabled = true;
+    resumeButton.hidden = true;
+    resumeButton.disabled = true;
     return;
   }
   runButton.hidden = false;
@@ -48,9 +51,21 @@ function renderProgress(data) {
   if (progress.questions_count) counts.push(`မေးခွန်း ${progress.questions_count}`);
   if (progress.search_total) counts.push(`web ${progress.search_index || 0}/${progress.search_total}`);
   counts.push(`page ${progress.pages_kept || 0}`);
-  progressEl.textContent = `${progress.step_label_my || (progress.running ? progress.step : '')} ${progress.message_my || ''} · ${counts.join(' · ')}`.trim();
+  const detail = progress.error_detail ? ` · အသေးစိတ်: ${progress.error_detail}` : '';
+  progressEl.textContent = `${progress.step_label_my || (progress.running ? progress.step : '')} ${progress.message_my || ''} · ${counts.join(' · ')}${detail}`.trim();
   runButton.disabled = !!progress.running || !data.can_run;
-  if (progress.error_my) messageEl.textContent = progress.error_my;
+  const canResume = !!data.can_resume && !progress.running;
+  resumeButton.hidden = !canResume;
+  resumeButton.disabled = !canResume;
+  if (canResume) {
+    const labels = {pack: 'Research pack', outline: 'Outline', search: 'Web ရှာဖွေမှု'};
+    const label = labels[data.resume_step] || data.resume_step || '';
+    resumeButton.textContent = label ? `${label} ကနေ ပြန်စမယ်` : 'ပြန်စမယ်';
+  }
+  if (progress.error_my) {
+    const reason = progress.error_reason_my ? ` — ${progress.error_reason_my}` : '';
+    messageEl.textContent = `${progress.error_my}${reason}`;
+  }
 }
 
 function renderPack(version) {
@@ -80,9 +95,18 @@ function renderOutput(data) {
   const version = data.current_version;
   if (!version) { outputEl.innerHTML = '<p class="message">Research မလုပ်ရသေးပါ။</p>'; return; }
   const banner = version.seed_only ? '<p class="delete-confirm"><strong>Web ရှာဖွေမှု မအောင်မြင်ပါ — seed အချက်အလက်များသာ သုံးထားသည်။</strong></p>' : '';
-  const failures = (version.failures || []).map(item => `<li>${esc(item.message_my)}</li>`).join('');
+  const failuresRaw = version.failures || [];
+  const lastFailure = failuresRaw.slice(-1)[0] || {};
+  const errorMain = version.error_my || lastFailure.message_my || '';
+  const errorReason = version.error_reason_my || lastFailure.reason_my || '';
+  const errorDetail = version.error_detail || lastFailure.detail || '';
+  const errorBox = errorMain || errorReason || errorDetail
+    ? `<div class="delete-confirm"><p><strong>${esc(errorMain || 'အမှား')}</strong>${errorReason ? ` — ${esc(errorReason)}` : ''}</p>${errorDetail ? `<details><summary>အသေးစိတ် အမှား</summary><pre class="usage-counts">${esc(errorDetail)}</pre></details>` : ''}</div>`
+    : '';
+  const failures = failuresRaw.map(item => `<li><p>${esc(item.message_my)}${item.reason_my ? ` — ${esc(item.reason_my)}` : ''}</p>${item.detail ? `<details><summary>အသေးစိတ်</summary><pre class="usage-counts">${esc(item.detail)}</pre></details>` : ''}</li>`).join('');
   const outlineWarnings = (version.outline_warnings || []).map(item => `<li>${esc(item)}</li>`).join('');
-  outputEl.innerHTML = `${banner}<p class="usage-counts">Version ${esc(version.id)} · ${esc(version.status)} · ကုန်ကျစရိတ် $${Number(version.actual_cost_usd || 0).toFixed(6)}${version.failed_step ? ` · မအောင်မြင်သည့်အဆင့်: ${esc(version.failed_step)}` : ''}</p>${failures ? `<ul class="message">${failures}</ul>` : ''}${renderPack(version)}${renderOutline(version)}${outlineWarnings ? `<details><summary>Outline သတိပေးချက်</summary><ul>${outlineWarnings}</ul></details>` : ''}${renderSources(version)}`;
+  const resumed = version.resumed_from ? ` · ပြန်စခဲ့သည်: ${esc(version.resumed_from)} (${esc(version.resume_from || '')})` : '';
+  outputEl.innerHTML = `${banner}<p class="usage-counts">Version ${esc(version.id)} · ${esc(version.status)} · ကုန်ကျစရိတ် $${Number(version.actual_cost_usd || 0).toFixed(6)}${version.failed_step ? ` · မအောင်မြင်သည့်အဆင့်: ${esc(version.failed_step)}` : ''}${resumed}</p>${errorBox}${failures ? `<ul class="message">${failures}</ul>` : ''}${renderPack(version)}${renderOutline(version)}${outlineWarnings ? `<details><summary>Outline သတိပေးချက်</summary><ul>${outlineWarnings}</ul></details>` : ''}${renderSources(version)}`;
 }
 
 function renderVersions(data) {
@@ -96,7 +120,7 @@ function render(data) {
   renderChampion(data);
   renderEstimate(data);
   renderProgress(data);
-  const key = `${data.current_version?.id || ''}|${data.current_version?.status || ''}|${data.progress?.step || ''}|${data.progress?.running}|${data.progress?.questions_count || 0}|${data.progress?.search_index || 0}|${data.progress?.pages_kept || 0}`;
+  const key = `${data.current_version?.id || ''}|${data.current_version?.status || ''}|${data.progress?.step || ''}|${data.progress?.running}|${data.progress?.questions_count || 0}|${data.progress?.search_index || 0}|${data.progress?.pages_kept || 0}|${data.progress?.error_detail || ''}|${data.can_resume}|${data.resume_step || ''}`;
   if (key !== lastKey) {
     lastKey = key;
     renderOutput(data);
@@ -135,6 +159,24 @@ runButton.addEventListener('click', async () => {
   } catch (error) {
     messageEl.textContent = error.message;
     runButton.disabled = false;
+  }
+});
+
+resumeButton.addEventListener('click', async () => {
+  const body = pinnedVersion ? {version_id: pinnedVersion} : {};
+  pinnedVersion = null;
+  lastKey = '';
+  runButton.disabled = true;
+  resumeButton.disabled = true;
+  messageEl.textContent = 'မပြီးသေးတဲ့အဆင့်ကနေ ပြန်စနေသည်…';
+  try {
+    await api('/api/research/resume', {method: 'POST', body: JSON.stringify(body)});
+    messageEl.textContent = 'ပြန်စပါပြီ။ ပြီးသည်အထိ စောင့်ပါ။';
+    await refresh();
+    schedulePoll();
+  } catch (error) {
+    messageEl.textContent = error.message;
+    resumeButton.disabled = false;
   }
 });
 

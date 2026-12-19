@@ -510,6 +510,20 @@ def get_research_version(version_id: str) -> dict[str, Any]:
         raise HTTPException(404, "Research version မတွေ့ပါ။") from exc
 
 
+@app.post("/api/research/resume", status_code=202)
+def resume_research(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    version_id = payload.get("version_id") if isinstance(payload, dict) else None
+    if version_id is not None and not isinstance(version_id, str):
+        raise HTTPException(422, "version_id မမှန်ပါ။")
+    try:
+        idea_id, new_version_id = research_service.begin_resume(version_id or None)
+    except ResearchPackError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    WORKERS.submit(research_service.execute, idea_id, new_version_id)
+    return {"accepted": True, "idea_id": idea_id, "version_id": new_version_id,
+            "resumed_from": version_id, "estimate": research_service.estimate()}
+
+
 @app.post("/api/research/run", status_code=202)
 def run_research() -> dict[str, Any]:
     try:

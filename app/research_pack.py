@@ -20,6 +20,8 @@ MAX_PAGES = 5
 RESULTS_PER_QUERY = 3
 RESEARCH_STALE_SECONDS = 10 * 60
 RUN_ESTIMATE_CEILING_USD = 0.05
+MAX_PACK_TOTAL_CHARS = 24000
+MAX_PACK_PAGE_CHARS = 6000
 STEPS = ("questions", "search", "pack", "outline")
 STEP_LABELS_MY = {
     "questions": "မေးခွန်းထုတ်",
@@ -49,11 +51,47 @@ class ResearchPackError(RuntimeError):
 
 
 class StepError(ResearchPackError):
-    def __init__(self, step: str, message_my: str, detail: str = ""):
+    def __init__(self, step: str, message_my: str, detail: str = "", reason_my: str = ""):
         super().__init__(message_my)
         self.step = step
         self.message_my = message_my
         self.detail = detail
+        self.reason_my = reason_my or describe_error(detail)
+
+
+def describe_error(error: Any) -> str:
+    """Plain Burmese explanation of an external-call failure."""
+    text = str(error or "")
+    lower = text.lower()
+    if "emptyresponse" in lower or "returned no text" in lower or "no text" in lower:
+        return (
+            "Model က အဖြေ လုံးဝ ပြန်မပေးပါ။ ပေးပို့ထားသော အချက်အလက် ကြီးလွန်းခြင်း "
+            "သို့မဟုတ် provider ခေတ္တချို့ယွင်းနေခြင်း ဖြစ်နိုင်ပါသည်။"
+        )
+    if "timeout" in lower or "timed out" in lower:
+        return "အချိန်ကုန်သွားပါသည် (timeout)။ ထပ်ကြိုးစားနိုင်ပါသည်။"
+    if "429" in lower or "rate limit" in lower or "quota" in lower or "resource_exhausted" in lower or "too many requests" in lower:
+        return "Model အသုံးပြုမှု ကန့်သတ်ချက် ပြည့်နေပါသည် (rate limit/quota)။ ခဏနေပြီး ထပ်ကြိုးစားပါ။"
+    if "context" in lower or "too long" in lower or "invalid_argument" in lower or "invalid argument" in lower or "400" in lower:
+        return "ပေးပို့ထားသော အချက်အလက် ကြီးလွန်းသည် သို့မဟုတ် မမှန်ကန်ပါ။"
+    if "json" in lower or "ဖတ်၍ မရ" in text or "ပုံစံ မမှန်" in text:
+        return "Model ပြန်ပေးသော အဖြေကို ဖတ်၍ မရပါ (JSON ပုံစံ မမှန်)။"
+    if "connection" in lower or "network" in lower or "unreachable" in lower or "urlerror" in lower or "name resolution" in lower:
+        return "ကွန်ရက် ချိတ်ဆက်မှု မအောင်မြင်ပါ။"
+    if "401" in lower or "403" in lower or "unauthorized" in lower or "user not found" in lower or "authentication" in lower or "api key" in lower:
+        return "API key သို့မဟုတ် အကောင့် အတည်ပြုမှု မအောင်မြင်ပါ။ .env ထဲက key ကို စစ်ပါ။"
+    if "exa" in lower or "web ရှာဖွေမှု" in text:
+        return "Web ရှာဖွေမှု မအောင်မြင်ပါ။"
+    return "အကြောင်းရင်း မသိရသော အမှား ဖြစ်ပွားပါသည်။ အောက်က အသေးစိတ်ကို ကြည့်ပါ။"
+
+
+def failure_record(step: str, message_my: str, error: Any = "", *, detail: str | None = None,
+                   reason_my: str | None = None) -> dict[str, Any]:
+    raw_detail = str(error or "") if detail is None else detail
+    safe_detail = sanitize_error(raw_detail) if raw_detail else ""
+    reason = reason_my if reason_my is not None else describe_error(safe_detail or raw_detail)
+    return {"step": step, "message_my": message_my, "reason_my": reason,
+            "detail": safe_detail, "at": utc_now()}
 
 
 def utc_now() -> str:
@@ -351,6 +389,141 @@ def _seed_text(seeds: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
+def _keywords(value: Any) -> set[str]:
+    text = str(value or "")
+    words = {word.lower() for word in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]{2,}", text)}
+    words.update(re.findall(r"[\u1000-\u109F]{2,}", text))
+    return {word for word in words if word not in _STOPWORDS}
+
+
+def _relevance_weights(card: dict[str, Any], seeds: list[dict[str, Any]], question: Any) -> dict[str, float]:
+    weights: dict[str, float] = {}
+
+    def add(value: Any, weight: float) -> None:
+        if isinstance(value, str):
+            for token in _keywords(value):
+                weights[token] = max(weights.get(token, 0.0), weight)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, str):
+                    add(item, weight)
+
+    for value in (card or {}).values():
+        add(value, 2.0)
+    for seed in seeds or []:
+        if isinstance(seed, dict):
+            for value in seed.values():
+                add(value, 1.0)
+    add(question, 4.0)
+    return weights
+
+
+def _text_chunks(text: str) -> list[str]:
+    normalized = re.sub(r"[ \t]+", " ", str(text or ""))
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", normalized) if part.strip()]
+    chunks: list[str] = []
+    for paragraph in paragraphs:
+        if len(paragraph) <= 900:
+            chunks.append(_clean(paragraph))
+            continue
+        sentences = [part.strip() for part in re.split(r"(?<=[.!?။])\s+", paragraph) if part.strip()]
+        buffer = ""
+        for sentence in sentences:
+            sentence = _clean(sentence)
+            if not sentence:
+                continue
+            if len(sentence) > 900:
+                if buffer:
+                    chunks.append(buffer)
+                    buffer = ""
+                for start in range(0, len(sentence), 900):
+                    piece = sentence[start:start + 900].strip()
+                    if piece:
+                        chunks.append(piece)
+                continue
+            if len(buffer) + len(sentence) + 1 <= 900:
+                buffer = f"{buffer} {sentence}".strip()
+            else:
+                if buffer:
+                    chunks.append(buffer)
+                buffer = sentence
+        if buffer:
+            chunks.append(buffer)
+    if not chunks and _clean(text):
+        chunks = [_clean(text)]
+    return [chunk for chunk in chunks if chunk]
+
+
+def _chunk_score(chunk: str, weights: dict[str, float]) -> float:
+    tokens = _keywords(chunk)
+    hits = sum(weight for token, weight in weights.items() if token in tokens)
+    return hits / (1.0 + len(chunk) / 1400.0)
+
+
+def _trim_page_text(text: str, weights: dict[str, float], budget: int) -> str:
+    """Keep the opening context plus the most relevant chunks within budget."""
+    if len(text) <= budget:
+        return text
+    chunks = _text_chunks(text)
+    if not chunks:
+        return ""
+    selected: list[int] = []
+    used = 0
+    if len(chunks[0]) <= budget:
+        selected.append(0)
+        used += len(chunks[0])
+    order = sorted(range(1, len(chunks)), key=lambda index: (-_chunk_score(chunks[index], weights), index))
+    for index in order:
+        chunk = chunks[index]
+        cost = len(chunk) + (2 if selected else 0)
+        if used + cost > budget:
+            continue
+        selected.append(index)
+        used += cost
+    if not selected:
+        best = order[0] if order else 0
+        piece = chunks[best][:budget]
+        cut = piece.rfind(" ")
+        if cut > budget // 2:
+            piece = piece[:cut]
+        return piece.strip() or chunks[best][:budget]
+    selected.sort()
+    combined = "\n\n".join(chunks[index] for index in selected)
+    if len(combined) > budget:
+        combined = combined[:budget]
+        cut = combined.rfind(" ")
+        if cut > budget // 2:
+            combined = combined[:cut]
+    return combined.strip()
+
+
+def trim_pages_for_pack(card: dict[str, Any], seeds: list[dict[str, Any]], pages: list[dict[str, Any]], *,
+                        total_chars: int = MAX_PACK_TOTAL_CHARS,
+                        page_chars: int = MAX_PACK_PAGE_CHARS) -> list[dict[str, Any]]:
+    """Cap total page text sent to the pack model and keep relevant parts."""
+    page_list = [page for page in pages if isinstance(page, dict)]
+    if not page_list:
+        return []
+    total_budget = max(int(total_chars), 400)
+    page_cap = max(int(page_chars), 200)
+    per_page = min(page_cap, max(1, total_budget // len(page_list)))
+    trimmed: list[dict[str, Any]] = []
+    for page in page_list:
+        text = str(page.get("text") or "")
+        weights = _relevance_weights(card, seeds, page.get("question"))
+        selected = _trim_page_text(text, weights, per_page)
+        trimmed.append({
+            "title": _clean(page.get("title")),
+            "url": _clean(page.get("url")),
+            "question": _clean(page.get("question")),
+            "text": selected,
+            "chars": len(selected),
+            "full_chars": len(text),
+            "trimmed": len(selected) < len(_clean(text)),
+        })
+    return trimmed
+
+
 class ExaClient:
     """Direct Exa search client. Never sends or logs the API key."""
 
@@ -464,6 +637,8 @@ class ResearchPackService:
         exa_config = config.get("exa") if isinstance(config.get("exa"), dict) else {}
         self.max_page_chars = int(exa_config.get("max_page_chars", MAX_PAGE_CHARS))
         self.max_pages = int(exa_config.get("max_pages", MAX_PAGES))
+        self.pack_total_chars = int(exa_config.get("pack_total_chars", MAX_PACK_TOTAL_CHARS))
+        self.pack_page_chars = int(exa_config.get("pack_page_chars", MAX_PACK_PAGE_CHARS))
         self.exa = exa_client or ExaClient(
             config.get("exa_api_key"),
             timeout_seconds=float(exa_config.get("timeout_seconds", 30)),
@@ -518,17 +693,27 @@ class ResearchPackService:
 
     # ---------- estimate / cost ----------
 
-    def estimate(self) -> dict[str, Any]:
+    def estimate(self, plan: str = "full") -> dict[str, Any]:
+        plan = plan if plan in ("full", "search", "pack", "outline") else "full"
+        if plan == "full":
+            assumptions = (("research", 2000, 500), ("research", 12000, 4000), ("outline", 8000, 4000))
+            search_range = (3, 5)
+        elif plan == "search":
+            assumptions = (("research", 12000, 4000), ("outline", 8000, 4000))
+            search_range = (3, 5)
+        elif plan == "pack":
+            assumptions = (("research", 12000, 4000), ("outline", 8000, 4000))
+            search_range = (0, 0)
+        else:
+            assumptions = (("outline", 8000, 4000),)
+            search_range = (0, 0)
+        base = {"model_calls": len(assumptions), "exa_searches_min": search_range[0],
+                "exa_searches_max": search_range[1], "ceiling_usd": RUN_ESTIMATE_CEILING_USD,
+                "plan": plan}
         if self.config.get("stub_mode", True):
-            return {"estimated_cost_usd": 0.0, "ceiling_usd": RUN_ESTIMATE_CEILING_USD,
-                    "model_calls": 3, "exa_searches_min": 3, "exa_searches_max": 5, "mode": "stub"}
+            return {**base, "estimated_cost_usd": 0.0, "mode": "stub"}
         roles = self.config.get("roles") if isinstance(self.config.get("roles"), dict) else {}
         prices = (self.config.get("openrouter") or {}).get("prices", {}) if isinstance(self.config.get("openrouter"), dict) else {}
-        assumptions = (
-            ("research", 2000, 500),
-            ("research", 30000, 4000),
-            ("outline", 8000, 4000),
-        )
         total = 0.0
         for role, input_tokens, output_tokens in assumptions:
             model = roles.get(role)
@@ -537,9 +722,7 @@ class ResearchPackService:
                 total += input_tokens * float(price.get("prompt", 0)) + output_tokens * float(price.get("completion", 0))
         if total <= 0:
             total = RUN_ESTIMATE_CEILING_USD
-        return {"estimated_cost_usd": round(min(total, RUN_ESTIMATE_CEILING_USD), 6),
-                "ceiling_usd": RUN_ESTIMATE_CEILING_USD, "model_calls": 3,
-                "exa_searches_min": 3, "exa_searches_max": 5, "mode": "live"}
+        return {**base, "estimated_cost_usd": round(min(total, RUN_ESTIMATE_CEILING_USD), 6), "mode": "live"}
 
     def _actual_cost(self, run_id: str) -> float:
         try:
@@ -587,10 +770,15 @@ class ResearchPackService:
             failures = version.setdefault("failures", [])
             message = "အရင် research run ပြတ်တောက်သွားပါသည်။"
             if not any(isinstance(item, dict) and item.get("message_my") == message for item in failures):
-                failures.append({"step": step, "message_my": message, "detail": ""})
+                failures.append(failure_record(step if step in STEPS else "questions", message,
+                                               "Research run interrupted before completion", reason_my=message))
+            version["error_my"] = message
+            version["error_reason_my"] = message
+            version["error_detail"] = ""
             version["actual_cost_usd"] = self._actual_cost(str(version.get("run_id") or ""))
+            version["total_cost_usd"] = round(float(version.get("prior_cost_usd") or 0) + version["actual_cost_usd"], 10)
         document["progress"] = {
-            **progress, "running": False, "state": "stale", "error_my": "",
+            **progress, "running": False, "state": "stale", "error_my": "", "error_reason_my": "", "error_detail": "",
             "message_my": "အရင် research run ပြတ်တောက်သွားပါသည်။ ပြန်စနိုင်ပါပြီ။",
             "updated_at": utc_now(),
         }
@@ -627,18 +815,22 @@ class ResearchPackService:
                 "questions": [], "pages": [], "seed_facts": self._seed_payload(self._seed_records(card)),
                 "pack": None, "outline": None, "outline_warnings": [], "failures": [], "warnings": [],
                 "seed_only": False, "estimated_cost_usd": self.estimate()["estimated_cost_usd"],
-                "actual_cost_usd": 0.0, "model_calls": [],
+                "actual_cost_usd": 0.0, "prior_cost_usd": 0.0, "total_cost_usd": 0.0, "model_calls": [],
+                "error_my": "", "error_reason_my": "", "error_detail": "",
             }
             document["idea_id"] = idea_id
             document["champion"] = card
             document["estimate"] = self.estimate()
             document["current_version_id"] = version["id"]
             document["error_my"] = ""
+            document["error_reason_my"] = ""
+            document["error_detail"] = ""
             document["updated_at"] = utc_now()
             document["progress"] = {
                 "state": "running", "running": True, "step": "questions",
                 "step_label_my": STEP_LABELS_MY["questions"], "version_id": version["id"],
                 "message_my": "Research စတင်နေသည်…", "error_my": "",
+                "error_reason_my": "", "error_detail": "",
                 "questions_count": 0, "search_total": 0, "search_index": 0, "pages_kept": 0,
                 "updated_at": utc_now(),
             }
@@ -651,50 +843,190 @@ class ResearchPackService:
         self.execute(idea_id, version_id)
         return self.view()
 
+    @staticmethod
+    def resume_plan(version: dict[str, Any] | None) -> str | None:
+        """Return the step a failed/partial version can resume from, if any."""
+        if not isinstance(version, dict) or version.get("status") == "complete":
+            return None
+        if version.get("outline"):
+            return None
+        if isinstance(version.get("pack"), dict):
+            return "outline"
+        questions = version.get("questions") or []
+        if not questions:
+            return None
+        failed_step = version.get("failed_step")
+        if failed_step == "questions":
+            return None
+        if failed_step == "search":
+            return "search"
+        return "pack"
+
+    def _select_resume_version(self, document: dict[str, Any], version_id: str | None) -> dict[str, Any]:
+        versions = [item for item in document.get("versions", []) if isinstance(item, dict)]
+        if not versions:
+            raise ResearchPackError("ဆက်လုပ်နိုင်သော version မရှိပါ။")
+        if version_id:
+            source = next((item for item in versions if item.get("id") == version_id), None)
+            if source is None:
+                raise ResearchPackError("ဆက်လုပ်မည့် version ကို မတွေ့ပါ။")
+            return source
+        current_id = document.get("current_version_id")
+        source = next((item for item in versions if item.get("id") == current_id), None)
+        return source or versions[-1]
+
+    def begin_resume(self, version_id: str | None = None) -> tuple[str, str]:
+        card = self.chosen_card()
+        if not card:
+            raise ResearchPackError(NO_CHAMPION_MY)
+        idea_id = self.idea_id(card)
+        with self._lock(idea_id):
+            document = self.store.load(idea_id)
+            if (document.get("progress") or {}).get("running"):
+                if self._is_running(document):
+                    raise ResearchPackError("Research လုပ်ဆောင်နေဆဲဖြစ်ပါသည်။ ပြီးအောင်စောင့်ပါ။")
+                self.recover_stale(idea_id, document)
+                document = self.store.load(idea_id)
+            source = self._select_resume_version(document, version_id)
+            plan = self.resume_plan(source)
+            if not plan:
+                raise ResearchPackError("ဆက်လုပ်နိုင်သော မပြီးဆုံးသေးသည့် version မရှိပါ။")
+            if plan == "search" and not self.config.get("stub_mode", True) and not self.config.get("exa_api_key"):
+                raise ResearchPackError(MISSING_EXA_MY)
+            reused_questions = [str(item) for item in source.get("questions") or [] if str(item)]
+            reused_pages = [dict(page) for page in source.get("pages") or [] if isinstance(page, dict)]
+            reused_pack = source.get("pack") if plan == "outline" else None
+            reused_seed_only = bool(source.get("seed_only")) if plan in ("pack", "outline") else False
+            prior_cost = float(source.get("total_cost_usd", source.get("actual_cost_usd", 0)) or 0)
+            estimate = self.estimate(plan)
+            versions = document.setdefault("versions", [])
+            version = {
+                "id": f"v{len(versions) + 1}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')}",
+                "run_id": f"research:{idea_id}:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')}",
+                "created_at": utc_now(), "finished_at": None, "status": "running", "failed_step": None,
+                "mode": "stub" if self.config.get("stub_mode", True) else "live",
+                "resumed_from": source.get("id"), "resume_from": plan,
+                "questions": reused_questions,
+                "pages": reused_pages if plan in ("pack", "outline") else [],
+                "seed_facts": self._seed_payload(self._seed_records(card)),
+                "pack": reused_pack, "outline": None, "outline_warnings": [],
+                "failures": [], "warnings": list(source.get("warnings") or []) if reused_pack else [],
+                "seed_only": reused_seed_only,
+                "estimated_cost_usd": estimate["estimated_cost_usd"],
+                "actual_cost_usd": 0.0, "prior_cost_usd": round(prior_cost, 10),
+                "total_cost_usd": round(prior_cost, 10), "model_calls": [],
+                "error_my": "", "error_reason_my": "", "error_detail": "",
+            }
+            total_questions = len(reused_questions)
+            if plan == "search":
+                progress_state = {"step": "search", "step_label_my": STEP_LABELS_MY["search"],
+                                  "message_my": "Web ပြန်ရှာနေသည်…", "questions_count": total_questions,
+                                  "search_total": total_questions, "search_index": 0, "pages_kept": 0}
+            elif plan == "pack":
+                progress_state = {"step": "pack", "step_label_my": STEP_LABELS_MY["pack"],
+                                  "message_my": "Research pack ပြန်ဆောက်နေသည်…", "questions_count": total_questions,
+                                  "search_total": total_questions, "search_index": total_questions,
+                                  "pages_kept": len(reused_pages)}
+            else:
+                progress_state = {"step": "outline", "step_label_my": STEP_LABELS_MY["outline"],
+                                  "message_my": "Outline ပြန်ဆွဲနေသည်…", "questions_count": total_questions,
+                                  "search_total": total_questions, "search_index": total_questions,
+                                  "pages_kept": len(reused_pages)}
+            document["idea_id"] = idea_id
+            document["champion"] = card
+            document["estimate"] = self.estimate()
+            document["current_version_id"] = version["id"]
+            document["error_my"] = ""
+            document["error_reason_my"] = ""
+            document["error_detail"] = ""
+            document["updated_at"] = utc_now()
+            document["progress"] = {
+                "state": "running", "running": True, "version_id": version["id"],
+                "error_my": "", "error_reason_my": "", "error_detail": "", "updated_at": utc_now(),
+                **progress_state,
+            }
+            versions.append(version)
+            self.store.save(document)
+        return idea_id, version["id"]
+
+    def resume(self, version_id: str | None = None) -> dict[str, Any]:
+        idea_id, new_version_id = self.begin_resume(version_id)
+        self.execute(idea_id, new_version_id)
+        return self.view()
+
     def execute(self, idea_id: str, version_id: str) -> None:
         document = self.store.load(idea_id)
         version = self._find_version(document, version_id)
         card = document.get("champion") or self.chosen_card() or {}
         seeds = self._seed_records(card)
+        resume_from = str(version.get("resume_from") or "full")
         try:
             if self.config.get("stub_mode", True):
-                self._stub_steps(document, version, card, seeds)
+                self._stub_steps(document, version, card, seeds, resume_from)
             else:
-                self._live_steps(document, version, card, seeds)
+                self._live_steps(document, version, card, seeds, resume_from)
             version["status"] = "complete"
             version["finished_at"] = utc_now()
+            version["error_my"] = ""
+            version["error_reason_my"] = ""
+            version["error_detail"] = ""
+            document["error_my"] = ""
+            document["error_reason_my"] = ""
+            document["error_detail"] = ""
             document["progress"] = {
                 **document.get("progress", {}), "state": "complete", "running": False,
                 "step": "done", "step_label_my": STEP_LABELS_MY["done"], "error_my": "",
+                "error_reason_my": "", "error_detail": "",
                 "message_my": "ပြီးပါပြီ။ Research pack နှင့် outline ကို ဖတ်နိုင်ပါပြီ။",
                 "pages_kept": len(version.get("pages", [])), "updated_at": utc_now(),
             }
         except StepError as exc:
+            record = failure_record(exc.step, exc.message_my, detail=exc.detail, reason_my=exc.reason_my)
             version["failed_step"] = exc.step
-            version.setdefault("failures", []).append({"step": exc.step, "message_my": exc.message_my, "detail": exc.detail})
+            version["error_my"] = exc.message_my
+            version["error_reason_my"] = record["reason_my"]
+            version["error_detail"] = record["detail"]
+            version.setdefault("failures", []).append(record)
             version["status"] = "partial" if self._has_content(version) else "failed"
             version["finished_at"] = utc_now()
+            document["error_my"] = exc.message_my
+            document["error_reason_my"] = record["reason_my"]
+            document["error_detail"] = record["detail"]
             document["progress"] = {
                 **document.get("progress", {}), "state": version["status"], "running": False,
                 "step": exc.step, "step_label_my": STEP_LABELS_MY.get(exc.step, exc.step),
                 "message_my": exc.message_my, "error_my": exc.message_my,
+                "error_reason_my": record["reason_my"], "error_detail": record["detail"],
                 "pages_kept": len(version.get("pages", [])), "updated_at": utc_now(),
             }
         except Exception as exc:
+            step = str((document.get("progress") or {}).get("step") or "questions")
+            if step not in STEPS:
+                step = "questions"
             message = "Research လုပ်ဆောင်မှု မအောင်မြင်ပါ။ ထပ်ကြိုးစားပါ။"
-            version["failed_step"] = str((document.get("progress") or {}).get("step") or "questions")
-            version.setdefault("failures", []).append({"step": version["failed_step"], "message_my": message,
-                                                       "detail": sanitize_error(str(exc))})
+            record = failure_record(step, message, detail=str(exc))
+            version["failed_step"] = step
+            version["error_my"] = message
+            version["error_reason_my"] = record["reason_my"]
+            version["error_detail"] = record["detail"]
+            version.setdefault("failures", []).append(record)
             version["status"] = "partial" if self._has_content(version) else "failed"
             version["finished_at"] = utc_now()
+            document["error_my"] = message
+            document["error_reason_my"] = record["reason_my"]
+            document["error_detail"] = record["detail"]
             document["progress"] = {
                 **document.get("progress", {}), "state": version["status"], "running": False,
-                "step": version["failed_step"], "step_label_my": STEP_LABELS_MY.get(version["failed_step"], version["failed_step"]),
+                "step": step, "step_label_my": STEP_LABELS_MY.get(step, step),
                 "message_my": message, "error_my": message,
+                "error_reason_my": record["reason_my"], "error_detail": record["detail"],
                 "pages_kept": len(version.get("pages", [])), "updated_at": utc_now(),
             }
         finally:
             version["actual_cost_usd"] = self._actual_cost(str(version.get("run_id") or ""))
+            prior = round(float(version.get("prior_cost_usd") or 0), 10)
+            version["prior_cost_usd"] = prior
+            version["total_cost_usd"] = round(prior + version["actual_cost_usd"], 10)
             document["updated_at"] = utc_now()
             document["current_version_id"] = version_id
             self.store.save(document)
@@ -721,64 +1053,86 @@ class ResearchPackService:
     # ---------- live steps ----------
 
     def _live_steps(self, document: dict[str, Any], version: dict[str, Any], card: dict[str, Any],
-                    seeds: list[dict[str, Any]]) -> None:
+                    seeds: list[dict[str, Any]], resume_from: str = "full") -> None:
         llm = self._llm()
         run_id = str(version["run_id"])
 
-        self._save_progress(document, version, step="questions", step_label_my=STEP_LABELS_MY["questions"],
-                            message_my="မေးခွန်းများ ထုတ်နေသည်…", questions_count=0)
-        try:
-            result = llm.generate(run_id, "research_questions", self._questions_prompt(card, seeds),
-                                  json_mode=True, job_type="research", retry_empty=False,
-                                  timeout_seconds=180, max_output_tokens=2000)
-            questions = self._ensure_question_count(parse_questions(result.text), card)
-        except Exception as exc:
-            raise StepError("questions", "မေးခွန်းများ ထုတ်၍ မရပါ။", sanitize_error(str(exc))) from exc
-        version["questions"] = questions
-        version["model_calls"].append(self._call_record("research", result))
-        self._save_progress(document, version, step="search", step_label_my=STEP_LABELS_MY["search"],
-                            message_my="Web ရှာနေသည်…", questions_count=len(questions),
-                            search_total=len(questions), search_index=0, pages_kept=0)
-
-        collected: list[list[dict[str, Any]]] = []
-        failures: list[dict[str, str]] = []
-        for index, question in enumerate(questions, start=1):
+        if resume_from == "full":
+            self._save_progress(document, version, step="questions", step_label_my=STEP_LABELS_MY["questions"],
+                                message_my="မေးခွန်းများ ထုတ်နေသည်…", questions_count=0)
             try:
-                results = self.exa.search(question)
-            except ResearchPackError as exc:
-                failures.append({"step": "search", "message_my": str(exc), "detail": ""})
-                results = []
+                result = llm.generate(run_id, "research_questions", self._questions_prompt(card, seeds),
+                                      json_mode=True, job_type="research", retry_empty=False,
+                                      timeout_seconds=180, max_output_tokens=2000)
+                questions = self._ensure_question_count(parse_questions(result.text), card)
             except Exception as exc:
-                failures.append({"step": "search", "message_my": "Web ရှာဖွေမှု မအောင်မြင်ပါ။",
-                                 "detail": sanitize_error(str(exc))})
-                results = []
-            collected.append(results if isinstance(results, list) else [])
+                raise StepError("questions", "မေးခွန်းများ ထုတ်၍ မရပါ။", sanitize_error(str(exc))) from exc
+            version["questions"] = questions
+            version["model_calls"].append(self._call_record("research", result))
+        else:
+            questions = [str(item) for item in version.get("questions") or [] if str(item)]
+            if not questions:
+                raise StepError("questions", "မေးခွန်းများ မရှိသဖြင့် ဆက်လုပ်၍ မရပါ။",
+                                "No reusable questions saved for resume.")
+            version["questions"] = questions
+
+        if resume_from in ("full", "search"):
             self._save_progress(document, version, step="search", step_label_my=STEP_LABELS_MY["search"],
                                 message_my="Web ရှာနေသည်…", questions_count=len(questions),
-                                search_total=len(questions), search_index=index, pages_kept=0)
+                                search_total=len(questions), search_index=0, pages_kept=0)
 
-        pages = self._keep_best_pages(collected)
-        version["pages"] = pages
-        version["seed_only"] = not pages
-        version["failures"].extend(failures)
-        self._save_progress(document, version, step="pack", step_label_my=STEP_LABELS_MY["pack"],
-                            message_my="Research pack ဆောက်နေသည်…", questions_count=len(questions),
-                            search_total=len(questions), search_index=len(questions), pages_kept=len(pages))
+            collected: list[list[dict[str, Any]]] = []
+            failures: list[dict[str, str]] = []
+            for index, question in enumerate(questions, start=1):
+                try:
+                    results = self.exa.search(question)
+                except ResearchPackError as exc:
+                    failures.append(failure_record("search", str(exc), detail="", reason_my=describe_error(str(exc))))
+                    results = []
+                except Exception as exc:
+                    failures.append(failure_record("search", "Web ရှာဖွေမှု မအောင်မြင်ပါ။", detail=str(exc)))
+                    results = []
+                collected.append(results if isinstance(results, list) else [])
+                self._save_progress(document, version, step="search", step_label_my=STEP_LABELS_MY["search"],
+                                    message_my="Web ရှာနေသည်…", questions_count=len(questions),
+                                    search_total=len(questions), search_index=index, pages_kept=0)
 
-        try:
-            result = llm.generate(run_id, "research_pack", self._pack_prompt(card, seeds, pages),
-                                  json_mode=True, job_type="research", retry_empty=False,
-                                  timeout_seconds=180, max_output_tokens=5000)
-            pack = parse_pack(result.text)
-        except Exception as exc:
-            raise StepError("pack", "Research pack ဆောက်၍ မရပါ။", sanitize_error(str(exc))) from exc
-        pack, moved = apply_evidence_guard(pack, seeds, pages)
-        version["pack"] = pack
-        version["warnings"].extend(moved)
-        version["model_calls"].append(self._call_record("research", result))
+            pages = self._keep_best_pages(collected)
+            version["pages"] = pages
+            version["seed_only"] = not pages
+            version["failures"].extend(failures)
+        else:
+            pages = [dict(page) for page in version.get("pages") or [] if isinstance(page, dict)]
+            version["pages"] = pages
+            if "seed_only" not in version:
+                version["seed_only"] = not pages
+
+        if resume_from in ("full", "search", "pack"):
+            self._save_progress(document, version, step="pack", step_label_my=STEP_LABELS_MY["pack"],
+                                message_my="Research pack ဆောက်နေသည်…", questions_count=len(questions),
+                                search_total=len(questions), search_index=len(questions), pages_kept=len(pages))
+            prompt_pages = trim_pages_for_pack(card, seeds, pages, total_chars=self.pack_total_chars,
+                                               page_chars=self.pack_page_chars)
+            try:
+                result = llm.generate(run_id, "research_pack", self._pack_prompt(card, seeds, prompt_pages),
+                                      json_mode=True, job_type="research", retry_empty=False,
+                                      timeout_seconds=180, max_output_tokens=5000)
+                pack = parse_pack(result.text)
+            except Exception as exc:
+                raise StepError("pack", "Research pack ဆောက်၍ မရပါ။", sanitize_error(str(exc))) from exc
+            pack, moved = apply_evidence_guard(pack, seeds, pages)
+            version["pack"] = pack
+            version["warnings"].extend(moved)
+            version["model_calls"].append(self._call_record("research", result))
+        else:
+            pack = version.get("pack")
+            if not isinstance(pack, dict):
+                raise StepError("pack", "Research pack မရှိသဖြင့် outline ဆွဲ၍ မရပါ။",
+                                "Missing reused research pack for outline resume.")
+
         self._save_progress(document, version, step="outline", step_label_my=STEP_LABELS_MY["outline"],
-                            message_my="Outline ဆွဲနေသည်…", pages_kept=len(pages))
-
+                            message_my="Outline ဆွဲနေသည်…", questions_count=len(questions),
+                            search_total=len(questions), search_index=len(questions), pages_kept=len(pages))
         try:
             result = llm.generate(run_id, "research_outline", self._outline_prompt(pack),
                                   json_mode=True, job_type="outline", retry_empty=False,
@@ -855,7 +1209,9 @@ class ResearchPackService:
     @staticmethod
     def _pack_prompt(card: dict[str, Any], seeds: list[dict[str, Any]], pages: list[dict[str, Any]]) -> str:
         page_block = [
-            {"title": page.get("title"), "url": page.get("url"), "question": page.get("question"), "text": page.get("text")}
+            {"title": page.get("title"), "url": page.get("url"), "question": page.get("question"),
+             "text": page.get("text"), "trimmed": bool(page.get("trimmed")),
+             "full_chars": page.get("full_chars", len(str(page.get("text") or "")))}
             for page in pages
         ]
         seed_only = not pages
@@ -868,7 +1224,8 @@ class ResearchPackService:
             "You build a research pack for a Burmese YouTube explainer. Use ONLY facts present in the seed records "
             "or the kept pages below. Never invent numbers, dates, names, events, studies, or quotes. "
             "If a claim on the champion card has no support in the sources, list it under uncertainties; never repeat "
-            "it as evidence fact. " + rule +
+            "it as evidence fact. Page texts may be trimmed to the most relevant parts; use only facts visible in the "
+            "text supplied. " + rule +
             "Write all human-readable fields in Burmese (Myanmar Unicode); keep proper names, technical terms and URLs "
             "in English where needed. Do not transliterate Burmese. Return JSON only, no markdown, with exactly this shape:\n"
             "{\"main_question\":\"...\",\"assumed_answer\":\"...\",\"mechanism\":\"...\","
@@ -904,41 +1261,69 @@ class ResearchPackService:
     # ---------- stub steps ----------
 
     def _stub_steps(self, document: dict[str, Any], version: dict[str, Any], card: dict[str, Any],
-                    seeds: list[dict[str, Any]]) -> None:
+                    seeds: list[dict[str, Any]], resume_from: str = "full") -> None:
         title = _clean(card.get("title_my")) or "Champion အကြံ"
         mechanism = _clean(card.get("mechanism")) or "အကြောင်းရင်းနှင့် အခြေအနေ ဆက်စပ်မှု"
-        questions = [
-            f"What evidence verifies the mechanism behind {title}?",
-            f"What peer-reviewed data supports the concrete example in {title}?",
-            "Which measured numbers in this claim conflict across reputable sources?",
-        ]
-        version["questions"] = questions
-        pages = self.exa.search(questions[0]) if not self.config.get("stub_mode", True) else [
-            {"title": "Offline stub source", "url": "https://example.org/research/stub",
-             "text": "Offline stub page used only for the local stub run.", "question": questions[0],
-             "chars": 55},
-        ]
-        version["pages"] = pages
-        version["seed_only"] = not pages
-        pack = {
-            "main_question": f"{title} မှာ တကယ်ဘာကြောင့် ဖြစ်တာလဲ?",
-            "assumed_answer": _clean(card.get("assumed_answer")) or "လူအများ ထင်ထားသည့် အလွယ်အဖြေ။",
-            "mechanism": mechanism,
-            "evidence": [
-                {"fact": "Offline stub fact from the seed record.", "why_it_matters": "Mechanism ကို ရှင်းပြရန်။", "source": "seed"},
-                {"fact": "Offline stub page detail.", "why_it_matters": "ဥပမာကို ထောက်ပံ့ရန်။", "source": "https://example.org/research/stub"},
-            ],
-            "layers": [
-                {"question": "ပထမအလွှာ: ဘာကြောင့် ဒီလိုဖြစ်တာလဲ?", "evidence": ["Offline stub fact from the seed record."]},
-                {"question": "ဒုတိယအလွှာ: ဘယ်အခြေအနေမှာ ပြောင်းလဲသွားလဲ?", "evidence": ["Offline stub page detail."]},
-                {"question": "တတိယအလွှာ: နံပါတ်တွေ ဘာပြနေလဲ?", "evidence": ["Offline stub page detail."]},
-                {"question": "စတုတ္ထအလွှာ: ဒါက ဘဝမှာ ဘယ်လိုသက်ရောက်လဲ?", "evidence": ["Offline stub fact from the seed record."]},
-            ],
-            "myanmar_connection": "none found",
-            "uncertainties": ["Offline stub mode ဖြစ်သောကြောင့် ရင်းမြစ်အစစ် မစစ်ဆေးရသေးပါ။"],
-            "forbidden": ["မူရင်း ဗီဒီယို၏ အစီအစဉ်နှင့် ဥပမာအစဉ်ကို မကူးယူရ။"],
-        }
-        version["pack"] = pack
+        if resume_from == "full":
+            questions = [
+                f"What evidence verifies the mechanism behind {title}?",
+                f"What peer-reviewed data supports the concrete example in {title}?",
+                "Which measured numbers in this claim conflict across reputable sources?",
+            ]
+            version["questions"] = questions
+            pages = self.exa.search(questions[0]) if not self.config.get("stub_mode", True) else [
+                {"title": "Offline stub source", "url": "https://example.org/research/stub",
+                 "text": "Offline stub page used only for the local stub run.", "question": questions[0],
+                 "chars": 55},
+            ]
+            version["pages"] = pages
+            version["seed_only"] = not pages
+        else:
+            questions = [str(item) for item in version.get("questions") or [] if str(item)]
+            if not questions:
+                raise StepError("questions", "မေးခွန်းများ မရှိသဖြင့် ဆက်လုပ်၍ မရပါ။",
+                                "No reusable questions saved for resume.")
+            version["questions"] = questions
+            if resume_from == "search":
+                pages = self.exa.search(questions[0]) if not self.config.get("stub_mode", True) else [
+                    {"title": "Offline stub source", "url": "https://example.org/research/stub",
+                     "text": "Offline stub page used only for the local stub run.", "question": questions[0],
+                     "chars": 55},
+                ]
+                version["pages"] = pages
+                version["seed_only"] = not pages
+            else:
+                pages = [dict(page) for page in version.get("pages") or [] if isinstance(page, dict)]
+                version["pages"] = pages
+                version["seed_only"] = not pages
+        if resume_from in ("full", "search", "pack"):
+            self._save_progress(document, version, step="pack", step_label_my=STEP_LABELS_MY["pack"],
+                                message_my="Research pack ဆောက်နေသည်…", questions_count=len(questions),
+                                search_total=len(questions), search_index=len(questions), pages_kept=len(pages))
+            pack = {
+                "main_question": f"{title} မှာ တကယ်ဘာကြောင့် ဖြစ်တာလဲ?",
+                "assumed_answer": _clean(card.get("assumed_answer")) or "လူအများ ထင်ထားသည့် အလွယ်အဖြေ။",
+                "mechanism": mechanism,
+                "evidence": [
+                    {"fact": "Offline stub fact from the seed record.", "why_it_matters": "Mechanism ကို ရှင်းပြရန်။", "source": "seed"},
+                    {"fact": "Offline stub page detail.", "why_it_matters": "ဥပမာကို ထောက်ပံ့ရန်။", "source": "https://example.org/research/stub"},
+                ],
+                "layers": [
+                    {"question": "ပထမအလွှာ: ဘာကြောင့် ဒီလိုဖြစ်တာလဲ?", "evidence": ["Offline stub fact from the seed record."]},
+                    {"question": "ဒုတိယအလွှာ: ဘယ်အခြေအနေမှာ ပြောင်းလဲသွားလဲ?", "evidence": ["Offline stub page detail."]},
+                    {"question": "တတိယအလွှာ: နံပါတ်တွေ ဘာပြနေလဲ?", "evidence": ["Offline stub page detail."]},
+                    {"question": "စတုတ္ထအလွှာ: ဒါက ဘဝမှာ ဘယ်လိုသက်ရောက်လဲ?", "evidence": ["Offline stub fact from the seed record."]},
+                ],
+                "myanmar_connection": "none found",
+                "uncertainties": ["Offline stub mode ဖြစ်သောကြောင့် ရင်းမြစ်အစစ် မစစ်ဆေးရသေးပါ။"],
+                "forbidden": ["မူရင်း ဗီဒီယို၏ အစီအစဉ်နှင့် ဥပမာအစဉ်ကို မကူးယူရ။"],
+            }
+            version["pack"] = pack
+        else:
+            pack = version.get("pack")
+            if not isinstance(pack, dict):
+                raise StepError("pack", "Research pack မရှိသဖြင့် outline ဆွဲ၍ မရပါ။",
+                                "Missing reused research pack for outline resume.")
         self._save_progress(document, version, step="outline", step_label_my=STEP_LABELS_MY["outline"],
                             message_my="Outline ဆွဲနေသည်…", questions_count=len(questions),
                             search_total=len(questions), search_index=len(questions), pages_kept=len(pages))
@@ -961,9 +1346,12 @@ class ResearchPackService:
     def view(self, version_id: str | None = None) -> dict[str, Any]:
         card = self.chosen_card()
         if not card:
-            return {"idea_id": None, "chosen": None, "can_run": False, "estimate": self.estimate(),
-                    "progress": {"state": "idle", "running": False, "step": "", "message_my": NO_CHAMPION_MY, "error_my": ""},
-                    "current_version": None, "versions": [], "seed_only": False, "web_search_failed": False}
+            return {"idea_id": None, "chosen": None, "can_run": False, "can_resume": False,
+                    "resume_step": None, "estimate": self.estimate(),
+                    "progress": {"state": "idle", "running": False, "step": "", "message_my": NO_CHAMPION_MY,
+                                 "error_my": "", "error_reason_my": "", "error_detail": ""},
+                    "current_version": None, "versions": [], "seed_only": False, "web_search_failed": False,
+                    "error_my": "", "error_reason_my": "", "error_detail": ""}
         idea_id = self.idea_id(card)
         self.recover_stale(idea_id)
         document = self.store.load(idea_id)
@@ -978,6 +1366,9 @@ class ResearchPackService:
         progress = document.get("progress") if isinstance(document.get("progress"), dict) else {
             "state": "idle", "running": False, "step": "", "message_my": IDLE_MESSAGE_MY, "error_my": ""
         }
+        plan = self.resume_plan(current)
+        active_running = bool(progress.get("running")) and current is not None and \
+            progress.get("version_id") == current.get("id")
         return {
             "idea_id": idea_id, "chosen": card, "can_run": True,
             "estimate": document.get("estimate") or self.estimate(),
@@ -986,10 +1377,14 @@ class ResearchPackService:
             "versions": [self._summary(version) for version in reversed(versions)],
             "seed_only": bool(current and current.get("seed_only")),
             "web_search_failed": bool(current and current.get("seed_only")),
+            "can_resume": bool(plan) and not active_running,
+            "resume_step": plan,
+            "error_my": str((current or {}).get("error_my") or ""),
+            "error_reason_my": str((current or {}).get("error_reason_my") or ""),
+            "error_detail": str((current or {}).get("error_detail") or ""),
         }
 
-    @staticmethod
-    def _summary(version: dict[str, Any]) -> dict[str, Any]:
+    def _summary(self, version: dict[str, Any]) -> dict[str, Any]:
         return {
             "id": version.get("id"), "created_at": version.get("created_at"), "finished_at": version.get("finished_at"),
             "status": version.get("status"), "failed_step": version.get("failed_step"),
@@ -997,4 +1392,6 @@ class ResearchPackService:
             "actual_cost_usd": version.get("actual_cost_usd", 0.0),
             "questions": len(version.get("questions") or []), "pages": len(version.get("pages") or []),
             "has_pack": bool(version.get("pack")), "has_outline": bool(version.get("outline")),
+            "resumed_from": version.get("resumed_from"), "resume_step": self.resume_plan(version),
+            "error_reason_my": version.get("error_reason_my", ""),
         }

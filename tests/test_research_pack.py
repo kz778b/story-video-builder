@@ -5,12 +5,16 @@ from pathlib import Path
 import pytest
 
 from app.research_pack import (
+    MAX_PACK_PAGE_CHARS,
+    MAX_PACK_TOTAL_CHARS,
     ResearchPackError,
     ResearchPackService,
     apply_evidence_guard,
+    describe_error,
     parse_outline,
     parse_pack,
     parse_questions,
+    trim_pages_for_pack,
 )
 
 CARD = {
@@ -79,15 +83,19 @@ class FakeProvider:
 
     def generate(self, prompt, **kwargs):
         self.calls.append({"prompt": prompt, **kwargs})
-        text = self.responses.pop(0)
+        entry = self.responses.pop(0)
+        if isinstance(entry, BaseException):
+            raise entry
+        text = entry
+        cost = self.costs.pop(0) if self.costs else 0.001
         return {"text": text, "input_tokens": 10, "output_tokens": 5,
-                "cost_usd": self.costs.pop(0), "finish_reason": "STOP"}
+                "cost_usd": cost, "finish_reason": "STOP"}
 
     def generate_vision(self, prompt, images, **kwargs):
         raise AssertionError("vision is not used")
 
 
-def config(tmp_path, *, stub=False, prices=None, exa_key="test-exa-key"):
+def config(tmp_path, *, stub=False, prices=None, exa_key="test-exa-key", exa=None):
     value = {
         "stub_mode": stub,
         "provider": "fake",
@@ -103,6 +111,8 @@ def config(tmp_path, *, stub=False, prices=None, exa_key="test-exa-key"):
     }
     if exa_key is not None:
         value["exa_api_key"] = exa_key
+    if exa is not None:
+        value["exa"] = exa
     return value
 
 
@@ -148,9 +158,10 @@ def outline_response():
     }, ensure_ascii=False)
 
 
-def build_service(tmp_path, *, stub=False, provider=None, exa=None, exa_key="test-exa-key", prices=None):
+def build_service(tmp_path, *, stub=False, provider=None, exa=None, exa_key="test-exa-key", prices=None,
+                  exa_config=None):
     return ResearchPackService(
-        tmp_path / "ideas", config(tmp_path, stub=stub, prices=prices, exa_key=exa_key),
+        tmp_path / "ideas", config(tmp_path, stub=stub, prices=prices, exa_key=exa_key, exa=exa_config),
         champion_service=FakeChampionService(CARD), seed_bank=FakeSeedBank(SEEDS),
         provider=provider, exa_client=exa,
     )
@@ -424,6 +435,10 @@ def test_stale_running_state_recovers_and_keeps_partial_work(tmp_path):
     assert version["status"] == "partial"
     assert version["failed_step"] == "pack"
     assert version["questions"] == ["q1"]
+    assert version["failures"][-1]["step"] == "pack"
+    assert version["failures"][-1]["reason_my"]
+    assert view["can_resume"] is True
+    assert view["resume_step"] == "pack"
 
 
 def test_no_champion_returns_plain_message_and_no_run(tmp_path):
@@ -432,6 +447,292 @@ def test_no_champion_returns_plain_message_and_no_run(tmp_path):
     view = service.view()
     assert view["chosen"] is None
     assert view["can_run"] is False
+    assert view["can_resume"] is False
     assert "Champion မရွေးရသေးပါ" in view["progress"]["message_my"]
     with pytest.raises(ResearchPackError):
         service.begin()
+    with pytest.raises(ResearchPackError):
+        service.begin_resume()
+
+
+# ---------- failure detail, pack trimming, resume ----------
+
+@pytest.mark.parametrize(("detail", "expected"), [
+    ("LLM provider failed after 1 attempts: EmptyResponse: Provider returned no text", "အဖြေ"),
+    ("request timed out after 180s", "အချိန်"),
+    ("HTTP 429 rate limit exceeded", "ကန့်သတ်ချက်"),
+    ("context length too long", "ကြီးလွန်း"),
+    ("JSON ဖတ်၍ မရပါ", "JSON"),
+    ("connection reset by peer", "ကွန်ရက်"),
+    ("401 unauthorized api key", "API key"),
+])
+def test_describe_error_maps_common_failures_to_plain_burmese(detail, expected):
+    assert expected in describe_error(detail)
+
+
+def test_pack_empty_response_surfaces_reason_and_detail_in_version_and_progress(tmp_path):
+    provider = FakeProvider([
+        json.dumps({"questions": QUESTIONS}),
+        RuntimeError("EmptyResponse: Provider returned no text"),
+    ])
+    service = build_service(tmp_path, provider=provider, exa=FakeExa(pages()))
+    view = service.run()
+    version = view["current_version"]
+
+    assert len(provider.calls) == 2
+    assert version["status"] == "partial"
+    assert version["failed_step"] == "pack"
+    assert version["questions"] == QUESTIONS
+    assert len(version["pages"]) == 3
+    assert "EmptyResponse" in version["error_detail"]
+    assert "EmptyResponse" in version["failures"][-1]["detail"]
+    failure = next(item for item in version["failures"] if item["step"] == "pack")
+    assert "EmptyResponse" in failure["detail"]
+    assert failure["reason_my"] == version["error_reason_my"]
+    assert "အဖြေ" in failure["reason_my"]
+    assert version["error_my"] == "Research pack ဆောက်၍ မရပါ။"
+    assert view["progress"]["error_my"] == version["error_my"]
+    assert view["progress"]["error_reason_my"] == version["error_reason_my"]
+    assert view["progress"]["error_detail"] == version["error_detail"]
+    assert view["error_detail"] == version["error_detail"]
+    assert view["can_resume"] is True
+    assert view["resume_step"] == "pack"
+
+    document = service.store.load(service.idea_id(CARD))
+    assert "EmptyResponse" in document["error_detail"]
+    assert document["error_reason_my"]
+    assert "test-exa-key" not in json.dumps(document, ensure_ascii=False)
+
+
+def test_trim_pages_for_pack_caps_text_and_keeps_relevant_parts():
+    card = {**CARD, "mechanism": "Nesprin-2 mechanical stress suppresses cancer growth"}
+    filler = "\n\n".join(f"Filler block {i} " + ("neutral filler text " * 25) for i in range(20))
+    relevant = "Nesprin-2 mechanical stress suppresses cancer growth in cardiac tissue."
+    page_text = filler + "\n\n" + relevant
+    pages_in = [
+        {"title": f"T{i}", "url": f"https://example.org/{i}",
+         "question": "Nesprin-2 cancer growth study", "text": page_text}
+        for i in range(2)
+    ]
+    trimmed = trim_pages_for_pack(card, SEEDS, pages_in, total_chars=1200, page_chars=900)
+
+    assert len(trimmed) == 2
+    assert all(page["trimmed"] for page in trimmed)
+    assert all(page["full_chars"] == len(page_text) for page in trimmed)
+    assert all(len(page["text"]) <= 600 for page in trimmed)
+    assert sum(len(page["text"]) for page in trimmed) <= 1200
+    assert all("Nesprin-2 mechanical stress suppresses cancer growth" in page["text"] for page in trimmed)
+    assert all(len(page["text"]) < len(page_text) for page in trimmed)
+
+
+def test_pack_prompt_uses_configured_trim_caps(tmp_path):
+    question = QUESTIONS[0]
+    filler = "\n\n".join("Generic filler paragraph " + ("noise " * 80) for _ in range(4))
+    relevant = "Nesprin-2 cardiac mechanical stress suppresses tumor growth in heart tissue."
+    custom_pages = {
+        question: [{"title": "Mechanic study", "url": "https://example.org/mech",
+                    "question": "What studies show Nesprin-2 mechanical stress suppresses tumor growth?",
+                    "text": filler + "\n\n" + relevant}],
+        QUESTIONS[1]: [{"title": "Study", "url": "https://example.org/q2-a", "question": QUESTIONS[1],
+                        "text": "A controlled study measured heart rate reduction in seals."}],
+        QUESTIONS[2]: [{"title": "Numbers", "url": "https://example.org/q3-a", "question": QUESTIONS[2],
+                        "text": "The 1930 experiment used three seals."}],
+    }
+    provider = FakeProvider([json.dumps({"questions": QUESTIONS}), pack_response(), outline_response()])
+    service = build_service(tmp_path, provider=provider, exa=FakeExa(custom_pages),
+                            exa_config={"pack_total_chars": 900, "pack_page_chars": 300})
+    view = service.run()
+
+    assert service.pack_total_chars == 900
+    assert service.pack_page_chars == 300
+    assert view["current_version"]["status"] == "complete"
+    prompt = provider.calls[1]["prompt"]
+    assert '"trimmed": true' in prompt
+    assert "Nesprin-2 cardiac mechanical stress suppresses tumor growth" in prompt
+    assert "Generic filler paragraph" not in prompt
+    assert "noise noise noise" not in prompt
+
+
+def test_resume_after_pack_failure_reuses_questions_and_pages_without_new_search_or_model_calls(tmp_path):
+    provider = FakeProvider([
+        json.dumps({"questions": QUESTIONS}),
+        RuntimeError("EmptyResponse: Provider returned no text"),
+    ])
+    exa = FakeExa(pages())
+    service = build_service(tmp_path, provider=provider, exa=exa)
+    failed = service.run()["current_version"]
+
+    assert failed["status"] == "partial"
+    assert failed["failed_step"] == "pack"
+    assert len(exa.queries) == 3
+    assert len(provider.calls) == 2
+    saved_questions = list(failed["questions"])
+    saved_urls = [page["url"] for page in failed["pages"]]
+    prior_calls = len(provider.calls)
+
+    provider.responses.extend([pack_response(), outline_response()])
+    view = service.resume(failed["id"])
+    resumed = view["current_version"]
+
+    assert resumed["id"] != failed["id"]
+    assert resumed["status"] == "complete"
+    assert resumed["resumed_from"] == failed["id"]
+    assert resumed["resume_from"] == "pack"
+    assert resumed["questions"] == saved_questions
+    assert [page["url"] for page in resumed["pages"]] == saved_urls
+    assert resumed["pack"] and resumed["outline"]
+    assert len(exa.queries) == 3
+    new_calls = provider.calls[prior_calls:]
+    assert [call["model"] for call in new_calls] == ["fake-research", "fake-outline"]
+    assert [record["role"] for record in resumed["model_calls"]] == ["research", "outline"]
+    assert abs(resumed["prior_cost_usd"] - failed["total_cost_usd"]) < 1e-9
+    assert abs(resumed["total_cost_usd"] - (failed["total_cost_usd"] + resumed["actual_cost_usd"])) < 1e-9
+    assert view["can_resume"] is False
+
+    document = service.store.load(service.idea_id(CARD))
+    assert len(document["versions"]) == 2
+    original = next(item for item in document["versions"] if item["id"] == failed["id"])
+    assert original["status"] == "partial"
+    assert "EmptyResponse" in original["failures"][-1]["detail"]
+
+
+def test_resume_after_outline_failure_only_calls_outline(tmp_path):
+    provider = FakeProvider([
+        json.dumps({"questions": QUESTIONS}),
+        pack_response(),
+        RuntimeError("request timed out"),
+    ])
+    exa = FakeExa(pages())
+    service = build_service(tmp_path, provider=provider, exa=exa)
+    failed = service.run()["current_version"]
+
+    assert failed["status"] == "partial"
+    assert failed["failed_step"] == "outline"
+    assert failed["pack"] and failed["outline"] is None
+    assert "timed out" in failed["failures"][-1]["detail"]
+    assert "အချိန်" in failed["failures"][-1]["reason_my"]
+    assert len(provider.calls) == 3
+    assert len(exa.queries) == 3
+    prior_calls = len(provider.calls)
+    saved_pack = failed["pack"]
+
+    provider.responses.append(outline_response())
+    resumed = service.resume()["current_version"]
+
+    assert resumed["status"] == "complete"
+    assert resumed["resumed_from"] == failed["id"]
+    assert resumed["resume_from"] == "outline"
+    assert resumed["questions"] == QUESTIONS
+    assert [page["url"] for page in resumed["pages"]] == [page["url"] for page in failed["pages"]]
+    assert resumed["pack"] == saved_pack
+    assert resumed["outline"]
+    assert len(exa.queries) == 3
+    assert [call["model"] for call in provider.calls[prior_calls:]] == ["fake-outline"]
+    assert [record["role"] for record in resumed["model_calls"]] == ["outline"]
+
+
+def test_resume_search_plan_reuses_questions_only_and_reruns_search_pack_outline(tmp_path):
+    provider = FakeProvider([pack_response(), outline_response()])
+    exa = FakeExa(pages())
+    service = build_service(tmp_path, provider=provider, exa=exa)
+    idea_id = service.idea_id(CARD)
+    old_id = "v1-search-partial"
+    now = datetime.now(timezone.utc).isoformat()
+    service.store.save({
+        "idea_id": idea_id, "champion": CARD, "current_version_id": old_id,
+        "versions": [{
+            "id": old_id, "run_id": "research:search-partial", "created_at": now, "finished_at": now,
+            "status": "partial", "failed_step": "search", "mode": "live",
+            "questions": list(QUESTIONS), "pages": [], "pack": None, "outline": None,
+            "outline_warnings": [], "failures": [], "warnings": [], "seed_only": False,
+            "estimated_cost_usd": 0.01, "actual_cost_usd": 0.001, "prior_cost_usd": 0.0,
+            "total_cost_usd": 0.001, "model_calls": [], "error_my": "", "error_reason_my": "",
+            "error_detail": "",
+        }],
+        "progress": {"state": "partial", "running": False, "step": "search", "version_id": old_id,
+                     "message_my": "Web ရှာနေသည်…", "error_my": "", "error_reason_my": "",
+                     "error_detail": "", "updated_at": now},
+    })
+
+    view = service.view()
+    assert view["can_resume"] is True
+    assert view["resume_step"] == "search"
+
+    resumed = service.resume(old_id)["current_version"]
+    assert resumed["status"] == "complete"
+    assert resumed["resume_from"] == "search"
+    assert resumed["questions"] == QUESTIONS
+    assert len(resumed["pages"]) == 3
+    assert exa.queries == QUESTIONS
+    assert [call["model"] for call in provider.calls] == ["fake-research", "fake-outline"]
+    assert [record["role"] for record in resumed["model_calls"]] == ["research", "outline"]
+    assert abs(resumed["prior_cost_usd"] - 0.001) < 1e-9
+    assert abs(resumed["total_cost_usd"] - (resumed["prior_cost_usd"] + resumed["actual_cost_usd"])) < 1e-9
+
+
+def test_stub_resume_from_pack_keeps_saved_questions_and_pages(tmp_path):
+    service = build_service(tmp_path, stub=True, exa=FakeExa(pages()))
+    idea_id = service.idea_id(CARD)
+    old_id = "v1-stub-partial"
+    now = datetime.now(timezone.utc).isoformat()
+    saved_page = {"title": "Saved", "url": "https://example.org/saved",
+                  "text": "Saved stub page text.", "question": "saved question", "chars": 22}
+    service.store.save({
+        "idea_id": idea_id, "champion": CARD, "current_version_id": old_id,
+        "versions": [{
+            "id": old_id, "run_id": "research:stub-partial", "created_at": now, "finished_at": now,
+            "status": "partial", "failed_step": "pack", "mode": "stub",
+            "questions": ["saved question"], "pages": [saved_page], "pack": None, "outline": None,
+            "outline_warnings": [], "failures": [], "warnings": [], "seed_only": False,
+            "estimated_cost_usd": 0.0, "actual_cost_usd": 0.0, "prior_cost_usd": 0.0,
+            "total_cost_usd": 0.0, "model_calls": [], "error_my": "", "error_reason_my": "",
+            "error_detail": "",
+        }],
+        "progress": {"state": "partial", "running": False, "step": "pack", "version_id": old_id,
+                     "message_my": "pack", "error_my": "", "error_reason_my": "", "error_detail": "",
+                     "updated_at": now},
+    })
+    assert service.view()["can_resume"] is True
+
+    resumed = service.resume(old_id)["current_version"]
+    assert resumed["status"] == "complete"
+    assert resumed["resume_from"] == "pack"
+    assert resumed["questions"] == ["saved question"]
+    assert resumed["pages"] == [saved_page]
+    assert resumed["pack"]["main_question"]
+    assert resumed["outline"]["sections"]
+    assert resumed["resumed_from"] == old_id
+
+
+def test_resume_rejects_complete_version_without_creating_a_version(tmp_path):
+    service = build_service(tmp_path, stub=True)
+    complete = service.run()["current_version"]
+    with pytest.raises(ResearchPackError) as error:
+        service.resume(complete["id"])
+    assert "ဆက်လုပ်" in str(error.value)
+    document = service.store.load(service.idea_id(CARD))
+    assert len(document["versions"]) == 1
+    assert service.view()["can_resume"] is False
+
+
+def test_ui_and_config_expose_resume_failure_detail_and_keep_roles():
+    root = Path(__file__).parents[1]
+    js = (root / "app" / "static" / "research.js").read_text(encoding="utf-8")
+    html = (root / "app" / "static" / "research.html").read_text(encoding="utf-8")
+    main_source = (root / "app" / "main.py").read_text(encoding="utf-8")
+    config_text = (root / "config.yaml").read_text(encoding="utf-8")
+
+    assert 'id="resume-research"' in html
+    assert "/api/research/resume" in js
+    assert '@app.post("/api/research/resume"' in main_source
+    for token in ("resumeButton", "error_detail", "error_reason_my"):
+        assert token in js
+    assert MAX_PACK_TOTAL_CHARS == 24000
+    assert MAX_PACK_PAGE_CHARS == 6000
+
+    import yaml
+    loaded = yaml.safe_load(config_text)
+    assert loaded["roles"]["research"] == "deepseek/deepseek-v4.1-flash-1214"
+    assert loaded["roles"]["outline"] == "deepseek/deepseek-v4.1-flash-1214"
+    assert loaded["exa"]["pack_total_chars"] == 24000
+    assert loaded["exa"]["pack_page_chars"] == 6000
