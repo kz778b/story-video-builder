@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 
@@ -29,6 +29,9 @@ class OpenRouterResponse:
     output_tokens: int = 0
     cost_usd: float | None = None
     finish_reason: str | None = None
+    native_finish_reason: str | None = None
+    reasoning_tokens: int = 0
+    usage: dict[str, Any] = field(default_factory=dict)
     error_type: str | None = None
     error_message: str | None = None
     billed: bool = False
@@ -51,10 +54,18 @@ class OpenRouterClient:
         self.base_url = base_url
 
     def generate(self, prompt: str, *, model: str, max_output_tokens: int | None = None,
-                 provider: dict[str, Any] | None = None, **_: Any) -> dict[str, Any]:
+                 provider: dict[str, Any] | None = None, reasoning_effort: str | None = None,
+                 exclude_reasoning: bool = False, **_: Any) -> dict[str, Any]:
         body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": prompt}]}
         if max_output_tokens is not None:
             body["max_tokens"] = max_output_tokens
+        if reasoning_effort or exclude_reasoning:
+            reasoning: dict[str, Any] = {}
+            if reasoning_effort:
+                reasoning["effort"] = reasoning_effort
+            if exclude_reasoning:
+                reasoning["exclude"] = True
+            body["reasoning"] = reasoning
         if provider:
             provider = dict(provider)
             max_price = provider.get("max_price")
@@ -86,15 +97,26 @@ class OpenRouterClient:
             error = data.get("error") if isinstance(data.get("error"), dict) else {}
             raise OpenRouterError(explain_openrouter_error(str(error.get("message") or "OpenRouter request failed")), billed=status >= 500, status=status)
         choices = data.get("choices") or []
-        message = choices[0].get("message", {}) if choices else {}
+        choice = choices[0] if choices else {}
+        message = choice.get("message", {}) if isinstance(choice, dict) else {}
         text = message.get("content", "") if isinstance(message, dict) else ""
         usage = data.get("usage") or {}
+        input_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        output_tokens = int(usage.get("completion_tokens", 0) or 0)
+        details = usage.get("completion_tokens_details") if isinstance(usage, dict) else {}
+        details = details if isinstance(details, dict) else {}
+        reasoning_tokens = int(details.get("reasoning_tokens") or usage.get("reasoning_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or (input_tokens + output_tokens))
         cost = _number(data.get("cost"))
         if cost is None:
             cost = _number(usage.get("cost"))
-        return {"text": text or "", "input_tokens": int(usage.get("prompt_tokens", 0) or 0),
-                "output_tokens": int(usage.get("completion_tokens", 0) or 0),
-                "cost_usd": cost, "finish_reason": choices[0].get("finish_reason") if choices else None,
+        return {"text": text or "", "input_tokens": input_tokens,
+                "output_tokens": output_tokens, "cost_usd": cost,
+                "finish_reason": choice.get("finish_reason") if choices else None,
+                "native_finish_reason": choice.get("native_finish_reason") if choices else None,
+                "reasoning_tokens": reasoning_tokens,
+                "usage": {"prompt_tokens": input_tokens, "completion_tokens": output_tokens,
+                          "total_tokens": total_tokens, "reasoning_tokens": reasoning_tokens},
                 "sources": [], "grounding_used": False}
 
 

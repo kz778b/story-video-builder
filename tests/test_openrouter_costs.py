@@ -2,6 +2,8 @@ import io
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from app.costs import CostLedger, calculate_cost
 from app.jobs import JobStore
 from app.llm import LLM
@@ -105,3 +107,148 @@ def test_missing_openrouter_key_is_plain_burmese_error(tmp_path):
     assert summary["today_usd"] == 1.0
     assert summary["month_usd"] == 3.0
     assert summary["by_role_usd"] == {"critique": 0.75, "draft": 2.25}
+
+
+def test_openrouter_structured_reasoning_request_and_usage_details():
+    seen = {}
+
+    def opener(request, timeout):
+        seen["body"] = json.loads(request.data)
+        return Response({
+            "choices": [{"message": {"content": ""}, "finish_reason": "length",
+                         "native_finish_reason": "length"}],
+            "usage": {"prompt_tokens": 12000, "completion_tokens": 8192, "total_tokens": 20192,
+                      "completion_tokens_details": {"reasoning_tokens": 8192}},
+            "cost": 0.0,
+        })
+
+    result = OpenRouterClient("test-key", opener=opener).generate(
+        "prompt", model="deepseek/deepseek-v4.1-flash-1214", max_output_tokens=8192,
+        reasoning_effort="low", exclude_reasoning=True,
+    )
+    assert seen["body"]["max_tokens"] == 8192
+    assert seen["body"]["reasoning"] == {"effort": "low", "exclude": True}
+    assert result["text"] == ""
+    assert result["finish_reason"] == "length"
+    assert result["native_finish_reason"] == "length"
+    assert result["input_tokens"] == 12000
+    assert result["output_tokens"] == 8192
+    assert result["reasoning_tokens"] == 8192
+    assert result["usage"] == {"prompt_tokens": 12000, "completion_tokens": 8192,
+                               "total_tokens": 20192, "reasoning_tokens": 8192}
+    assert result["cost_usd"] == 0.0
+
+
+def test_llm_retries_empty_openrouter_once_and_logs_usage_diagnostics(tmp_path, monkeypatch):
+    calls = []
+
+    class EmptyOpenRouter:
+        def __init__(self, config):
+            pass
+
+        def generate(self, prompt, **kwargs):
+            calls.append(kwargs)
+            return {"text": "", "input_tokens": 12000, "output_tokens": 8192,
+                    "reasoning_tokens": 8192, "finish_reason": "length",
+                    "native_finish_reason": "length", "cost_usd": 0.0,
+                    "usage": {"prompt_tokens": 12000, "completion_tokens": 8192,
+                              "total_tokens": 20192, "reasoning_tokens": 8192}}
+
+    class Gemini:
+        def generate(self, prompt, **kwargs):
+            raise AssertionError("gemini should not be used for the deepseek role")
+
+    monkeypatch.setattr("app.llm.OpenRouterProvider", EmptyOpenRouter)
+    config = {
+        "stub_mode": False, "provider": "gemini", "model": "gemini-3.8-flash",
+        "gemini_api_key": "test", "openrouter_api_key": "test",
+        "retry": {"max_attempts": 1},
+        "roles": {"research": "deepseek/deepseek-v4.1-flash-1214",
+                  "outline": "deepseek/deepseek-v4.1-flash-1214"},
+        "cost_usage_path": tmp_path / "costs.jsonl",
+        "quota_counter_path": tmp_path / "counts.json",
+        "openrouter": {"prices": {}},
+    }
+    store = JobStore(tmp_path / "jobs")
+    job_id = store.create({})["id"]
+
+    with pytest.raises(RuntimeError) as error:
+        LLM(store, config=config, provider=Gemini()).generate(
+            job_id, "research_pack", "p", job_type="research", retry_empty=True,
+            max_output_tokens=8192, reasoning_effort="low", exclude_reasoning=True,
+        )
+
+    assert len(calls) == 2
+    assert calls[0]["max_output_tokens"] == 8192
+    assert calls[1]["max_output_tokens"] == 16384
+    assert calls[0]["reasoning_effort"] == "low"
+    assert calls[0]["exclude_reasoning"] is True
+    assert calls[1]["reasoning_effort"] == "low"
+    assert calls[1]["exclude_reasoning"] is True
+    assert "finish_reason=length" in str(error.value)
+    assert "reasoning_tokens=8192" in str(error.value)
+    diagnostics = getattr(error.value, "diagnostics", {})
+    assert diagnostics["finish_reason"] == "length"
+    assert diagnostics["native_finish_reason"] == "length"
+    assert diagnostics["reasoning_tokens"] == 8192
+    assert diagnostics["output_tokens"] == 8192
+    assert diagnostics["usage"]["completion_tokens"] == 8192
+    assert diagnostics["error_type"] == "EmptyResponse"
+
+    records = [json.loads(line) for line in
+               (tmp_path / "costs.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 2
+    assert all(record["error_type"] == "EmptyResponse" for record in records)
+    assert all(record["finish_reason"] == "length" for record in records)
+    assert all(record["reasoning_tokens"] == 8192 for record in records)
+    assert all(record["usage"]["reasoning_tokens"] == 8192 for record in records)
+    assert all(record["cost_usd"] == 0.0 for record in records)
+    assert all(record["role"] == "research" for record in records)
+
+
+@pytest.mark.parametrize("reported_cost", [0.01, None])
+def test_llm_does_not_retry_empty_openrouter_without_explicit_zero_cost(
+        tmp_path, monkeypatch, reported_cost):
+    calls = []
+
+    class EmptyOpenRouter:
+        def __init__(self, config):
+            pass
+
+        def generate(self, prompt, **kwargs):
+            calls.append(kwargs)
+            return {"text": "", "input_tokens": 12000, "output_tokens": 8192,
+                    "reasoning_tokens": 8192, "finish_reason": "length",
+                    "native_finish_reason": "length", "cost_usd": reported_cost}
+
+    class Gemini:
+        def generate(self, prompt, **kwargs):
+            raise AssertionError("gemini should not be used for the deepseek role")
+
+    monkeypatch.setattr("app.llm.OpenRouterProvider", EmptyOpenRouter)
+    config = {
+        "stub_mode": False, "provider": "gemini", "model": "gemini-3.8-flash",
+        "gemini_api_key": "test", "openrouter_api_key": "test",
+        "retry": {"max_attempts": 1},
+        "roles": {"research": "deepseek/deepseek-v4.1-flash-1214",
+                  "outline": "deepseek/deepseek-v4.1-flash-1214"},
+        "cost_usage_path": tmp_path / "costs.jsonl",
+        "quota_counter_path": tmp_path / "counts.json",
+        "openrouter": {"prices": {}},
+    }
+    store = JobStore(tmp_path / "jobs")
+    job_id = store.create({})["id"]
+
+    with pytest.raises(RuntimeError) as error:
+        LLM(store, config=config, provider=Gemini()).generate(
+            job_id, "research_pack", "p", job_type="research", retry_empty=True,
+            max_output_tokens=8192, reasoning_effort="low", exclude_reasoning=True,
+        )
+
+    assert len(calls) == 1
+    assert getattr(error.value, "diagnostics", {})["error_type"] == "EmptyResponse"
+    records = [json.loads(line) for line in
+               (tmp_path / "costs.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["error_type"] == "EmptyResponse"
+    assert records[0]["reasoning_tokens"] == 8192

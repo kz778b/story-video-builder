@@ -22,6 +22,10 @@ RESEARCH_STALE_SECONDS = 10 * 60
 RUN_ESTIMATE_CEILING_USD = 0.05
 MAX_PACK_TOTAL_CHARS = 24000
 MAX_PACK_PAGE_CHARS = 6000
+PACK_MAX_OUTPUT_TOKENS = 8192
+OUTLINE_MAX_OUTPUT_TOKENS = 8192
+STRUCTURED_REASONING_EFFORT = "low"
+EXCLUDE_STRUCTURED_REASONING = True
 STEPS = ("questions", "search", "pack", "outline")
 STEP_LABELS_MY = {
     "questions": "မေးခွန်းထုတ်",
@@ -51,12 +55,14 @@ class ResearchPackError(RuntimeError):
 
 
 class StepError(ResearchPackError):
-    def __init__(self, step: str, message_my: str, detail: str = "", reason_my: str = ""):
+    def __init__(self, step: str, message_my: str, detail: str = "", reason_my: str = "",
+                 call: dict[str, Any] | None = None):
         super().__init__(message_my)
         self.step = step
         self.message_my = message_my
         self.detail = detail
         self.reason_my = reason_my or describe_error(detail)
+        self.call = call or {}
 
 
 def describe_error(error: Any) -> str:
@@ -86,12 +92,15 @@ def describe_error(error: Any) -> str:
 
 
 def failure_record(step: str, message_my: str, error: Any = "", *, detail: str | None = None,
-                   reason_my: str | None = None) -> dict[str, Any]:
+                   reason_my: str | None = None, call: dict[str, Any] | None = None) -> dict[str, Any]:
     raw_detail = str(error or "") if detail is None else detail
     safe_detail = sanitize_error(raw_detail) if raw_detail else ""
     reason = reason_my if reason_my is not None else describe_error(safe_detail or raw_detail)
-    return {"step": step, "message_my": message_my, "reason_my": reason,
-            "detail": safe_detail, "at": utc_now()}
+    record = {"step": step, "message_my": message_my, "reason_my": reason,
+              "detail": safe_detail, "at": utc_now()}
+    if call:
+        record["call"] = call
+    return record
 
 
 def utc_now() -> str:
@@ -639,6 +648,14 @@ class ResearchPackService:
         self.max_pages = int(exa_config.get("max_pages", MAX_PAGES))
         self.pack_total_chars = int(exa_config.get("pack_total_chars", MAX_PACK_TOTAL_CHARS))
         self.pack_page_chars = int(exa_config.get("pack_page_chars", MAX_PACK_PAGE_CHARS))
+        router_config = config.get("openrouter") if isinstance(config.get("openrouter"), dict) else {}
+        reasoning_config = router_config.get("structured_reasoning") if isinstance(router_config.get("structured_reasoning"), dict) else {}
+        self.pack_max_output_tokens = max(PACK_MAX_OUTPUT_TOKENS,
+                                          int(router_config.get("pack_max_output_tokens", PACK_MAX_OUTPUT_TOKENS)))
+        self.outline_max_output_tokens = max(OUTLINE_MAX_OUTPUT_TOKENS,
+                                             int(router_config.get("outline_max_output_tokens", OUTLINE_MAX_OUTPUT_TOKENS)))
+        self.reasoning_effort = str(reasoning_config.get("effort") or STRUCTURED_REASONING_EFFORT)
+        self.exclude_reasoning = bool(reasoning_config.get("exclude", EXCLUDE_STRUCTURED_REASONING))
         self.exa = exa_client or ExaClient(
             config.get("exa_api_key"),
             timeout_seconds=float(exa_config.get("timeout_seconds", 30)),
@@ -813,7 +830,7 @@ class ResearchPackService:
                 "created_at": utc_now(), "finished_at": None, "status": "running", "failed_step": None,
                 "mode": "stub" if self.config.get("stub_mode", True) else "live",
                 "questions": [], "pages": [], "seed_facts": self._seed_payload(self._seed_records(card)),
-                "pack": None, "outline": None, "outline_warnings": [], "failures": [], "warnings": [],
+                "pack": None, "outline": None, "outline_warnings": [], "failures": [], "failed_calls": [], "warnings": [],
                 "seed_only": False, "estimated_cost_usd": self.estimate()["estimated_cost_usd"],
                 "actual_cost_usd": 0.0, "prior_cost_usd": 0.0, "total_cost_usd": 0.0, "model_calls": [],
                 "error_my": "", "error_reason_my": "", "error_detail": "",
@@ -910,7 +927,7 @@ class ResearchPackService:
                 "pages": reused_pages if plan in ("pack", "outline") else [],
                 "seed_facts": self._seed_payload(self._seed_records(card)),
                 "pack": reused_pack, "outline": None, "outline_warnings": [],
-                "failures": [], "warnings": list(source.get("warnings") or []) if reused_pack else [],
+                "failures": [], "failed_calls": [], "warnings": list(source.get("warnings") or []) if reused_pack else [],
                 "seed_only": reused_seed_only,
                 "estimated_cost_usd": estimate["estimated_cost_usd"],
                 "actual_cost_usd": 0.0, "prior_cost_usd": round(prior_cost, 10),
@@ -981,12 +998,15 @@ class ResearchPackService:
                 "pages_kept": len(version.get("pages", [])), "updated_at": utc_now(),
             }
         except StepError as exc:
-            record = failure_record(exc.step, exc.message_my, detail=exc.detail, reason_my=exc.reason_my)
+            record = failure_record(exc.step, exc.message_my, detail=exc.detail, reason_my=exc.reason_my,
+                                    call=exc.call)
             version["failed_step"] = exc.step
             version["error_my"] = exc.message_my
             version["error_reason_my"] = record["reason_my"]
             version["error_detail"] = record["detail"]
             version.setdefault("failures", []).append(record)
+            if exc.call:
+                version.setdefault("failed_calls", []).append(exc.call)
             version["status"] = "partial" if self._has_content(version) else "failed"
             version["finished_at"] = utc_now()
             document["error_my"] = exc.message_my
@@ -1062,11 +1082,12 @@ class ResearchPackService:
                                 message_my="မေးခွန်းများ ထုတ်နေသည်…", questions_count=0)
             try:
                 result = llm.generate(run_id, "research_questions", self._questions_prompt(card, seeds),
-                                      json_mode=True, job_type="research", retry_empty=False,
+                                      json_mode=True, job_type="research", retry_empty=True,
                                       timeout_seconds=180, max_output_tokens=2000)
                 questions = self._ensure_question_count(parse_questions(result.text), card)
             except Exception as exc:
-                raise StepError("questions", "မေးခွန်းများ ထုတ်၍ မရပါ။", sanitize_error(str(exc))) from exc
+                raise StepError("questions", "မေးခွန်းများ ထုတ်၍ မရပါ။", sanitize_error(str(exc)),
+                                call=getattr(exc, "diagnostics", None)) from exc
             version["questions"] = questions
             version["model_calls"].append(self._call_record("research", result))
         else:
@@ -1115,11 +1136,14 @@ class ResearchPackService:
                                                page_chars=self.pack_page_chars)
             try:
                 result = llm.generate(run_id, "research_pack", self._pack_prompt(card, seeds, prompt_pages),
-                                      json_mode=True, job_type="research", retry_empty=False,
-                                      timeout_seconds=180, max_output_tokens=5000)
+                                      json_mode=True, job_type="research", retry_empty=True,
+                                      timeout_seconds=180, max_output_tokens=self.pack_max_output_tokens,
+                                      reasoning_effort=self.reasoning_effort,
+                                      exclude_reasoning=self.exclude_reasoning)
                 pack = parse_pack(result.text)
             except Exception as exc:
-                raise StepError("pack", "Research pack ဆောက်၍ မရပါ။", sanitize_error(str(exc))) from exc
+                raise StepError("pack", "Research pack ဆောက်၍ မရပါ။", sanitize_error(str(exc)),
+                                call=getattr(exc, "diagnostics", None)) from exc
             pack, moved = apply_evidence_guard(pack, seeds, pages)
             version["pack"] = pack
             version["warnings"].extend(moved)
@@ -1135,19 +1159,28 @@ class ResearchPackService:
                             search_total=len(questions), search_index=len(questions), pages_kept=len(pages))
         try:
             result = llm.generate(run_id, "research_outline", self._outline_prompt(pack),
-                                  json_mode=True, job_type="outline", retry_empty=False,
-                                  timeout_seconds=180, max_output_tokens=5000)
+                                  json_mode=True, job_type="outline", retry_empty=True,
+                                  timeout_seconds=180, max_output_tokens=self.outline_max_output_tokens,
+                                  reasoning_effort=self.reasoning_effort,
+                                  exclude_reasoning=self.exclude_reasoning)
             outline = parse_outline(result.text)
         except Exception as exc:
-            raise StepError("outline", "Outline ဆွဲ၍ မရပါ။", sanitize_error(str(exc))) from exc
+            raise StepError("outline", "Outline ဆွဲ၍ မရပါ။", sanitize_error(str(exc)),
+                            call=getattr(exc, "diagnostics", None)) from exc
         version["outline"] = outline
         version["outline_warnings"] = outline_number_warnings(outline, pack)
         version["model_calls"].append(self._call_record("outline", result))
 
     @staticmethod
     def _call_record(role: str, result: Any) -> dict[str, Any]:
+        usage = getattr(result, "usage", {})
         return {"role": role, "model": getattr(result, "model", ""), "route": getattr(result, "route", ""),
                 "input_tokens": getattr(result, "input_tokens", 0), "output_tokens": getattr(result, "output_tokens", 0),
+                "reasoning_tokens": getattr(result, "reasoning_tokens", 0),
+                "finish_reason": getattr(result, "finish_reason", None),
+                "native_finish_reason": getattr(result, "native_finish_reason", None),
+                "usage": usage if isinstance(usage, dict) else {},
+                "attempts": getattr(result, "attempts", 1),
                 "cost_usd": getattr(result, "cost_usd", 0.0)}
 
     @staticmethod

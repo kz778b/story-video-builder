@@ -100,8 +100,12 @@ function renderOutput(data) {
   const errorMain = version.error_my || lastFailure.message_my || '';
   const errorReason = version.error_reason_my || lastFailure.reason_my || '';
   const errorDetail = version.error_detail || lastFailure.detail || '';
+  const failedCall = lastFailure.call || (version.failed_calls || []).slice(-1)[0] || {};
+  const callText = failedCall.finish_reason || failedCall.reasoning_tokens || failedCall.output_tokens
+    ? `finish_reason: ${failedCall.finish_reason || '—'} · tokens: ${failedCall.input_tokens || 0}/${failedCall.output_tokens || 0} · reasoning: ${failedCall.reasoning_tokens || 0}`
+    : '';
   const errorBox = errorMain || errorReason || errorDetail
-    ? `<div class="delete-confirm"><p><strong>${esc(errorMain || 'အမှား')}</strong>${errorReason ? ` — ${esc(errorReason)}` : ''}</p>${errorDetail ? `<details><summary>အသေးစိတ် အမှား</summary><pre class="usage-counts">${esc(errorDetail)}</pre></details>` : ''}</div>`
+    ? `<div class="delete-confirm"><p><strong>${esc(errorMain || 'အမှား')}</strong>${errorReason ? ` — ${esc(errorReason)}` : ''}</p>${callText ? `<p class="usage-counts">${esc(callText)}</p>` : ''}${errorDetail ? `<details><summary>အသေးစိတ် အမှား</summary><pre class="usage-counts">${esc(errorDetail)}</pre></details>` : ''}</div>`
     : '';
   const failures = failuresRaw.map(item => `<li><p>${esc(item.message_my)}${item.reason_my ? ` — ${esc(item.reason_my)}` : ''}</p>${item.detail ? `<details><summary>အသေးစိတ်</summary><pre class="usage-counts">${esc(item.detail)}</pre></details>` : ''}</li>`).join('');
   const outlineWarnings = (version.outline_warnings || []).map(item => `<li>${esc(item)}</li>`).join('');
