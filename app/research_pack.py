@@ -251,7 +251,7 @@ def parse_pack(text: Any) -> dict[str, Any]:
     for item in evidence_raw if isinstance(evidence_raw, list) else [evidence_raw]:
         if isinstance(item, str):
             fact, why, source = _clean(item), "", ""
-            named_people = year = institution = what_found = NOT_IN_SOURCE
+            named_people = year = institution = what_found = concrete = NOT_IN_SOURCE
         elif isinstance(item, dict):
             fact = _clean(_pick(item, "fact", "claim", "text", "statement", "summary", "finding", default=""))
             why = _clean(_pick(item, "why_it_matters", "why", "importance", "relevance", "significance", default=""))
@@ -266,6 +266,9 @@ def parse_pack(text: Any) -> dict[str, Any]:
             what_found = _source_field(_pick(
                 item, "what_they_found", "findings", "what_found", "finding_summary",
                 "what_the_source_found", default=""))
+            concrete = _source_field(_pick(
+                item, "concrete_detail", "concrete_scene", "concrete_object", "scene_or_object",
+                "concrete_example", "scene", "object", "visual_detail", default=""))
         else:
             continue
         if fact:
@@ -277,6 +280,7 @@ def parse_pack(text: Any) -> dict[str, Any]:
                 "year": year,
                 "institution_or_place": institution,
                 "what_they_found": what_found,
+                "concrete_detail": concrete,
             })
 
     layers_raw = _pick(data, "layers", "layer_map", "layer_questions", "structure", default=[])
@@ -324,6 +328,8 @@ def parse_outline(text: Any) -> dict[str, Any]:
     for item in sections_raw if isinstance(sections_raw, list) else [sections_raw]:
         if isinstance(item, str):
             question, evidence, turn, chars = _clean(item), "", "", 0
+            anchors: list[str] = []
+            concrete_scene = ""
         elif isinstance(item, dict):
             question = _clean(_pick(item, "question", "section_question", "title", "prompt", default=""))
             evidence = _pick(item, "evidence", "evidence_used", "uses", "facts", "content", default="")
@@ -331,12 +337,19 @@ def parse_outline(text: Any) -> dict[str, Any]:
                 evidence = " · ".join(_text_list(evidence))
             else:
                 evidence = _clean(evidence)
+            anchors = _text_list(_pick(
+                item, "anchors", "anchor", "concrete_anchors", "named_anchors",
+                "evidence_anchors", "section_anchors", default=[]))
+            concrete_scene = _clean(_pick(
+                item, "concrete_scene", "scene", "concrete_detail", "scene_or_object",
+                "visual_scene", "concrete_object", default=""))
             turn = _clean(_pick(item, "turn", "next_turn", "transition", "handoff", default=""))
             chars = _int_value(_pick(item, "target_chars", "target_length", "characters", "length", "chars", default=0))
         else:
             continue
         if question:
-            sections.append({"question": question, "evidence": evidence, "turn": turn, "target_chars": chars})
+            sections.append({"question": question, "evidence": evidence, "anchors": anchors,
+                             "concrete_scene": concrete_scene, "turn": turn, "target_chars": chars})
 
     total_target = 11000
     missing = [section for section in sections if section["target_chars"] <= 0]
@@ -369,7 +382,9 @@ def outline_number_warnings(outline: dict[str, Any], pack: dict[str, Any]) -> li
         "hook_scene": outline.get("hook_scene", ""),
         "big_question": outline.get("big_question", ""),
         "sections": [
-            {"question": item.get("question", ""), "evidence": item.get("evidence", ""), "turn": item.get("turn", "")}
+            {"question": item.get("question", ""), "evidence": item.get("evidence", ""),
+             "anchors": item.get("anchors", []), "concrete_scene": item.get("concrete_scene", ""),
+             "turn": item.get("turn", "")}
             for item in outline.get("sections", [])
         ],
         "mid_turn": outline.get("mid_turn", ""),
@@ -1214,6 +1229,7 @@ class ResearchPackService:
             f"{_clean(card.get('mechanism'))} evidence peer reviewed study",
             f"{_clean(card.get('title_my'))} primary source research",
             f"{_clean(card.get('concrete_example'))} measured data institutional report",
+            f"Who ran the main study on {_clean(card.get('mechanism'))}, when and where, and how many subjects?",
         ]
         for question in fallbacks:
             if len(questions) >= 3:
@@ -1259,6 +1275,8 @@ class ResearchPackService:
             "its concrete example, and the numbers or claims on the card. Target primary or reputable sources "
             "(peer-reviewed papers, universities, museums, government or institutional reports, established reporting). "
             "Never target listicles, content farms, forums, or SEO blogs. Do not invent facts or numbers. "
+            "Search questions MUST include anchor-seeking questions (who, when, where, how many) for the main "
+            "mechanism and its evidence, alongside verification questions. "
             "Return JSON only, no markdown: {\"questions\":[\"...\",\"...\"]}.\n"
             "CHAMPION CARD:\n" + json.dumps(card, ensure_ascii=False) + "\nSEED FACTS:\n" + json.dumps(seeds, ensure_ascii=False)
         )
@@ -1288,17 +1306,19 @@ class ResearchPackService:
             "{\"main_question\":\"...\",\"assumed_answer\":\"...\",\"mechanism\":\"...\","
             "\"evidence\":[{\"fact\":\"...\",\"why_it_matters\":\"...\",\"source\":\"<page url or seed>\","
             "\"named_people\":\"... or not in source\",\"year\":\"... or not in source\","
-            "\"institution_or_place\":\"... or not in source\",\"what_they_found\":\"... or not in source\"}],"
+            "\"institution_or_place\":\"... or not in source\",\"what_they_found\":\"... or not in source\","
+            "\"concrete_detail\":\"... or not in source\"}],"
             "\"layers\":[{\"question\":\"...\",\"evidence\":[\"...\"]}],"
             "\"myanmar_connection\":\"... or none found\",\"uncertainties\":[\"...\"],\"forbidden\":[\"...\"]}\n"
             "Rules: 3 to 5 evidence items; 4 to 5 layers, each with its question and the evidence item(s) that answer it; "
             "one concrete Myanmar connection or exactly \"none found\"; uncertainties must list unsupported card claims, "
             "conflicting numbers, animal/ex-vivo vs human limits, and missing sources; forbidden must state which source "
             "angle, structure, or examples order must not be copied (facts only, rebuild our own story).\n"
-            "For every evidence item also record named_people, year, institution_or_place, and what_they_found. Fill each "
-            "one ONLY when the supplied source text (seed record or kept page) states it. If the source does not state it, "
-            "write exactly \"not in source\". Never infer, guess, combine, or invent a person, year, institution, place, "
-            "or finding; do not copy a name or year from the champion card unless the source states it.\n"
+            "For every evidence item also record named_people, year, institution_or_place, what_they_found, and "
+            "concrete_detail (a concrete detail/scene/object from the source when present). Fill each one ONLY when the "
+            "supplied source text (seed record or kept page) states it. If the source does not state it, write exactly "
+            "\"not in source\". Never infer, guess, combine, or invent a person, year, institution, place, concrete "
+            "scene/object, or finding; do not copy a name or year from the champion card unless the source states it.\n"
             "CHAMPION CARD:\n" + json.dumps(card, ensure_ascii=False) +
             "\nSEED RECORDS:\n" + json.dumps(seeds, ensure_ascii=False) +
             "\nKEPT PAGES:\n" + json.dumps(page_block, ensure_ascii=False)
@@ -1311,13 +1331,17 @@ class ResearchPackService:
             "do not add facts that are absent from it. Write all human-readable fields in Burmese (Myanmar Unicode), "
             "keeping proper names and technical terms in English where needed. Return JSON only, no markdown, with exactly this shape:\n"
             "{\"hook_scene\":\"...\",\"big_question\":\"...\","
-            "\"sections\":[{\"question\":\"...\",\"evidence\":\"...\",\"turn\":\"...\",\"target_chars\":0}],"
+            "\"sections\":[{\"question\":\"...\",\"evidence\":\"...\",\"anchors\":[\"...\"],"
+            "\"concrete_scene\":\"...\",\"turn\":\"...\",\"target_chars\":0}],"
             "\"mid_turn\":\"...\",\"ending_takeaway\":\"...\"}\n"
             "Rules: the hook scene is the first 30 seconds, concrete, with the viewer inside it. State the big question "
-            "within the first minute. Provide 4 to 5 sections matching the pack's layer map; each section states its "
-            "question, the evidence it uses, and the turn that opens the next section. Target lengths must sum to about "
-            "11,000 characters. The mid-turn is the moment the assumed answer breaks. The ending takeaway is a concrete "
-            "before -> after belief, with no moral lecture and no call to action. Never introduce facts absent from the pack.\n"
+            "within the first minute. Sections form a question->answer->deeper-question chain: each section answers "
+            "the previous question and raises a deeper question. Provide 4 to 5 sections matching the pack's layer "
+            "map; each section states its question, the evidence it uses, its anchors (named people, year, place, "
+            "number from the pack when present, else []), a concrete scene/object for abstract ideas, and the turn "
+            "that opens the next section. Target lengths must sum to about 11,000 characters. The mid-turn is the "
+            "moment the assumed answer breaks. The ending takeaway is a concrete before -> after belief, with no "
+            "moral lecture and no call to action. Never introduce facts absent from the pack.\n"
             "RESEARCH PACK:\n" + json.dumps(pack, ensure_ascii=False)
         )
 
@@ -1330,6 +1354,7 @@ class ResearchPackService:
         if resume_from == "full":
             questions = [
                 f"What evidence verifies the mechanism behind {title}?",
+                f"Who ran the key study behind {title}, when and where, and how many subjects or cases did it measure?",
                 f"What peer-reviewed data supports the concrete example in {title}?",
                 "Which measured numbers in this claim conflict across reputable sources?",
             ]
@@ -1370,11 +1395,12 @@ class ResearchPackService:
                 "evidence": [
                     {"fact": "Offline stub fact from the seed record.", "why_it_matters": "Mechanism ကို ရှင်းပြရန်။",
                      "source": "seed", "named_people": NOT_IN_SOURCE, "year": NOT_IN_SOURCE,
-                     "institution_or_place": NOT_IN_SOURCE, "what_they_found": NOT_IN_SOURCE},
+                     "institution_or_place": NOT_IN_SOURCE, "what_they_found": NOT_IN_SOURCE,
+                     "concrete_detail": NOT_IN_SOURCE},
                     {"fact": "Offline stub page detail.", "why_it_matters": "ဥပမာကို ထောက်ပံ့ရန်။",
                      "source": "https://example.org/research/stub", "named_people": NOT_IN_SOURCE,
                      "year": NOT_IN_SOURCE, "institution_or_place": NOT_IN_SOURCE,
-                     "what_they_found": NOT_IN_SOURCE},
+                     "what_they_found": NOT_IN_SOURCE, "concrete_detail": NOT_IN_SOURCE},
                 ],
                 "layers": [
                     {"question": "ပထမအလွှာ: ဘာကြောင့် ဒီလိုဖြစ်တာလဲ?", "evidence": ["Offline stub fact from the seed record."]},
@@ -1400,6 +1426,8 @@ class ResearchPackService:
             "big_question": pack["main_question"],
             "sections": [
                 {"question": layer["question"], "evidence": layer["evidence"][0] if layer["evidence"] else "",
+                 "anchors": list(layer["evidence"][:2]) if layer["evidence"] else [],
+                 "concrete_scene": layer["evidence"][0] if layer["evidence"] else "",
                  "turn": "နောက်အလွှာကို ဖွင့်မယ်။", "target_chars": 2750}
                 for layer in pack["layers"]
             ],

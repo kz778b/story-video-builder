@@ -210,6 +210,7 @@ def test_pack_parser_accepts_list_fence_and_alternate_field_names():
         "fact": "F", "why_it_matters": "W", "source": "seed",
         "named_people": "not in source", "year": "not in source",
         "institution_or_place": "not in source", "what_they_found": "not in source",
+        "concrete_detail": "not in source",
     }]
     assert pack["layers"] == [{"question": "LQ", "evidence": ["F"]}]
     assert pack["uncertainties"] == ["C"]
@@ -223,7 +224,8 @@ def test_pack_parser_records_named_source_fields_and_defaults_not_in_source():
             {"fact": "F1", "why_it_matters": "W", "source": "u",
              "named_people": "Jane Doe", "year": "1930",
              "institution_or_place": "Example University",
-             "what_they_found": "heart rate fell in seals"},
+             "what_they_found": "heart rate fell in seals",
+             "concrete_detail": "a seal with a monitor strapped to its chest"},
             {"fact": "F2", "why_it_matters": "W2", "source": "u2",
              "named_people": "", "year": "Not In Source",
              "institution": "not in source", "finding_summary": "not in source"},
@@ -236,11 +238,13 @@ def test_pack_parser_records_named_source_fields_and_defaults_not_in_source():
         "named_people": "Jane Doe", "year": "1930",
         "institution_or_place": "Example University",
         "what_they_found": "heart rate fell in seals",
+        "concrete_detail": "a seal with a monitor strapped to its chest",
     }
     assert pack["evidence"][1]["named_people"] == NOT_IN_SOURCE
     assert pack["evidence"][1]["year"] == NOT_IN_SOURCE
     assert pack["evidence"][1]["institution_or_place"] == NOT_IN_SOURCE
     assert pack["evidence"][1]["what_they_found"] == NOT_IN_SOURCE
+    assert pack["evidence"][1]["concrete_detail"] == NOT_IN_SOURCE
 
 
 def test_evidence_guard_preserves_named_source_fields_for_supported_fact():
@@ -252,6 +256,7 @@ def test_evidence_guard_preserves_named_source_fields_for_supported_fact():
             "named_people": "Jane Doe", "year": "1930",
             "institution_or_place": "Example University",
             "what_they_found": "heart rate fell in seals",
+            "concrete_detail": "seal in cold water",
         }],
         "myanmar_connection": "none found", "uncertainties": [], "forbidden": [],
     }, ensure_ascii=False))
@@ -262,6 +267,7 @@ def test_evidence_guard_preserves_named_source_fields_for_supported_fact():
     assert guarded["evidence"][0]["year"] == "1930"
     assert guarded["evidence"][0]["institution_or_place"] == "Example University"
     assert guarded["evidence"][0]["what_they_found"] == "heart rate fell in seals"
+    assert guarded["evidence"][0]["concrete_detail"] == "seal in cold water"
 
 
 def test_outline_parser_accepts_fence_alternate_names_and_fills_target_chars():
@@ -280,8 +286,21 @@ def test_outline_parser_accepts_fence_alternate_names_and_fills_target_chars():
     assert outline["big_question"] == "Q"
     assert len(outline["sections"]) == 4
     assert all(section["target_chars"] > 0 for section in outline["sections"])
+    assert all("anchors" in section and "concrete_scene" in section for section in outline["sections"])
     assert outline["mid_turn"] == "M"
     assert outline["ending_takeaway"] == "E"
+
+    with_anchors = parse_outline(json.dumps({
+        "hook_scene": "H", "big_question": "Q",
+        "sections": [
+            {"question": "S1", "evidence": "E", "anchors": ["Jane Doe", "1930"],
+             "concrete_scene": "a seal diving in cold water", "turn": "T", "target_chars": 2750},
+        ],
+        "mid_turn": "M", "ending_takeaway": "E",
+    }, ensure_ascii=False))
+    section = with_anchors["sections"][0]
+    assert section["anchors"] == ["Jane Doe", "1930"]
+    assert section["concrete_scene"] == "a seal diving in cold water"
 
 
 def test_unsupported_and_unknown_source_evidence_moves_to_uncertainties():
@@ -295,6 +314,23 @@ def test_unsupported_and_unknown_source_evidence_moves_to_uncertainties():
     assert any("Ancient Egyptians" in item for item in guarded["uncertainties"])
     assert any("1930 experiment" in item for item in guarded["uncertainties"])
     assert moved
+
+
+def test_prompts_ask_anchor_questions_and_outline_has_chain_anchors_and_scene(tmp_path):
+    provider = FakeProvider([json.dumps({"questions": QUESTIONS}), pack_response(), outline_response()])
+    service = build_service(tmp_path, provider=provider, exa=FakeExa(pages()))
+    service.run()
+    questions_prompt = provider.calls[0]["prompt"]
+    assert "anchor-seeking questions" in questions_prompt
+    for word in ("who", "when", "where", "how many"):
+        assert word in questions_prompt
+    assert "main mechanism" in questions_prompt and "evidence" in questions_prompt
+
+    outline_prompt = provider.calls[2]["prompt"]
+    assert "question->answer->deeper-question chain" in outline_prompt
+    assert "anchors" in outline_prompt
+    assert "concrete scene/object" in outline_prompt
+    assert "concrete_scene" in outline_prompt
 
 
 # ---------- live wiring ----------
@@ -339,8 +375,10 @@ def test_live_pack_prompt_uses_pages_and_forbids_invented_facts(tmp_path):
     assert '"year":"... or not in source"' in prompt
     assert '"institution_or_place":"... or not in source"' in prompt
     assert '"what_they_found":"... or not in source"' in prompt
+    assert '"concrete_detail":"... or not in source"' in prompt
     assert 'write exactly "not in source"' in prompt
     assert "Never infer, guess, combine, or invent a person, year, institution, place" in prompt
+    assert "concrete detail/scene/object" in prompt
 
 
 def test_exa_failure_degrades_to_seed_only_and_is_marked(tmp_path):

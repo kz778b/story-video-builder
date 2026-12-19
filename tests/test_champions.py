@@ -94,6 +94,10 @@ def test_judge_prompts_are_role_specific(tmp_path: Path):
         assert 'NOT fact-checking' in prompt
         assert 'validation_warnings and bucket_warnings' in prompt
         assert 'weakest point must be within your own role' in prompt
+        assert 'Anchor potential' in prompt
+        assert 'named people, years, places, numbers, and concrete scenes' in prompt
+        assert 'no anchor potential is weak even if curious' in prompt
+        assert 'Do not score numerically' in prompt
 
 
 def test_generation_prompt_contains_explicit_bucket_rules(tmp_path: Path):

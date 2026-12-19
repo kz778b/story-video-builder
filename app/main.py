@@ -584,17 +584,6 @@ def resume_script_stage(payload: dict[str, Any] | None = None) -> dict[str, Any]
             "estimate": script_service.estimate()}
 
 
-@app.post("/api/script/next-round", status_code=202)
-def next_script_round() -> dict[str, Any]:
-    try:
-        idea_id, run_id = script_service.begin_next_round()
-    except ScriptStageError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    WORKERS.submit(script_service.execute, idea_id, run_id)
-    return {"accepted": True, "idea_id": idea_id, "run_id": run_id,
-            "version_id": run_id, "estimate": script_service.estimate("next_round")}
-
-
 @app.post("/api/script/send-to-job", status_code=202)
 def send_stage_script_to_job(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     version_id = payload.get("version_id") if isinstance(payload, dict) else None

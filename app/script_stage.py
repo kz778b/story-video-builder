@@ -14,16 +14,16 @@ from .llm import LLM, sanitize_error
 from .research_pack import NOT_IN_SOURCE, ResearchPackStore, describe_error, failure_record
 from .settings import cost_usage_path
 
-STEPS = ("draft", "critique", "revision")
+STEPS = ("draft", "judge", "revision")
 STEP_LABELS_MY = {
     "draft": "မူကြမ်း ရေး",
-    "critique": "စစ်ဆေး",
+    "judge": "Taste judge စစ်ဆေး",
     "revision": "ပြင်ဆင်",
     "done": "ပြီးပါပြီ",
 }
 STEP_MESSAGES_MY = {
     "draft": "မူကြမ်း ရေးနေသည်…",
-    "critique": "စစ်ဆေးနေသည်…",
+    "judge": "Taste judge စစ်ဆေးနေသည်…",
     "revision": "ပြင်ဆင်နေသည်…",
 }
 IDLE_MESSAGE_MY = "အဆင်သင့်ပါ။"
@@ -32,7 +32,10 @@ MISSING_RESEARCH_MY = (
     "ဒီ idea အတွက် ပြီးမြောက်သော research pack နှင့် outline မရှိသေးပါ။ "
     "Research ကို အရင်လုပ်ပါ။"
 )
-MAX_ROUNDS = 2
+TARGET_SCORE = 7.0
+MAX_REVISIONS = 2
+MAX_ROUNDS = MAX_REVISIONS
+MAX_JUDGE_CALLS = 3
 TARGET_CHARS = 11000
 BAND_MIN = 9500
 BAND_MAX = 12500
@@ -43,15 +46,69 @@ DEFAULT_THINKING_BUDGET = 512
 SCRIPT_STALE_SECONDS = 10 * 60
 ESTIMATE_FALLBACK_USD = 0.15
 
+TASTE_PROFILE = (
+    "1. Concrete anchors everywhere: named person, year, place, number.\n"
+    "   Vague \"scientists found\" is a defect.\n"
+    "2. Abstract ideas shown as concrete object/scene; technical term\n"
+    "   kept, immediately followed by plain image/example.\n"
+    "3. Cause-effect chain, escalating layers; each section answers the\n"
+    "   previous question and raises a deeper one. No repetition/filler.\n"
+    "4. Speaking style is TBH Labs: natural spoken Burmese, light humour\n"
+    "   and occasional slang sparse, lively, short/medium sentences,\n"
+    "   never bookish essay voice.\n"
+    "5. Viewer inside it: second-person scenes, direct address,\n"
+    "   Myanmar-life texture where natural.\n"
+    "6. Root-cause reveal + reframe ending; viewer sees topic/life\n"
+    "   differently.\n"
+    "7. Honest limits; uncertainty plain, energy kept."
+)
+
+SCORING_GUIDE = (
+    "9-10: anchors dense, strong escalating chain, light TBH Labs voice, clear reframe.\n"
+    "7-8: publishable with minor patches.\n"
+    "5-6: correct but bookish or vague.\n"
+    "3-4: drags, repeats, or lectures.\n"
+    "0-2: wrong angle or invented facts."
+)
+
+_JUDGE_ASSUMPTION = ("judge", 16000, 4000)
+_REVISION_ASSUMPTION = ("revision", 20000, 12000)
+_DRAFT_ASSUMPTION = ("draft", 8000, 12000)
+
 _PLAN_ASSUMPTIONS: dict[str, tuple[tuple[str, int, int], ...]] = {
-    "full": (("draft", 8000, 12000), ("critique", 16000, 4000), ("revision", 20000, 12000)),
-    "next_round": (("critique", 16000, 4000), ("revision", 20000, 12000)),
-    "draft": (("draft", 8000, 12000), ("critique", 16000, 4000), ("revision", 20000, 12000)),
-    "critique": (("critique", 16000, 4000), ("revision", 20000, 12000)),
-    "revision": (("revision", 20000, 12000),),
+    # Worst case: draft + up to 3 judge + 2 targeted revisions.
+    "full": (
+        _DRAFT_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+        _REVISION_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+        _REVISION_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+    ),
+    "draft": (
+        _DRAFT_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+        _REVISION_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+        _REVISION_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+    ),
+    "judge": (
+        _JUDGE_ASSUMPTION,
+        _REVISION_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+        _REVISION_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+    ),
+    "revision": (
+        _REVISION_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+        _REVISION_ASSUMPTION,
+        _JUDGE_ASSUMPTION,
+    ),
 }
 
-CATEGORY_FIELDS = (
+_LEGACY_CATEGORY_KEYS = (
     "weak_hook",
     "repetition_drag",
     "unsupported_facts",
@@ -63,39 +120,32 @@ CATEGORY_FIELDS = (
     "lack_of_lightness",
     "missing_named_reference",
 )
-
-_ALIASES: dict[str, tuple[str, ...]] = {
-    "weak_hook": ("weak_hook", "hook", "opening", "slow_opening", "weak_opening", "hook_issues",
-                  "weak_hook_issues", "weak_hooks", "slow_openings"),
-    "repetition_drag": ("repetition_drag", "repetition", "drag", "pacing", "repeat", "repetition_issues",
-                        "escalation", "non_escalation", "sections_that_repeat",
-                        "repetition_or_drag", "repeat_drag"),
-    "unsupported_facts": ("unsupported_facts", "unsupported_claims", "facts_not_supported", "unsupported",
-                          "evidence_issues", "fact_issues", "unsupported_fact_issues",
-                          "facts_not_in_pack", "not_supported_by_pack", "claims_not_supported"),
-    "uncertainty_as_fact": ("uncertainty_as_fact", "uncertainties_as_fact", "uncertainty_claims",
-                            "uncertainty_issues", "uncertainty", "uncertainty_stated_as_fact",
-                            "uncertainties_stated_as_fact"),
-    "forbidden_copied": ("forbidden_copied", "forbidden", "forbidden_structure", "copied_structure",
-                         "source_copy", "forbidden_issues", "forbidden_copy",
-                         "forbidden_structure_copied", "copied_forbidden"),
-    "length_problems": ("length_problems", "length", "section_lengths", "length_issues", "lengths",
-                        "section_length_problems", "length_problems_per_section"),
-    "bookish_phrasing": ("bookish_phrasing", "bookish", "bookish_sentences", "bookish_language",
-                         "formal_phrasing", "formal_sentences", "essay_like_phrasing",
-                         "bookish_or_formal_phrasing", "stiff_phrasing"),
-    "unexplained_terms": ("unexplained_terms", "unexplained_technical_terms", "technical_terms",
-                          "technical_jargon", "jargon", "unexplained_jargon", "term_explanations",
-                          "missing_term_explanations", "unexplained_concepts"),
-    "lack_of_lightness": ("lack_of_lightness", "lightness", "too_heavy", "heavy_tone",
-                          "lack_of_humour", "lack_of_humor", "missing_lightness", "no_humour",
-                          "no_humor", "humour_and_slang", "humor_and_slang"),
-    "missing_named_reference": ("missing_named_reference", "missing_named_references",
-                                "missing_reference", "missing_references", "missing_citation",
-                                "missing_citations", "unnamed_research", "missing_researcher",
-                                "named_references", "missing_source_reference"),
+_LEGACY_CATEGORY_ALIASES = {
+    *_LEGACY_CATEGORY_KEYS,
+    "hook", "weak_hooks", "weak_opening", "slow_opening", "hook_issues", "weak_hook_issues",
+    "hook_issues", "slow_openings",
+    "repetition", "drag", "pacing", "repeat", "repetition_issues", "escalation",
+    "non_escalation", "sections_that_repeat", "repetition_or_drag", "repeat_drag",
+    "unsupported_claims", "facts_not_supported", "unsupported", "evidence_issues",
+    "fact_issues", "unsupported_fact_issues", "facts_not_in_pack", "not_supported_by_pack",
+    "claims_not_supported",
+    "uncertainties_as_fact", "uncertainty_claims", "uncertainty_issues", "uncertainty",
+    "uncertainty_stated_as_fact", "uncertainties_stated_as_fact",
+    "forbidden", "forbidden_structure", "copied_structure", "source_copy", "forbidden_issues",
+    "forbidden_copy", "forbidden_structure_copied", "copied_forbidden",
+    "length", "section_lengths", "length_issues", "lengths", "section_length_problems",
+    "length_problems_per_section",
+    "bookish", "bookish_sentences", "bookish_language", "formal_phrasing", "formal_sentences",
+    "essay_like_phrasing", "bookish_or_formal_phrasing", "stiff_phrasing",
+    "unexplained_technical_terms", "technical_terms", "technical_jargon", "jargon",
+    "unexplained_jargon", "term_explanations", "missing_term_explanations",
+    "unexplained_concepts",
+    "lightness", "too_heavy", "heavy_tone", "lack_of_humour", "lack_of_humor",
+    "missing_lightness", "no_humour", "no_humor", "humour_and_slang", "humor_and_slang",
+    "missing_named_references", "missing_reference", "missing_references", "missing_citation",
+    "missing_citations", "unnamed_research", "missing_researcher", "named_references",
+    "missing_source_reference",
 }
-_KEY_TO_FIELD = {alias: field for field, aliases in _ALIASES.items() for alias in aliases}
 
 
 class ScriptStageError(RuntimeError):
@@ -159,7 +209,8 @@ def _as_text(value: Any) -> str:
     if isinstance(value, list):
         return " · ".join(part for part in (_as_text(item) for item in value) if part)
     if isinstance(value, dict):
-        return _clean(_pick(value, "text", "problem", "issue", "summary", "message", "fix", default=""))
+        return _clean(_pick(value, "text", "problem", "issue", "summary", "message", "fix",
+                            "rule", "quote", default=""))
     return _clean(value)
 
 
@@ -186,7 +237,7 @@ def _text_list(value: Any) -> list[str]:
 
 
 def check_length_band(text: Any) -> dict[str, Any]:
-    """Check the Task 016 length band (9,500-12,500 characters around 11,000)."""
+    """Check the length band (9,500-12,500 characters around 11,000)."""
     char_count = len(str(text or ""))
     return {
         "target_chars": TARGET_CHARS,
@@ -206,224 +257,193 @@ def length_band_warning(check: dict[str, Any]) -> str:
     )
 
 
-def _area_for(raw: Any) -> str:
-    key = str(raw or "").strip()
-    key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
-    key = re.sub(r"[\s\-/]+", "_", key.lower())
-    return _KEY_TO_FIELD.get(key, "")
-
-
-def _normalize_issue(item: Any, default_area: str) -> list[dict[str, str]]:
+def _normalize_defect(item: Any, default_rule: str = "general") -> list[dict[str, str]]:
     if item is None:
         return []
     if isinstance(item, str):
         text = _clean(item)
-        return [{"area": default_area, "problem": text, "evidence": "", "fix": ""}] if text else []
+        return [{"quote": "", "rule": text or default_rule, "fix": ""}] if text else []
     if isinstance(item, list):
         output: list[dict[str, str]] = []
         for sub in item:
-            output.extend(_normalize_issue(sub, default_area))
+            output.extend(_normalize_defect(sub, default_rule))
         return output
     if not isinstance(item, dict):
         return []
-    for key in ("issues", "problems", "items", "findings", "examples", "details"):
+    for key in ("defects", "issues", "problems", "items", "findings", "examples", "details"):
         nested = item.get(key)
         if isinstance(nested, (list, dict)):
-            return _normalize_issue(nested, default_area)
-    area_raw = _pick(item, "area", "category", "section", "field", "type", default="")
-    area = _area_for(area_raw) or default_area
-    problem = _pick(item, "problem", "issue", "description", "text", "message", "detail",
-                    "finding", "summary", "quote", "line", default="")
-    evidence = _pick(item, "evidence", "quote", "quoted_line", "line", "lines", "excerpt",
-                     "example", "example_lines", "location", default="")
+            return _normalize_defect(nested, default_rule)
+    quote = _pick(item, "quote", "quoted_line", "evidence", "line", "lines", "excerpt",
+                  "example", "example_lines", "location", default="")
+    explicit_rule = _pick(item, "rule", "rule_broken", "rule_violated", "category", "area",
+                          "type", default="")
+    problem = _pick(item, "problem", "issue", "description", "finding", "summary", "reason",
+                    default="")
     fix = _pick(item, "fix", "instruction", "suggestion", "recommendation", "action", "change",
                 "how_to_fix", "concrete_fix", "revision_instruction", default="")
+    quote_text = _as_text(quote)
+    explicit_rule_text = _as_text(explicit_rule)
     problem_text = _as_text(problem)
-    evidence_text = _as_text(evidence)
+    if explicit_rule_text:
+        rule_text = explicit_rule_text
+    elif default_rule not in ("", "general") and problem_text:
+        rule_text = default_rule
+    else:
+        rule_text = problem_text or default_rule
     fix_text = _as_text(fix)
-    if not (problem_text or evidence_text or fix_text):
+    if not (quote_text or rule_text or fix_text):
         return []
-    if not problem_text and evidence_text:
-        problem_text = evidence_text
-    return [{"area": area, "problem": problem_text, "evidence": evidence_text, "fix": fix_text}]
+    if not rule_text:
+        rule_text = default_rule
+    return [{"quote": quote_text, "rule": rule_text, "fix": fix_text}]
 
 
-def _issues_from_value(value: Any, default_area: str) -> list[dict[str, str]]:
-    if value is None:
-        return []
-    if isinstance(value, list):
-        output: list[dict[str, str]] = []
-        for item in value:
-            output.extend(_normalize_issue(item, default_area))
-        return output
-    return _normalize_issue(value, default_area)
+def _parse_score(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        match = re.search(r"-?\d+(?:\.\d+)?", value)
+        if not match:
+            return None
+        number = float(match.group(0))
+    else:
+        return None
+    if number != number or number < 0:
+        return None
+    return min(10.0, round(number, 2))
 
 
-def parse_critique(text: Any) -> dict[str, Any]:
-    """Parse structured critique JSON tolerantly (fenced, list or alternate keys)."""
+def parse_judgement(text: Any) -> dict[str, Any]:
+    """Parse taste judge JSON tolerantly: score 0-10, defects, strengths."""
     raw = str(text or "").strip()
     if not raw:
-        raise ValueError("Critique ဗလာဖြစ်နေပါသည်။")
+        raise ValueError("Taste judge အဖြေ ဗလာဖြစ်နေပါသည်။")
     data = _extract_json(raw)
     if isinstance(data, list):
-        data = {"issues": data}
+        data = {"defects": data}
     if isinstance(data, dict):
-        for wrapper in ("critique", "result", "data", "advice", "review", "feedback"):
+        for wrapper in ("judgement", "judgment", "result", "data", "review", "feedback", "evaluation"):
             value = data.get(wrapper)
             if isinstance(value, (dict, list)):
                 data = value
                 break
         if isinstance(data, list):
-            data = {"issues": data}
+            data = {"defects": data}
     if not isinstance(data, dict):
-        raise ValueError("Critique ပုံစံ မမှန်ပါ")
+        raise ValueError("Taste judge ပုံစံ မမှန်ပါ")
 
-    categorized: dict[str, list[dict[str, str]]] = {field: [] for field in CATEGORY_FIELDS}
-    for key, value in data.items():
-        field = _area_for(key)
-        if field:
-            categorized[field].extend(_issues_from_value(value, field))
-
-    standalone: list[dict[str, str]] = []
-    for key, value in data.items():
-        lowered = re.sub(r"[\s\-]+", "_", str(key).strip().lower())
-        if lowered in ("issues", "problems", "findings", "items", "critique_items", "suggestions",
-                       "notes", "review_items"):
-            standalone.extend(_issues_from_value(value, "general"))
-
-    all_issues: list[dict[str, str]] = []
-    seen: set[tuple[str, str, str, str]] = set()
-
-    def add(issue: dict[str, str], include_category: bool) -> None:
-        issue = {**issue, "area": _area_for(issue.get("area")) or issue.get("area") or "general"}
-        marker = (issue["area"], issue["problem"], issue["evidence"], issue["fix"])
-        if marker in seen:
-            return
-        seen.add(marker)
-        all_issues.append(issue)
-        if include_category and issue["area"] in categorized:
-            if issue not in categorized[issue["area"]]:
-                categorized[issue["area"]].append(issue)
-
-    for field in CATEGORY_FIELDS:
-        for issue in categorized[field]:
-            add(issue, False)
-    for issue in standalone:
-        add(issue, True)
-
-    fixes_field: list[str] = []
-    for key in ("fixes", "fix_instructions", "instructions", "revision_instructions", "actions"):
+    score = _parse_score(_pick(data, "score", "rating", "grade", "overall_score",
+                               "taste_score", "points", default=None))
+    defects: list[dict[str, str]] = []
+    for key in ("defects", "issues", "problems", "findings", "rule_breaks", "violations",
+                "critique_items", "suggestions", "notes", "review_items"):
         if key in data:
-            fixes_field.extend(_text_list(data[key]))
-    if fixes_field:
-        missing = [issue for issue in all_issues if not issue.get("fix")]
-        if len(fixes_field) == len(missing):
-            for issue, fix in zip(missing, fixes_field):
-                issue["fix"] = fix
-
-    fixes: list[str] = []
-    for issue in all_issues:
-        fix = issue.get("fix")
-        if fix and fix not in fixes:
-            fixes.append(fix)
-    for fix in fixes_field:
-        if fix and fix not in fixes:
-            fixes.append(fix)
-
-    summary = _as_text(_pick(data, "summary_my", "summary", "overall", "overview", "comment",
-                             "general_comment", default=""))
-    if not summary:
-        problems = [issue["problem"] for issue in all_issues if issue.get("problem")]
-        summary = " · ".join(problems[:3]) if problems else "စစ်ဆေးချက် ပြီးပါပြီ။"
+            defects.extend(_normalize_defect(data[key], "general"))
+    for key, value in data.items():
+        lowered = re.sub(r"[\s\-/]+", "_", str(key).strip().lower())
+        if lowered in _LEGACY_CATEGORY_ALIASES:
+            defects.extend(_normalize_defect(value, lowered))
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for defect in defects:
+        marker = (defect.get("quote", ""), defect.get("rule", ""), defect.get("fix", ""))
+        if marker in seen:
+            continue
+        seen.add(marker)
+        deduped.append(defect)
 
     strengths: list[str] = []
-    for key in ("strengths", "good", "fine", "ok_areas", "works", "positives", "keep"):
+    for key in ("strengths", "good", "positives", "keep", "works", "fine"):
         if key in data:
             for item in _text_list(data[key]):
                 if item not in strengths:
                     strengths.append(item)
 
-    result: dict[str, Any] = {
-        "summary_my": summary,
-        "issues": all_issues,
-        "fixes": fixes,
+    summary = _as_text(_pick(data, "summary_my", "summary", "overall", "overview",
+                             "comment", "verdict", "general_comment", default=""))
+    if not summary:
+        if deduped:
+            summary = " · ".join(defect["rule"] for defect in deduped[:3] if defect.get("rule"))
+        else:
+            summary = "Taste judge စစ်ဆေးချက် ပြီးပါပြီ။"
+
+    return {
+        "score": score,
+        "defects": deduped,
         "strengths": strengths,
+        "summary_my": summary,
         "raw_text": raw,
     }
-    for field in CATEGORY_FIELDS:
-        result[field] = categorized[field]
-    return result
 
 
-def fallback_critique(raw_text: Any, error: Any) -> dict[str, Any]:
-    """Keep unparsable critique text so revision can still proceed."""
+def fallback_judgement(raw_text: Any, error: Any) -> dict[str, Any]:
+    """Keep unparsable judge output so one revision can still proceed."""
     raw = str(raw_text or "")
     return {
+        "score": None,
+        "defects": [],
+        "strengths": [],
         "summary_my": (
-            "Critique ကို JSON ပုံစံအဖြစ် ဖတ်၍မရပါ။ မူရင်း critique စာသားကို သိမ်းထားပြီး "
+            "Taste judge အဖြေကို JSON ပုံစံအဖြစ် ဖတ်၍မရပါ။ မူရင်းစာသားကို သိမ်းထားပြီး "
             "ပြင်ဆင်မှုကို ဆက်လုပ်ပါမည်။"
         ),
-        "issues": [],
-        "fixes": [],
-        "strengths": [],
-        "weak_hook": [],
-        "repetition_drag": [],
-        "unsupported_facts": [],
-        "uncertainty_as_fact": [],
-        "forbidden_copied": [],
-        "length_problems": [],
-        "bookish_phrasing": [],
-        "unexplained_terms": [],
-        "lack_of_lightness": [],
-        "missing_named_reference": [],
         "raw_text": raw,
         "parse_failed": True,
         "parse_error": sanitize_error(str(error)),
     }
 
 
-def apply_length_critique(critique_data: dict[str, Any], draft_text: str) -> dict[str, Any]:
-    """Flag an out-of-band total length even if the model omitted it."""
+def apply_length_judgement(judgement_data: dict[str, Any], draft_text: str) -> dict[str, Any]:
+    """Judge must flag total length outside the 9,500-12,500 band."""
     band = check_length_band(draft_text)
-    critique_data["draft_char_count"] = band["char_count"]
-    critique_data["length_in_band"] = band["in_band"]
+    judgement_data["draft_char_count"] = band["char_count"]
+    judgement_data["length_in_band"] = band["in_band"]
     if band["in_band"]:
-        return critique_data
-    existing = critique_data.get("length_problems")
-    existing = existing if isinstance(existing, list) else []
+        return judgement_data
+    defects = judgement_data.get("defects")
+    defects = defects if isinstance(defects, list) else []
 
     def already_flagged(item: Any) -> bool:
         if not isinstance(item, dict):
             return False
-        text = " ".join(str(item.get(key, "")) for key in ("problem", "evidence", "fix"))
+        text = " ".join(str(item.get(key, "")) for key in ("quote", "rule", "fix"))
         return (f"{band['char_count']:,}" in text or "9,500" in text or "12,500" in text
                 or str(band["char_count"]) in text)
 
-    if not any(already_flagged(item) for item in existing):
-        issue = {
-            "area": "length_problems",
-            "problem": (
-                f"စုစုပေါင်း စာလုံးရေ {band['char_count']:,} သည် သတ်မှတ် band "
-                f"{band['min_chars']:,}-{band['max_chars']:,} ပြင်ပဖြစ်သည်။"
+    if not any(already_flagged(item) for item in defects):
+        defects.append({
+            "quote": f"Total length: {band['char_count']:,} characters",
+            "rule": (
+                f"Length outside the {band['min_chars']:,}-{band['max_chars']:,} character band "
+                f"(target about {TARGET_CHARS:,} characters)."
             ),
-            "evidence": f"စုစုပေါင်း စာလုံးရေ {band['char_count']:,}",
             "fix": (
-                f"စုစုပေါင်း စာလုံးရေ {TARGET_CHARS:,} ခန့် "
-                f"({band['min_chars']:,}-{band['max_chars']:,}) ဖြစ်အောင် ဖြတ်တောက်/ဖြည့်စွက်ပါ။"
+                f"Adjust the total length from {band['char_count']:,} to about {TARGET_CHARS:,} "
+                f"characters ({band['min_chars']:,}-{band['max_chars']:,})."
             ),
-        }
-        existing.append(issue)
-        critique_data["length_problems"] = existing
-        issues = critique_data.get("issues")
-        issues = issues if isinstance(issues, list) else []
-        issues.append(issue)
-        critique_data["issues"] = issues
-        fixes = critique_data.get("fixes")
-        fixes = fixes if isinstance(fixes, list) else []
-        if issue["fix"] not in fixes:
-            fixes.append(issue["fix"])
-        critique_data["fixes"] = fixes
-    return critique_data
+        })
+        judgement_data["defects"] = defects
+    return judgement_data
+
+
+# Backward-compatible names for existing imports.
+def parse_critique(text: Any) -> dict[str, Any]:
+    return parse_judgement(text)
+
+
+def fallback_critique(raw_text: Any, error: Any) -> dict[str, Any]:
+    return fallback_judgement(raw_text, error)
+
+
+def apply_length_critique(critique_data: dict[str, Any], draft_text: str) -> dict[str, Any]:
+    return apply_length_judgement(critique_data, draft_text)
+
+
+parse_judge = parse_judgement
+fallback_judge = fallback_judgement
 
 
 class ScriptStageStore:
@@ -467,7 +487,7 @@ def _card_info(card: dict[str, Any]) -> dict[str, Any]:
 
 
 def _named_references(pack: dict[str, Any]) -> list[dict[str, str]]:
-    """Return only evidence items where the source actually supplied a named detail."""
+    """Return only evidence items where the source actually supplied an anchor."""
     references: list[dict[str, str]] = []
     evidence = pack.get("evidence") if isinstance(pack.get("evidence"), list) else []
     for item in evidence:
@@ -475,11 +495,16 @@ def _named_references(pack: dict[str, Any]) -> list[dict[str, str]]:
             continue
         fields = {
             key: _clean(item.get(key))
-            for key in ("named_people", "year", "institution_or_place", "what_they_found")
+            for key in ("named_people", "year", "institution_or_place", "what_they_found",
+                        "concrete_detail")
         }
         if any(value and value.lower() != NOT_IN_SOURCE for value in fields.values()):
             references.append({"fact": _clean(item.get("fact")), **fields})
     return references
+
+
+def _pack_anchors(pack: dict[str, Any]) -> list[dict[str, str]]:
+    return _named_references(pack)
 
 
 def _stub_narration(card: dict[str, Any], outline: dict[str, Any], *, round_no: int = 1,
@@ -534,24 +559,25 @@ def _stub_narration(card: dict[str, Any], outline: dict[str, Any], *, round_no: 
     return text
 
 
-def _stub_critique() -> dict[str, Any]:
-    issue = {
-        "area": "repetition_drag",
-        "problem": "အလယ်ပိုင်းတွင် ထပ်ခါတလဲလဲ ရှင်းလင်းချက် အနည်းငယ်ရှိသည်။",
-        "evidence": "",
-        "fix": "ထပ်နေသော စာကြောင်းများကို ချုံ့ပြီး အသစ်သော ဥပမာတစ်ခု ထည့်ပါ။",
-    }
+def _stub_judgement(revision_index: int) -> dict[str, Any]:
+    if revision_index == 0:
+        defect = {
+            "quote": "အလယ်ပိုင်း",
+            "rule": "repetition_drag: အလယ်ပိုင်းတွင် ထပ်ခါတလဲလဲ ရှင်းလင်းချက် အနည်းငယ်ရှိသည်။",
+            "fix": "ထပ်နေသော စာကြောင်းများကို ချုံ့ပြီး အသစ်သော ဥပမာတစ်ခု ထည့်ပါ။",
+        }
+        return {
+            "score": 6.0,
+            "summary_my": "ဖွဲ့စည်းပုံနှင့် အရှည် ကောင်းမွန်ပါသည်။ အချို့နေရာ ထပ်နေမှုကို အနည်းငယ် ချုံ့ရန် လိုပါသည်။",
+            "defects": [defect],
+            "strengths": ["အစပိုင်း hook နှင့် အဆုံးသတ်က ရှင်းလင်းပါသည်။"],
+            "raw_text": "",
+        }
     return {
-        "summary_my": "ဖွဲ့စည်းပုံနှင့် အရှည် ကောင်းမွန်ပါသည်။ အချို့နေရာ ထပ်နေမှုကို အနည်းငယ် ချုံ့ရန် လိုပါသည်။",
-        "weak_hook": [],
-        "repetition_drag": [issue],
-        "unsupported_facts": [],
-        "uncertainty_as_fact": [],
-        "forbidden_copied": [],
-        "length_problems": [],
-        "fixes": [issue["fix"]],
-        "strengths": ["အစပိုင်း hook နှင့် အဆုံးသတ်က ရှင်းလင်းပါသည်။"],
-        "issues": [issue],
+        "score": 8.0,
+        "summary_my": "Target score ရပါပြီ။ ပေါ့ပါးပြီး ရှင်းလင်းပါသည်။",
+        "defects": [],
+        "strengths": ["Hook နှင့် cause-effect ကွင်းဆက် ကောင်းသည်။"],
         "raw_text": "",
     }
 
@@ -643,6 +669,12 @@ class ScriptStageService:
 
     # ---------- estimate / cost ----------
 
+    @staticmethod
+    def _model_for_role(roles: dict[str, Any], role: str) -> Any:
+        if role == "judge":
+            return roles.get("judge") or roles.get("critique")
+        return roles.get(role)
+
     def estimate(self, plan: str = "full") -> dict[str, Any]:
         plan = plan if plan in _PLAN_ASSUMPTIONS else "full"
         assumptions = _PLAN_ASSUMPTIONS[plan]
@@ -652,7 +684,10 @@ class ScriptStageService:
         base = {
             "plan": plan,
             "model_calls": len(assumptions),
-            "roles": {role: roles.get(role) for role, _, _ in assumptions},
+            "worst_case": plan in ("full", "draft"),
+            "max_judge_calls": MAX_JUDGE_CALLS,
+            "max_revision_calls": MAX_REVISIONS,
+            "roles": {role: self._model_for_role(roles, role) for role, _, _ in assumptions},
             "assumptions": [
                 {"role": role, "input_tokens": input_tokens, "output_tokens": output_tokens}
                 for role, input_tokens, output_tokens in assumptions
@@ -662,7 +697,7 @@ class ScriptStageService:
             return {**base, "estimated_cost_usd": 0.0, "mode": "stub"}
         total = 0.0
         for role, input_tokens, output_tokens in assumptions:
-            model = roles.get(role)
+            model = self._model_for_role(roles, role)
             price = prices.get(model) if model else None
             if isinstance(price, dict):
                 total += input_tokens * float(price.get("prompt", 0)) + output_tokens * float(price.get("completion", 0))
@@ -713,8 +748,8 @@ class ScriptStageService:
 
     @staticmethod
     def _has_content(run: dict[str, Any]) -> bool:
-        return bool(run.get("draft_version_id") or run.get("critique_id") or run.get("revision_version_id")
-                    or run.get("base_version_id"))
+        return bool(run.get("draft_version_id") or run.get("current_version_id")
+                    or run.get("judgement_ids") or run.get("revision_version_ids"))
 
     def _find_run(self, document: dict[str, Any], run_id: str | None = None) -> dict[str, Any]:
         runs = [item for item in document.get("runs", []) if isinstance(item, dict)]
@@ -739,13 +774,88 @@ class ScriptStageService:
                 return version
         return None
 
-    def _find_critique(self, document: dict[str, Any], critique_id: Any) -> dict[str, Any] | None:
-        if not critique_id:
+    def _find_judgement(self, document: dict[str, Any], judgement_id: Any) -> dict[str, Any] | None:
+        if not judgement_id:
             return None
-        for critique in document.get("critiques", []):
-            if isinstance(critique, dict) and critique.get("id") == critique_id:
-                return critique
+        for judgement in document.get("judgements", []):
+            if isinstance(judgement, dict) and judgement.get("id") == judgement_id:
+                return judgement
         return None
+
+    @staticmethod
+    def _versions(document: dict[str, Any]) -> list[dict[str, Any]]:
+        return [item for item in document.get("versions", [])
+                if isinstance(item, dict) and item.get("kind") in ("draft", "revision")]
+
+    @staticmethod
+    def _version_score(version: dict[str, Any]) -> float | None:
+        value = version.get("score")
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _best_score(cls, versions: list[dict[str, Any]]) -> float | None:
+        scores = [score for score in (cls._version_score(v) for v in versions) if score is not None]
+        return max(scores) if scores else None
+
+    @classmethod
+    def _recommended_version(cls, document: dict[str, Any]) -> dict[str, Any] | None:
+        versions = cls._versions(document)
+        if not versions:
+            return None
+        scored: list[tuple[float, int, dict[str, Any]]] = []
+        for version in versions:
+            score = cls._version_score(version)
+            if score is None:
+                continue
+            try:
+                number = int(version.get("version_number") or 0)
+            except (TypeError, ValueError):
+                number = 0
+            scored.append((score, number, version))
+        if scored:
+            return max(scored, key=lambda item: (item[0], item[1]))[2]
+        def number(version: dict[str, Any]) -> int:
+            try:
+                return int(version.get("version_number") or 0)
+            except (TypeError, ValueError):
+                return 0
+        return max(versions, key=number)
+
+    def _progress_payload(self, document: dict[str, Any], run: dict[str, Any] | None, *,
+                          running: bool, state: str, step: str, message_my: str,
+                          error_my: str = "", error_reason_my: str = "",
+                          error_detail: str = "") -> dict[str, Any]:
+        versions = self._versions(document)
+        best = self._best_score(versions)
+        recommended = self._recommended_version(document)
+        run = run or {}
+        return {
+            "state": state,
+            "running": running,
+            "run_id": run.get("id"),
+            "version_id": run.get("id"),
+            "round": run.get("round", 1),
+            "step": step,
+            "step_label_my": STEP_LABELS_MY.get(step, step),
+            "message_my": message_my,
+            "judge_calls": len(run.get("judgement_ids") or []),
+            "max_judge_calls": MAX_JUDGE_CALLS,
+            "revisions_done": len(run.get("revision_version_ids") or []),
+            "max_revisions": MAX_REVISIONS,
+            "target_score": TARGET_SCORE,
+            "best_score": best,
+            "recommended_version_id": recommended.get("id") if recommended else None,
+            "target_reached": bool(best is not None and best >= TARGET_SCORE),
+            "error_my": error_my,
+            "error_reason_my": error_reason_my,
+            "error_detail": error_detail,
+            "updated_at": utc_now(),
+        }
 
     def recover_stale(self, idea_id: str, document: dict[str, Any] | None = None) -> bool:
         document = document or self.store.load(idea_id)
@@ -758,15 +868,16 @@ class ScriptStageService:
         except ScriptStageError:
             run = None
         step = str(progress.get("step") or "")
+        if step == "critique":
+            step = "judge"
         if not isinstance(run, dict):
             document["error_my"] = ""
             document["error_reason_my"] = ""
             document["error_detail"] = ""
-            document["progress"] = {
-                **progress, "running": False, "state": "stale", "error_my": "", "error_reason_my": "",
-                "error_detail": "", "message_my": "အရင် script run ပြတ်တောက်သွားပါသည်။ ပြန်စနိုင်ပါပြီ။",
-                "updated_at": utc_now(),
-            }
+            document["progress"] = self._progress_payload(
+                document, None, running=False, state="stale", step="",
+                message_my="အရင် script run ပြတ်တောက်သွားပါသည်။ ပြန်စနိုင်ပါပြီ။",
+            )
             document["updated_at"] = utc_now()
             self.store.save(document)
             return True
@@ -788,11 +899,10 @@ class ScriptStageService:
             document["error_my"] = message
             document["error_reason_my"] = message
             document["error_detail"] = ""
-        document["progress"] = {
-            **progress, "running": False, "state": "stale", "error_my": "", "error_reason_my": "",
-            "error_detail": "", "message_my": "အရင် script run ပြတ်တောက်သွားပါသည်။ ပြန်စနိုင်ပါပြီ။",
-            "updated_at": utc_now(),
-        }
+        document["progress"] = self._progress_payload(
+            document, run, running=False, state="stale", step=step,
+            message_my="အရင် script run ပြတ်တောက်သွားပါသည်။ ပြန်စနိုင်ပါပြီ။",
+        )
         document["updated_at"] = utc_now()
         self.store.save(document)
         return True
@@ -800,11 +910,12 @@ class ScriptStageService:
     # ---------- lifecycle ----------
 
     def _begin_document_common(self, document: dict[str, Any], idea_id: str, card: dict[str, Any],
-                               research: dict[str, Any], progress: dict[str, Any]) -> None:
+                               research: dict[str, Any], run: dict[str, Any], *, step: str,
+                               message_my: str) -> None:
         document.setdefault("idea_id", idea_id)
         document.setdefault("created_at", utc_now())
         document.setdefault("versions", [])
-        document.setdefault("critiques", [])
+        document.setdefault("judgements", [])
         document.setdefault("runs", [])
         document["champion"] = card
         document["research_version_id"] = research.get("id")
@@ -812,23 +923,17 @@ class ScriptStageService:
         document["error_my"] = ""
         document["error_reason_my"] = ""
         document["error_detail"] = ""
-        document["progress"] = {
-            "state": "running", "running": True, "run_id": progress.get("run_id"),
-            "version_id": progress.get("run_id"), "round": progress.get("round", 1),
-            "step": progress.get("step"), "step_label_my": STEP_LABELS_MY.get(progress.get("step"), ""),
-            "message_my": progress.get("message_my") or STEP_MESSAGES_MY.get(progress.get("step"), ""),
-            "error_my": "", "error_reason_my": "", "error_detail": "",
-            "updated_at": utc_now(), **{k: v for k, v in progress.items()
-                                        if k not in ("step", "message_my", "run_id", "round")},
-        }
+        document["progress"] = self._progress_payload(
+            document, run, running=True, state="running", step=step, message_my=message_my,
+        )
 
-    def _new_run(self, document: dict[str, Any], idea_id: str, run_id: str, *, round_no: int,
+    def _new_run(self, document: dict[str, Any], idea_id: str, run_id: str, *,
                  research_id: str, prior_cost: float, estimate_plan: str, **extra: Any) -> dict[str, Any]:
         run = {
             "id": run_id,
             "run_id": run_id,
             "seq": len(document.get("runs", [])) + 1,
-            "round": round_no,
+            "round": 1,
             "created_at": utc_now(),
             "finished_at": None,
             "status": "running",
@@ -838,11 +943,21 @@ class ScriptStageService:
             "resume_from": "full",
             "based_on_run_id": None,
             "research_version_id": research_id,
-            "base_version_id": None,
             "draft_version_id": None,
-            "critique_id": None,
-            "critique_target_version_id": None,
-            "revision_version_id": None,
+            "current_version_id": None,
+            "revision_version_ids": [],
+            "judgement_ids": [],
+            "judged_version_ids": [],
+            "last_judgement_id": None,
+            "last_score": None,
+            "last_parse_failed": False,
+            "last_has_raw": False,
+            "last_has_guidance": False,
+            "revisions_done": 0,
+            "target_reached": False,
+            "verdict": None,
+            "recommended_version_id": None,
+            "best_score": None,
             "failures": [],
             "failed_calls": [],
             "warnings": [],
@@ -880,23 +995,22 @@ class ScriptStageService:
             runs = document.get("runs") if isinstance(document.get("runs"), list) else []
             latest = runs[-1] if runs and isinstance(runs[-1], dict) else None
             if latest and latest.get("status") == "complete":
-                if int(latest.get("round") or 1) < MAX_ROUNDS:
-                    raise ScriptStageError(
-                        "Script ရှိပြီးသားဖြစ်ပါသည်။ 'နောက်တစ်ကြိမ် စစ်ဆေးပြင်ဆင်မယ်' ကို နှိပ်ပါ။"
-                    )
-                raise ScriptStageError("စစ်ဆေးပြင်ဆင်မှု အများဆုံး ၂ ကြိမ် ပြည့်သွားပါပြီ။")
+                raise ScriptStageError(
+                    "Script ရှိပြီးသားဖြစ်ပါသည်။ Version များကို ကြည့်ပြီး Job သို့ ပို့နိုင်ပါသည်။"
+                )
             if latest and latest.get("status") in ("running", "partial", "failed"):
                 if self.resume_plan(latest):
                     raise ScriptStageError("မပြီးသေးသော script run ရှိပါသည်။ 'ပြန်စမယ်' ကို နှိပ်ပါ။")
-                raise ScriptStageError("မပြီးဆုံးသေးသော script run ရှိပါသည်။ ပြီးအောင်စောင့်ပါ။")
+                raise ScriptStageError("မပြီးဆုံးသေးသော script run ရှိပါသည်။ ပြန်စရန် resume ကို နှိပ်ပါ။")
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
             run_id = f"script:{idea_id}:{stamp}"
-            run = self._new_run(document, idea_id, run_id, round_no=1, research_id=str(research.get("id")),
+            run = self._new_run(document, idea_id, run_id, research_id=str(research.get("id")),
                                 prior_cost=self._prior_cost(runs), estimate_plan="full")
             document["current_run_id"] = run_id
-            self._begin_document_common(document, idea_id, card, research, {
-                "run_id": run_id, "round": 1, "step": "draft", "message_my": STEP_MESSAGES_MY["draft"],
-            })
+            self._begin_document_common(
+                document, idea_id, card, research, run,
+                step="draft", message_my=STEP_MESSAGES_MY["draft"],
+            )
             self.store.save(document)
         return idea_id, run_id
 
@@ -907,40 +1021,45 @@ class ScriptStageService:
 
     @staticmethod
     def _next_step(run: dict[str, Any]) -> str | None:
-        round_no = int(run.get("round") or 1)
-        if round_no >= 2:
-            if not run.get("critique_id"):
-                return "critique"
-            if not run.get("revision_version_id"):
-                return "revision"
-            return None
         if not run.get("draft_version_id"):
             return "draft"
-        if not run.get("critique_id"):
-            return "critique"
-        if not run.get("revision_version_id"):
-            return "revision"
-        return None
+        current_id = run.get("current_version_id") or run.get("draft_version_id")
+        if not current_id:
+            return "draft"
+        judged = [str(item) for item in run.get("judged_version_ids", []) if item]
+        if current_id not in judged:
+            return "judge"
+        score = run.get("last_score")
+        if score is not None:
+            try:
+                if float(score) >= TARGET_SCORE:
+                    return None
+            except (TypeError, ValueError):
+                pass
+        elif not run.get("last_has_guidance"):
+            return None
+        revisions = run.get("revision_version_ids") or []
+        if len(revisions) >= MAX_REVISIONS:
+            return None
+        if not run.get("last_judgement_id"):
+            return None
+        return "revision"
 
     @staticmethod
     def resume_plan(run: dict[str, Any] | None) -> str | None:
         """Return the step a failed/partial run can resume from, if any."""
         if not isinstance(run, dict) or run.get("status") == "complete":
             return None
-        plan = ScriptStageService._next_step(run)
-        if plan is None:
+        step = ScriptStageService._next_step(run)
+        if step is None:
             return None
-        if int(run.get("round") or 1) >= 2:
-            if not run.get("base_version_id"):
+        if step == "judge":
+            if not (run.get("current_version_id") or run.get("draft_version_id")):
                 return None
-            if plan == "critique" and not run.get("base_version_id"):
+        if step == "revision":
+            if not run.get("current_version_id") or not run.get("last_judgement_id"):
                 return None
-        else:
-            if plan == "critique" and not run.get("draft_version_id"):
-                return None
-            if plan == "revision" and not (run.get("draft_version_id") and run.get("critique_id")):
-                return None
-        return plan
+        return step
 
     def _select_resume_run(self, document: dict[str, Any], run_id: str | None) -> dict[str, Any]:
         runs = [item for item in document.get("runs", []) if isinstance(item, dict)]
@@ -974,34 +1093,39 @@ class ScriptStageService:
                         or self.latest_research(idea_id))
             if not research:
                 raise ScriptStageError(MISSING_RESEARCH_MY)
-            if plan in ("critique", "revision"):
-                target_id = (source.get("base_version_id") if int(source.get("round") or 1) >= 2
-                             else source.get("draft_version_id"))
+            if plan in ("judge", "revision"):
+                target_id = source.get("current_version_id") or source.get("draft_version_id")
                 if not self._find_script_version(document, target_id):
                     raise ScriptStageError("ပြန်အသုံးပြုမည့် script version ကို မတွေ့ပါ။")
-            if plan == "revision" and not self._find_critique(document, source.get("critique_id")):
-                raise ScriptStageError("ပြန်အသုံးပြုမည့် critique ကို မတွေ့ပါ။")
+            if plan == "revision" and not self._find_judgement(document, source.get("last_judgement_id")):
+                raise ScriptStageError("ပြန်အသုံးပြုမည့် taste judge အဖြေကို မတွေ့ပါ။")
             runs = document.get("runs") if isinstance(document.get("runs"), list) else []
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
             new_id = f"script:{idea_id}:{stamp}"
-            round_no = int(source.get("round") or 1)
+            revision_ids = list(source.get("revision_version_ids") or [])
             run = self._new_run(
-                document, idea_id, new_id, round_no=round_no,
+                document, idea_id, new_id,
                 research_id=str(source.get("research_version_id") or research.get("id")),
                 prior_cost=self._prior_cost(runs), estimate_plan=plan,
                 resumed_from=source.get("id"), resume_from=plan,
                 based_on_run_id=source.get("based_on_run_id"),
-                base_version_id=source.get("base_version_id"),
                 draft_version_id=source.get("draft_version_id"),
-                critique_id=source.get("critique_id"),
-                critique_target_version_id=source.get("critique_target_version_id"),
-                revision_version_id=source.get("revision_version_id"),
+                current_version_id=source.get("current_version_id"),
+                revision_version_ids=revision_ids,
+                judgement_ids=list(source.get("judgement_ids") or []),
+                judged_version_ids=list(source.get("judged_version_ids") or []),
+                last_judgement_id=source.get("last_judgement_id"),
+                last_score=source.get("last_score"),
+                last_parse_failed=bool(source.get("last_parse_failed")),
+                last_has_raw=bool(source.get("last_has_raw")),
+                last_has_guidance=bool(source.get("last_has_guidance")),
+                revisions_done=len(revision_ids),
             )
             document["current_run_id"] = new_id
-            self._begin_document_common(document, idea_id, card, research, {
-                "run_id": new_id, "round": round_no, "step": plan,
-                "message_my": f"{STEP_MESSAGES_MY.get(plan, 'ပြန်လုပ်နေသည်…')}",
-            })
+            self._begin_document_common(
+                document, idea_id, card, research, run,
+                step=plan, message_my=STEP_MESSAGES_MY.get(plan, "ပြန်လုပ်နေသည်…"),
+            )
             self.store.save(document)
         return idea_id, new_id
 
@@ -1010,65 +1134,20 @@ class ScriptStageService:
         self.execute(idea_id, new_run_id)
         return self.view()
 
-    def begin_next_round(self) -> tuple[str, str]:
-        card = self.chosen_card()
-        if not card:
-            raise ScriptStageError(NO_CHAMPION_MY)
-        idea_id = self.idea_id(card)
-        with self._lock(idea_id):
-            document = self.store.load(idea_id)
-            if (document.get("progress") or {}).get("running"):
-                if self._is_running(document):
-                    raise ScriptStageError("Script လုပ်ဆောင်နေဆဲဖြစ်ပါသည်။ ပြီးအောင်စောင့်ပါ။")
-                self.recover_stale(idea_id, document)
-                document = self.store.load(idea_id)
-            runs = [item for item in document.get("runs", []) if isinstance(item, dict)]
-            if not runs:
-                raise ScriptStageError("ပြီးဆုံးသော script မရှိသေးပါ။")
-            latest = runs[-1]
-            if latest.get("status") != "complete":
-                raise ScriptStageError("လက်ရှိ run မပြီးသေးပါ။ ပြီးအောင်စောင့်ပါ သို့မဟုတ် resume ကို နှိပ်ပါ။")
-            if int(latest.get("round") or 1) >= MAX_ROUNDS or any(int(r.get("round") or 1) >= MAX_ROUNDS for r in runs):
-                raise ScriptStageError("စစ်ဆေးပြင်ဆင်မှု အများဆုံး ၂ ကြိမ် ပြည့်သွားပါပြီ။")
-            base_id = latest.get("revision_version_id") or latest.get("draft_version_id")
-            if not self._find_script_version(document, base_id):
-                raise ScriptStageError("နောက်တစ်ကြိမ် စစ်ဆေးရန် script version မရှိပါ။")
-            research = (self._research_version(idea_id, latest.get("research_version_id"))
-                        or self.latest_research(idea_id))
-            if not research:
-                raise ScriptStageError(MISSING_RESEARCH_MY)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
-            new_id = f"script:{idea_id}:{stamp}"
-            run = self._new_run(
-                document, idea_id, new_id, round_no=2,
-                research_id=str(latest.get("research_version_id") or research.get("id")),
-                prior_cost=self._prior_cost(runs), estimate_plan="next_round",
-                based_on_run_id=latest.get("id"), base_version_id=base_id,
-            )
-            document["current_run_id"] = new_id
-            self._begin_document_common(document, idea_id, card, research, {
-                "run_id": new_id, "round": 2, "step": "critique", "message_my": STEP_MESSAGES_MY["critique"],
-            })
-            self.store.save(document)
-        return idea_id, new_id
-
-    def next_round(self) -> dict[str, Any]:
-        idea_id, run_id = self.begin_next_round()
-        self.execute(idea_id, run_id)
-        return self.view()
-
     # ---------- execution ----------
 
     def _save_progress(self, document: dict[str, Any], run: dict[str, Any], step: str,
                        message: str | None = None) -> None:
-        document["progress"] = {
-            **document.get("progress", {}), "running": True, "state": "running",
-            "run_id": run["id"], "version_id": run["id"], "round": run.get("round", 1),
-            "step": step, "step_label_my": STEP_LABELS_MY.get(step, step),
-            "message_my": message or STEP_MESSAGES_MY.get(step, ""),
-            "error_my": "", "error_reason_my": "", "error_detail": "",
-            "updated_at": utc_now(),
-        }
+        revisions = len(run.get("revision_version_ids") or [])
+        judges = len(run.get("judgement_ids") or [])
+        base_message = message or STEP_MESSAGES_MY.get(step, "")
+        if step == "judge":
+            base_message = f"{base_message} (judge {judges + 1}/{MAX_JUDGE_CALLS})"
+        elif step == "revision":
+            base_message = f"{base_message} (revision {revisions + 1}/{MAX_REVISIONS})"
+        document["progress"] = self._progress_payload(
+            document, run, running=True, state="running", step=step, message_my=base_message,
+        )
         document["updated_at"] = utc_now()
         self.store.save(document)
 
@@ -1125,28 +1204,49 @@ class ScriptStageService:
                 self._stub_steps(document, run, card, research)
             else:
                 self._live_steps(document, run, card, research)
+            versions = self._versions(document)
+            best = self._best_score(versions)
+            recommended = self._recommended_version(document)
+            reached = bool(best is not None and best >= TARGET_SCORE)
             run["status"] = "complete"
             run["finished_at"] = utc_now()
             run["failed_step"] = None
+            run["revisions_done"] = len(run.get("revision_version_ids") or [])
+            run["best_score"] = best
+            run["recommended_version_id"] = recommended.get("id") if recommended else None
+            run["target_reached"] = reached
+            run["verdict"] = "target_reached" if reached else "target_not_reached"
             run["error_my"] = ""
             run["error_reason_my"] = ""
             run["error_detail"] = ""
             document["error_my"] = ""
             document["error_reason_my"] = ""
             document["error_detail"] = ""
-            document["progress"] = {
-                **document.get("progress", {}), "running": False, "state": "complete",
-                "run_id": run["id"], "version_id": run["id"], "round": run.get("round", 1),
-                "step": "done", "step_label_my": STEP_LABELS_MY["done"],
-                "error_my": "", "error_reason_my": "", "error_detail": "",
-                "message_my": "ပြီးပါပြီ။ Script မူကြမ်းနှင့် ပြင်ဆင်ပြီးသား script ကို ဖတ်နိုင်ပါပြီ။",
-                "updated_at": utc_now(),
-            }
+            if reached:
+                message = (
+                    "ပြီးပါပြီ။ Target score 7/10 ရပါပြီ။ "
+                    "အမြင့်ဆုံး version ကို အကြံပြုထားပါသည်။"
+                )
+            elif best is not None:
+                message = (
+                    "ပြီးပါပြီ။ ဒါပေမဲ့ target score 7/10 မရသေးပါ။ "
+                    "ပြင်ဆင်မှု အများဆုံး ၂ ကြိမ် ပြည့်သွားပါပြီ။ "
+                    "အမြင့်ဆုံး version ကို အကြံပြုထားပါသည်။"
+                )
+            else:
+                message = (
+                    "ပြီးပါပြီ။ Taste judge အဖြေကို ဖတ်၍မရသောကြောင့် score မရပါ။ "
+                    "ရှိသော version များကို သိမ်းထားပြီး အမြင့်ဆုံး/နောက်ဆုံး version ကို အကြံပြုထားပါသည်။"
+                )
+            document["progress"] = self._progress_payload(
+                document, run, running=False, state="complete", step="done", message_my=message,
+            )
             self.store.save(document)
         except StepError as exc:
-            record = failure_record(exc.step, exc.message_my, detail=exc.detail, reason_my=exc.reason_my,
+            step = exc.step if exc.step in STEPS else "judge"
+            record = failure_record(step, exc.message_my, detail=exc.detail, reason_my=exc.reason_my,
                                     call=exc.call)
-            run["failed_step"] = exc.step
+            run["failed_step"] = step
             run["error_my"] = exc.message_my
             run["error_reason_my"] = record["reason_my"]
             run["error_detail"] = record["detail"]
@@ -1155,20 +1255,26 @@ class ScriptStageService:
                 run.setdefault("failed_calls", []).append(exc.call)
             run["status"] = "partial" if self._has_content(run) else "failed"
             run["finished_at"] = utc_now()
+            versions = self._versions(document)
+            best = self._best_score(versions)
+            recommended = self._recommended_version(document)
+            run["best_score"] = best
+            run["recommended_version_id"] = recommended.get("id") if recommended else None
+            run["target_reached"] = bool(best is not None and best >= TARGET_SCORE)
+            run["revisions_done"] = len(run.get("revision_version_ids") or [])
             document["error_my"] = exc.message_my
             document["error_reason_my"] = record["reason_my"]
             document["error_detail"] = record["detail"]
-            document["progress"] = {
-                **document.get("progress", {}), "state": run["status"], "running": False,
-                "run_id": run["id"], "version_id": run["id"], "round": run.get("round", 1),
-                "step": exc.step, "step_label_my": STEP_LABELS_MY.get(exc.step, exc.step),
-                "message_my": exc.message_my, "error_my": exc.message_my,
-                "error_reason_my": record["reason_my"], "error_detail": record["detail"],
-                "updated_at": utc_now(),
-            }
+            document["progress"] = self._progress_payload(
+                document, run, running=False, state=run["status"], step=step,
+                message_my=exc.message_my, error_my=exc.message_my,
+                error_reason_my=record["reason_my"], error_detail=record["detail"],
+            )
             self.store.save(document)
         except Exception as exc:
             step = self._next_step(run) or str((document.get("progress") or {}).get("step") or "draft")
+            if step == "critique":
+                step = "judge"
             if step not in STEPS:
                 step = "draft"
             message = "Script လုပ်ဆောင်မှု မအောင်မြင်ပါ။ ထပ်ကြိုးစားပါ။"
@@ -1180,17 +1286,21 @@ class ScriptStageService:
             run.setdefault("failures", []).append(record)
             run["status"] = "partial" if self._has_content(run) else "failed"
             run["finished_at"] = utc_now()
+            versions = self._versions(document)
+            best = self._best_score(versions)
+            recommended = self._recommended_version(document)
+            run["best_score"] = best
+            run["recommended_version_id"] = recommended.get("id") if recommended else None
+            run["target_reached"] = bool(best is not None and best >= TARGET_SCORE)
+            run["revisions_done"] = len(run.get("revision_version_ids") or [])
             document["error_my"] = message
             document["error_reason_my"] = record["reason_my"]
             document["error_detail"] = record["detail"]
-            document["progress"] = {
-                **document.get("progress", {}), "state": run["status"], "running": False,
-                "run_id": run["id"], "version_id": run["id"], "round": run.get("round", 1),
-                "step": step, "step_label_my": STEP_LABELS_MY.get(step, step),
-                "message_my": message, "error_my": message,
-                "error_reason_my": record["reason_my"], "error_detail": record["detail"],
-                "updated_at": utc_now(),
-            }
+            document["progress"] = self._progress_payload(
+                document, run, running=False, state=run["status"], step=step,
+                message_my=message, error_my=message,
+                error_reason_my=record["reason_my"], error_detail=record["detail"],
+            )
             self.store.save(document)
         finally:
             run["actual_cost_usd"] = self._actual_cost(str(run.get("run_id") or ""))
@@ -1202,8 +1312,7 @@ class ScriptStageService:
             self.store.save(document)
 
     def _next_version_number(self, document: dict[str, Any]) -> int:
-        versions = [item for item in document.get("versions", [])
-                    if isinstance(item, dict) and item.get("kind") in ("draft", "revision")]
+        versions = self._versions(document)
         highest = 0
         for version in versions:
             try:
@@ -1244,17 +1353,72 @@ class ScriptStageService:
             "research_version_id": run.get("research_version_id"),
             "length_in_band": band["in_band"],
             "length_band": band,
+            "score": None,
+            "judge_id": None,
+            "judge_parse_failed": False,
+            "judge_defects": [],
+            "judge_strengths": [],
         }
         document.setdefault("versions", []).append(version)
         document["current_version_id"] = version["id"]
         document["updated_at"] = utc_now()
         return version
 
-    @staticmethod
-    def _target_version_id(run: dict[str, Any]) -> Any:
-        if int(run.get("round") or 1) >= 2:
-            return run.get("base_version_id")
-        return run.get("draft_version_id")
+    def _store_judgement(self, document: dict[str, Any], run: dict[str, Any],
+                         target: dict[str, Any], judgement_data: dict[str, Any],
+                         *, raw_text: str = "") -> dict[str, Any]:
+        target_id = target.get("id")
+        parse_failed = bool(judgement_data.get("parse_failed"))
+        defects = judgement_data.get("defects") if isinstance(judgement_data.get("defects"), list) else []
+        strengths = judgement_data.get("strengths") if isinstance(judgement_data.get("strengths"), list) else []
+        score = _parse_score(judgement_data.get("score"))
+        raw = str(raw_text or judgement_data.get("raw_text") or "")
+        existing = [item for item in run.get("judgement_ids", [])
+                    if str(item).startswith(f"judge-{run['id']}-")]
+        number = len(existing) + 1
+        record = {
+            "id": f"judge-{run['id']}-{number}",
+            "created_at": utc_now(),
+            "run_id": run.get("run_id"),
+            "target_version_id": target_id,
+            "score": score,
+            "defects": defects,
+            "strengths": strengths,
+            "summary_my": judgement_data.get("summary_my", ""),
+            "data": judgement_data,
+            "raw_text": raw,
+            "parse_failed": parse_failed,
+            "target_char_count": target.get("char_count", len(str(target.get("text") or ""))),
+            "draft_char_count": judgement_data.get("draft_char_count", target.get("char_count", 0)),
+            "length_in_band": judgement_data.get("length_in_band", target.get("length_in_band")),
+        }
+        document.setdefault("judgements", []).append(record)
+        target["score"] = score
+        target["judge_id"] = record["id"]
+        target["judge_parse_failed"] = parse_failed
+        target["judge_defects"] = defects
+        target["judge_strengths"] = strengths
+        run.setdefault("judgement_ids", []).append(record["id"])
+        judged = run.setdefault("judged_version_ids", [])
+        if target_id not in judged:
+            judged.append(target_id)
+        run["last_judgement_id"] = record["id"]
+        run["last_score"] = score
+        run["last_parse_failed"] = parse_failed
+        has_raw = bool(raw.strip())
+        run["last_has_raw"] = has_raw
+        run["last_has_guidance"] = bool(defects or has_raw)
+        run["current_version_id"] = target_id
+        if parse_failed:
+            warning = (
+                "Taste judge အဖြေကို JSON အဖြစ် ဖတ်၍မရပါ။ မူရင်းစာသားကို သိမ်းထားပြီး "
+                "ပြင်ဆင်မှုကို ဆက်လုပ်ခဲ့သည်။"
+            )
+            warnings = run.setdefault("warnings", [])
+            if warning not in warnings:
+                warnings.append(warning)
+        self.store.save(document)
+        return record
 
     def _live_steps(self, document: dict[str, Any], run: dict[str, Any], card: dict[str, Any],
                     research: dict[str, Any]) -> None:
@@ -1267,8 +1431,8 @@ class ScriptStageService:
             self._save_progress(document, run, step)
             if step == "draft":
                 self._draft_step(document, run, card, research, llm, run_id)
-            elif step == "critique":
-                self._critique_step(document, run, card, research, llm, run_id)
+            elif step == "judge":
+                self._judge_step(document, run, card, research, llm, run_id)
             else:
                 self._revision_step(document, run, card, research, llm, run_id)
 
@@ -1294,64 +1458,46 @@ class ScriptStageService:
             raise StepError("draft", "Script မူကြမ်းကို ဖတ်၍ မရပါ။", sanitize_error(str(exc)),
                             call=record) from exc
         run["draft_version_id"] = version["id"]
+        run["current_version_id"] = version["id"]
         self.store.save(document)
 
-    def _critique_step(self, document: dict[str, Any], run: dict[str, Any], card: dict[str, Any],
-                       research: dict[str, Any], llm: LLM, run_id: str) -> None:
-        target_id = self._target_version_id(run)
+    def _judge_step(self, document: dict[str, Any], run: dict[str, Any], card: dict[str, Any],
+                    research: dict[str, Any], llm: LLM, run_id: str) -> None:
+        target_id = run.get("current_version_id") or run.get("draft_version_id")
         target = self._find_script_version(document, target_id)
         if not target:
-            raise StepError("critique", "စစ်ဆေးရန် script မရှိပါ။", "Missing script version for critique.")
-        prompt = self._critique_prompt(card, research, str(target.get("text") or ""))
+            raise StepError("judge", "စစ်ဆေးရန် script မရှိပါ။", "Missing script version for taste judge.")
+        prompt = self._judge_prompt(card, research, str(target.get("text") or ""))
         try:
             result = llm.generate(
-                run_id, "script_critique", prompt, grounded=False, json_mode=True,
+                run_id, "script_judge", prompt, grounded=False, json_mode=True,
                 job_type="critique", retry_empty=True, timeout_seconds=self.call_timeout,
                 max_output_tokens=self.critique_max_output_tokens,
                 reasoning_max_tokens=self.reasoning_max_tokens,
             )
         except Exception as exc:
-            raise StepError("critique", "Script စစ်ဆေး၍ မရပါ။", sanitize_error(str(exc)),
-                            call=self._failure_call("critique", exc)) from exc
-        record = self._call_record("critique", result, self.call_timeout)
+            raise StepError("judge", "Script ကို Taste judge စစ်ဆေး၍ မရပါ။", sanitize_error(str(exc)),
+                            call=self._failure_call("judge", exc)) from exc
+        record = self._call_record("judge", result, self.call_timeout)
         run.setdefault("model_calls", []).append(record)
         try:
-            critique_data = parse_critique(result.text)
+            judgement_data = parse_judgement(result.text)
         except Exception as exc:
-            # Unparsable critique is still advice: keep the raw text and let
-            # revision proceed instead of failing or discarding the draft.
-            critique_data = fallback_critique(result.text, exc)
-            run.setdefault("warnings", []).append(
-                "Critique ကို JSON အဖြစ် ဖတ်၍မရပါ။ မူရင်း critique စာသားကို သိမ်းထားပြီး revision ဆက်လုပ်ခဲ့သည်။"
-            )
-        critique_data = apply_length_critique(critique_data, str(target.get("text") or ""))
-        critique_record = {
-            "id": f"critique-{run['id']}",
-            "created_at": utc_now(),
-            "round": int(run.get("round") or 1),
-            "run_id": run.get("run_id"),
-            "target_version_id": target_id,
-            "target_char_count": target.get("char_count", len(str(target.get("text") or ""))),
-            "summary_my": critique_data["summary_my"],
-            "data": critique_data,
-            "raw_text": critique_data.get("raw_text", str(result.text or "")),
-            "parse_failed": bool(critique_data.get("parse_failed")),
-        }
-        document.setdefault("critiques", []).append(critique_record)
-        run["critique_id"] = critique_record["id"]
-        run["critique_target_version_id"] = target_id
-        self.store.save(document)
+            judgement_data = fallback_judgement(result.text, exc)
+        judgement_data = apply_length_judgement(judgement_data, str(target.get("text") or ""))
+        self._store_judgement(document, run, target, judgement_data, raw_text=str(result.text or ""))
 
     def _revision_step(self, document: dict[str, Any], run: dict[str, Any], card: dict[str, Any],
                        research: dict[str, Any], llm: LLM, run_id: str) -> None:
-        target_id = self._target_version_id(run)
+        target_id = run.get("current_version_id") or run.get("draft_version_id")
         target = self._find_script_version(document, target_id)
-        critique_record = self._find_critique(document, run.get("critique_id"))
+        judgement_record = self._find_judgement(document, run.get("last_judgement_id"))
         if not target:
-            raise StepError("revision", "ပြင်ဆင်ရန် script မရှိပါ။", "Missing draft script for revision.")
-        if not critique_record:
-            raise StepError("revision", "ပြင်ဆင်ရန် critique မရှိပါ။", "Missing critique for revision.")
-        prompt = self._revision_prompt(card, research, str(target.get("text") or ""), critique_record)
+            raise StepError("revision", "ပြင်ဆင်ရန် script မရှိပါ။", "Missing script version for revision.")
+        if not judgement_record:
+            raise StepError("revision", "ပြင်ဆင်ရန် taste judge အဖြေ မရှိပါ။",
+                            "Missing taste judge result for revision.")
+        prompt = self._revision_prompt(card, research, str(target.get("text") or ""), judgement_record)
         try:
             result = llm.generate(
                 run_id, "script_revision", prompt, grounded=False, json_mode=False,
@@ -1370,7 +1516,9 @@ class ScriptStageService:
         except ScriptWriterError as exc:
             raise StepError("revision", "Script ပြင်ဆင်ချက်ကို ဖတ်၍ မရပါ။", sanitize_error(str(exc)),
                             call=record) from exc
-        run["revision_version_id"] = version["id"]
+        run.setdefault("revision_version_ids", []).append(version["id"])
+        run["current_version_id"] = version["id"]
+        run["revisions_done"] = len(run["revision_version_ids"])
         self.store.save(document)
 
     def _stub_steps(self, document: dict[str, Any], run: dict[str, Any], card: dict[str, Any],
@@ -1382,40 +1530,31 @@ class ScriptStageService:
                 return
             self._save_progress(document, run, step)
             if step == "draft":
-                text = _stub_narration(card, outline, round_no=int(run.get("round") or 1),
-                                       revision_no=0)
+                text = _stub_narration(card, outline, round_no=1, revision_no=0)
                 version = self._create_script_version(document, run, "draft", text)
                 run["draft_version_id"] = version["id"]
-            elif step == "critique":
-                target_id = self._target_version_id(run)
+                run["current_version_id"] = version["id"]
+                self.store.save(document)
+            elif step == "judge":
+                target_id = run.get("current_version_id") or run.get("draft_version_id")
                 target = self._find_script_version(document, target_id)
                 if not target:
-                    raise StepError("critique", "စစ်ဆေးရန် script မရှိပါ။", "Missing script version for critique.")
-                critique_data = _stub_critique()
-                critique_record = {
-                    "id": f"critique-{run['id']}",
-                    "created_at": utc_now(),
-                    "round": int(run.get("round") or 1),
-                    "run_id": run.get("run_id"),
-                    "target_version_id": target_id,
-                    "target_char_count": target.get("char_count", len(str(target.get("text") or ""))),
-                    "summary_my": critique_data["summary_my"],
-                    "data": critique_data,
-                    "raw_text": "",
-                }
-                document.setdefault("critiques", []).append(critique_record)
-                run["critique_id"] = critique_record["id"]
-                run["critique_target_version_id"] = target_id
+                    raise StepError("judge", "စစ်ဆေးရန် script မရှိပါ။", "Missing script version for taste judge.")
+                data = _stub_judgement(len(run.get("revision_version_ids") or []))
+                data = apply_length_judgement(data, str(target.get("text") or ""))
+                self._store_judgement(document, run, target, data, raw_text="")
             else:
-                target = self._find_script_version(document, self._target_version_id(run))
-                if not target or not self._find_critique(document, run.get("critique_id")):
+                target = self._find_script_version(document, run.get("current_version_id"))
+                if not target or not self._find_judgement(document, run.get("last_judgement_id")):
                     raise StepError("revision", "ပြင်ဆင်ရန် အချက်အလက် မပြည့်စုံပါ။",
-                                    "Missing draft or critique for stub revision.")
-                text = _stub_narration(card, outline, round_no=int(run.get("round") or 1),
-                                       revision_no=self._next_version_number(document))
+                                    "Missing script or taste judge result for stub revision.")
+                text = _stub_narration(card, outline, round_no=1,
+                                       revision_no=len(run.get("revision_version_ids") or []) + 1)
                 version = self._create_script_version(document, run, "revision", text)
-                run["revision_version_id"] = version["id"]
-            self.store.save(document)
+                run.setdefault("revision_version_ids", []).append(version["id"])
+                run["current_version_id"] = version["id"]
+                run["revisions_done"] = len(run["revision_version_ids"])
+                self.store.save(document)
 
     # ---------- prompts ----------
 
@@ -1424,20 +1563,30 @@ class ScriptStageService:
         pack = research.get("pack") if isinstance(research.get("pack"), dict) else {}
         outline = research.get("outline") if isinstance(research.get("outline"), dict) else {}
         block = {
-            "champion_card": _card_info(card), "outline": outline, "pack": pack,
+            "champion_card": _card_info(card),
+            "outline": outline,
+            "pack": pack,
+            "pack_anchors": _pack_anchors(pack),
             "pack_named_references": _named_references(pack),
         }
         return (
             SCRIPT_PROMPT +
-            "\n--- TASK 016 DRAFT ---\n"
+            "\n--- TASK 017 DRAFT ---\n"
             "Write ONE complete Burmese narration script for this idea using the outline and research pack below.\n"
             "Rules for this draft, in addition to the style rules above:\n"
             f"- Follow the outline's sections, turns, and target lengths. Total about {TARGET_CHARS:,} Burmese characters "
             f"(acceptable range {BAND_MIN:,} to {BAND_MAX:,} characters).\n"
             "- Use ONLY facts in the pack evidence. Never invent numbers, dates, names, events, studies, or quotes.\n"
-            "- Use the pack's named references where it provides them: when an evidence item has named_people, year, "
-            "institution_or_place, or what_they_found other than \"not in source\", name that person, institution and "
-            "year and say what they found in the narration. If a field is \"not in source\", do not add or guess it.\n"
+            "- Use pack_anchors and concrete scenes where provided: when an evidence item has named_people, year, "
+            "institution_or_place, what_they_found, or concrete_detail other than \"not in source\", name that "
+            "person, institution and year, say what they found, and show the concrete detail/scene/object in the "
+            "narration. If a field is \"not in source\", do not add or guess it.\n"
+            "- Use concrete anchors everywhere (named person, year, place, number) wherever the pack provides them; "
+            "vague \"scientists found\" without a pack-supplied name is a defect. Show abstract ideas as a concrete "
+            "object/scene. Keep technical terms and immediately follow them with a plain everyday image/example.\n"
+            "- Build a cause-effect chain of escalating layers: each section answers the previous question and raises "
+            "a deeper one. Put the viewer inside second-person scenes with Myanmar-life texture where natural, and end "
+            "with a root-cause reveal + reframe; keep uncertainties plain and honest.\n"
             "- Claims listed under uncertainties must NOT be stated as fact. Where a number conflicts, use the sourced "
             "range from the pack evidence or say it is uncertain.\n"
             "- Respect the forbidden list: build our own story, angle, and example order; never copy the source's "
@@ -1447,7 +1596,8 @@ class ScriptStageService:
             "- Include the outlined mid-turn and ending takeaway as outlined. No moral lecture and no CTA.\n"
             "- Write natural spoken Burmese like telling a friend in a tea shop, with light humour and occasional slang "
             "in the TBH Labs style, used sparsely and only where it fits, never forced into every paragraph. Avoid "
-            "bookish or formal phrasing; if a sentence sounds like an essay, say it shorter and more plainly.\n"
+            "bookish or formal phrasing; if a sentence sounds like an essay, say it shorter and more plainly. Keep "
+            "sentences short/medium and lively.\n"
             "- Explain every technical term in plain Burmese with an everyday example the viewer can picture. Do not "
             "leave a term unexplained and do not define it like a dictionary.\n"
             "- Plain spoken Burmese narration, second person where natural. Return narration text only, no markdown or "
@@ -1456,134 +1606,153 @@ class ScriptStageService:
         )
 
     @staticmethod
-    def _critique_prompt(card: dict[str, Any], research: dict[str, Any], draft_text: str) -> str:
+    def _judge_prompt(card: dict[str, Any], research: dict[str, Any], draft_text: str) -> str:
         pack = research.get("pack") if isinstance(research.get("pack"), dict) else {}
         outline = research.get("outline") if isinstance(research.get("outline"), dict) else {}
         band = check_length_band(draft_text)
         block = {
-            "champion_card": _card_info(card), "outline": outline, "pack": pack, "draft": draft_text,
+            "champion_card": _card_info(card),
+            "outline": outline,
+            "pack": pack,
+            "pack_anchors": _pack_anchors(pack),
             "pack_named_references": _named_references(pack),
+            "pack_uncertainties": pack.get("uncertainties") if isinstance(pack.get("uncertainties"), list) else [],
+            "forbidden_source_structure": pack.get("forbidden") if isinstance(pack.get("forbidden"), list) else [],
+            "target_length": {"target_chars": TARGET_CHARS, "min_chars": BAND_MIN, "max_chars": BAND_MAX},
+            "draft": draft_text,
             "draft_char_count": band["char_count"],
             "target_chars": TARGET_CHARS,
             "acceptable_length_range": [BAND_MIN, BAND_MAX],
             "draft_in_length_band": band["in_band"],
         }
         return (
-            "You are a script editor giving structured advice for revision, NOT a pass/fail gate. Never discard the draft.\n"
-            "Read the draft, the research pack, and the outline. Check only these areas:\n"
-            "- weak_hook: weak hook or slow opening (with the exact lines)\n"
-            "- repetition_drag: sections that repeat, drag, or do not escalate\n"
-            "- unsupported_facts: facts not supported by pack evidence (quote the line)\n"
-            "- uncertainty_as_fact: uncertainty claims stated as fact\n"
-            "- forbidden_copied: forbidden structure or angle copied\n"
-            f"- length_problems: length problems per section against the outline's target_chars, AND the total draft "
-            f"length against the {BAND_MIN:,}-{BAND_MAX:,} character band (the draft is currently "
-            f"{band['char_count']:,} characters). If the total is outside that band, you MUST add a length_problems "
-            "issue with the exact character count and a concrete fix instruction.\n"
-            "- bookish_phrasing: bookish or formal sentences that would not be said aloud in a tea shop (quote the exact "
-            "sentence)\n"
-            "- unexplained_terms: technical terms left unexplained or without a plain everyday example (quote the term)\n"
-            "- lack_of_lightness: stretches that feel too heavy or lecture-like, with no light humour and no natural "
-            "slang. Light humour and occasional slang like TBH Labs should be sparse, not forced into every paragraph, "
-            "so flag only where lightness is genuinely missing.\n"
-            "- missing_named_reference: flag ONLY when pack_named_references lists a named reference (named person, "
-            "year, institution/place, or what they found; never a \"not in source\" field) that the draft omitted. If "
-            "pack_named_references is empty, or the draft already uses the provided reference, return an empty list "
-            "and do not demand any named reference.\n"
-            "For every issue give a concrete fix instruction (what to change, not a full rewrite). If an area is fine, "
-            "return an empty list for it and briefly say so in strengths.\n"
-            "Write human-readable text in Burmese (Myanmar Unicode). Return JSON only, no markdown, with exactly this shape:\n"
-            '{"summary_my":"...","weak_hook":[{"problem":"...","evidence":"exact quoted line","fix":"..."}],'
-            '"repetition_drag":[{"problem":"...","evidence":"...","fix":"..."}],'
-            '"unsupported_facts":[{"problem":"...","evidence":"exact quoted line","fix":"..."}],'
-            '"uncertainty_as_fact":[{"problem":"...","evidence":"...","fix":"..."}],'
-            '"forbidden_copied":[{"problem":"...","evidence":"...","fix":"..."}],'
-            '"length_problems":[{"problem":"...","evidence":"...","fix":"..."}],'
-            '"bookish_phrasing":[{"problem":"...","evidence":"exact quoted line","fix":"..."}],'
-            '"unexplained_terms":[{"problem":"...","evidence":"exact quoted term","fix":"..."}],'
-            '"lack_of_lightness":[{"problem":"...","evidence":"...","fix":"..."}],'
-            '"missing_named_reference":[{"problem":"...","evidence":"...","fix":"..."}],'
-            '"strengths":["..."]}\n'
+            "You are the owner's taste judge. Score the draft 0-10 against the taste profile and return a defect list. "
+            "Never discard the draft.\n"
+            "TASTE PROFILE (verbatim):\n" + TASTE_PROFILE + "\n"
+            "SCORING GUIDE:\n" + SCORING_GUIDE + "\n"
+            "RULES:\n"
+            "- Deduct for a missing named reference ONLY if pack_anchors / the pack provides a named person, year, "
+            "institution/place, or what they found. If the pack provides none (anchor fields are \"not in source\"), "
+            "do NOT deduct for a missing named reference and do not demand one.\n"
+            "- Do NOT deduct for absent humour alone; light humour and occasional slang should be sparse, not forced "
+            "into every paragraph.\n"
+            "- Deduct for bookish/heavy/dragging sentences, unexplained technical terms, repetition, uncertainty "
+            "stated as fact, forbidden source structure or copied source angle, and facts not supported by pack "
+            "evidence.\n"
+            "- You MUST flag a weak hook or slow opening (quote the exact lines), and you MUST flag a total length "
+            f"outside {BAND_MIN:,}-{BAND_MAX:,} characters (target about {TARGET_CHARS:,}; the draft is currently "
+            f"{band['char_count']:,} characters). If outside the band, add a defect with the exact character count and "
+            "a concrete fix.\n"
+            "- Judge against the supplied pack anchors, pack uncertainties, forbidden source structure, and target "
+            "length. Check the question->answer->deeper-question chain, concrete object/scene for abstract ideas, "
+            "cause-effect escalation without repetition, TBH Labs spoken style, viewer-inside scenes, and root-cause "
+            "reveal + reframe ending.\n"
+            "- For every defect give quote (exact quoted line), rule (which taste rule or check failed), and fix "
+            "(concrete fix instruction, not a full rewrite).\n"
+            "Write human-readable text in Burmese (Myanmar Unicode). Return JSON only, no markdown, with exactly this "
+            'shape: {"score":0,"defects":[{"quote":"exact quoted line","rule":"rule or check failed",'
+            '"fix":"concrete fix instruction"}],"strengths":["..."],"summary_my":"..."}\n'
             "INPUT (JSON):\n" + json.dumps(block, ensure_ascii=False)
         )
 
     @staticmethod
     def _revision_prompt(card: dict[str, Any], research: dict[str, Any], draft_text: str,
-                         critique_record: dict[str, Any]) -> str:
+                         judgement_record: dict[str, Any]) -> str:
         pack = research.get("pack") if isinstance(research.get("pack"), dict) else {}
-        critique_data = (critique_record.get("data") if isinstance(critique_record.get("data"), dict)
-                         else critique_record)
+        judgement_data = (judgement_record.get("data") if isinstance(judgement_record.get("data"), dict)
+                          else judgement_record)
         band = check_length_band(draft_text)
         block = {
-            "draft": draft_text, "critique": critique_data, "pack": pack,
+            "draft": draft_text,
+            "judge": judgement_data,
+            "score": judgement_record.get("score"),
+            "defects": judgement_record.get("defects") or [],
+            "strengths": judgement_record.get("strengths") or [],
+            "pack": pack,
+            "pack_anchors": _pack_anchors(pack),
             "pack_named_references": _named_references(pack),
+            "pack_uncertainties": pack.get("uncertainties") if isinstance(pack.get("uncertainties"), list) else [],
+            "forbidden_source_structure": pack.get("forbidden") if isinstance(pack.get("forbidden"), list) else [],
+            "target_length": {"target_chars": TARGET_CHARS, "min_chars": BAND_MIN, "max_chars": BAND_MAX},
             "draft_char_count": band["char_count"],
             "target_chars": TARGET_CHARS,
             "acceptable_length_range": [BAND_MIN, BAND_MAX],
             "draft_in_length_band": band["in_band"],
         }
-        raw_critique_note = (
-            "- The critique was not valid JSON. Its raw text is in critique.raw_text; use that raw critique "
-            "as advice and fix the issues it describes.\n"
-            if critique_data.get("parse_failed") else ""
+        raw_judge_note = (
+            "- The taste judge output was not valid JSON. Its raw text is in judge.raw_text; use that raw advice as "
+            "guidance and fix the issues it describes.\n"
+            if judgement_data.get("parse_failed") else ""
         )
         return (
             SCRIPT_PROMPT +
-            "\n--- TASK 016 TARGETED REVISION ---\n"
-            "Revise the draft script below using the critique as targeted advice only.\n"
+            "\n--- TASK 017 TASTE REVISION ---\n"
+            "TASTE PROFILE (verbatim):\n" + TASTE_PROFILE + "\n"
+            "Revise the script below using the taste judge's defect list as targeted advice only.\n"
             "Rules:\n"
-            "- Fix every critiqued issue, but keep everything else unchanged: same style rules from above, same "
-            "structure, and keep good lines and style unchanged.\n"
-            "- Do not rewrite the whole script from scratch; make targeted edits only.\n"
-            f"- The current draft is {band['char_count']:,} characters. "
-            f"The revised script MUST be inside the {BAND_MIN:,}-{BAND_MAX:,} character band "
-            f"(about {TARGET_CHARS:,} characters). If the draft is outside the band or the critique flags a length "
-            "problem, fix the length; otherwise keep the same length band.\n"
-            "- Do not add facts that are not in the pack evidence. Claims listed under uncertainties must stay uncertain. "
-            "Respect the forbidden list.\n"
-            "- Use the pack's named references where it provides them: when pack_named_references has a person, year, "
-            "institution/place, or finding, name it in the narration. If a field is \"not in source\", never add or "
-            "guess a name, year, institution, place, or finding.\n"
-            "- Fix any bookish or formal wording, unexplained technical terms, or missing lightness flagged in the "
-            "critique: use natural spoken Burmese with light humour and occasional slang in the TBH Labs style, kept "
-            "sparse and not forced into every paragraph, and explain technical terms with a plain everyday example.\n"
-            + raw_critique_note +
+            "- Fix every defect, but preserve the listed strengths and keep good lines, style, structure, and "
+            "cause-effect chain unchanged wherever they work.\n"
+            "- Do not rewrite the whole script from scratch; make targeted edits only. Never auto-regenerate the "
+            "draft from scratch.\n"
+            f"- The current draft is {band['char_count']:,} characters. The revised script MUST be inside the "
+            f"{BAND_MIN:,}-{BAND_MAX:,} character band (about {TARGET_CHARS:,} characters). If the draft is outside "
+            "the band or the judge flags a length defect, fix the length.\n"
+            "- Use ONLY pack facts and pack_anchors. Never invent a named reference, person, year, institution, "
+            "place, number, study, or finding to raise the score. If a field is \"not in source\", never add or "
+            "guess it. Do not add facts absent from the pack evidence.\n"
+            "- Pack uncertainties must never be stated as fact. Respect forbidden source structure; build our own "
+            "angle, structure, and example order.\n"
+            "- Fix bookish, formal, heavy, or dragging sentences with natural lively spoken Burmese in the TBH Labs "
+            "style: light humour and occasional slang kept sparse, not forced into every paragraph, short/medium "
+            "sentences. Keep technical terms but immediately follow each with a plain everyday image/example. "
+            "Show abstract ideas as concrete object/scene; use concrete anchors everywhere the pack provides them.\n"
+            + raw_judge_note +
             "- Return narration text only, no markdown or JSON wrapper.\n"
             "INPUT (JSON):\n" + json.dumps(block, ensure_ascii=False)
         )
 
     # ---------- view / send ----------
 
-    @staticmethod
-    def _version_summary(version: dict[str, Any]) -> dict[str, Any]:
-        return dict(version)
+    @classmethod
+    def _version_summary(cls, version: dict[str, Any], recommended_id: str | None = None) -> dict[str, Any]:
+        summary = dict(version)
+        if recommended_id is not None:
+            summary["recommended"] = version.get("id") == recommended_id
+        return summary
 
     @staticmethod
-    def _critique_summary(critique: dict[str, Any] | None) -> dict[str, Any] | None:
-        if not isinstance(critique, dict):
+    def _judgement_summary(judgement: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(judgement, dict):
             return None
-        return dict(critique)
+        return dict(judgement)
 
     def view(self, version_id: str | None = None) -> dict[str, Any]:
         card = self.chosen_card()
         base_estimate = self.estimate("full")
-        next_estimate = self.estimate("next_round")
         if not card:
             return {
                 "idea_id": None, "chosen": None, "can_run": False, "can_resume": False,
                 "resume_step": None, "can_next_round": False, "can_send": False,
                 "missing_research": False, "message_my": NO_CHAMPION_MY,
                 "research_version_id": None, "research_version_used": None,
-                "estimate": base_estimate, "next_round_estimate": next_estimate,
+                "estimate": base_estimate,
                 "estimated_cost_usd": base_estimate.get("estimated_cost_usd", 0.0),
                 "actual_cost_usd": 0.0, "total_cost_usd": 0.0,
-                "progress": {"state": "idle", "running": False, "step": "", "step_label_my": "",
-                             "message_my": NO_CHAMPION_MY, "error_my": "", "error_reason_my": "",
-                             "error_detail": "", "updated_at": utc_now()},
+                "progress": {
+                    "state": "idle", "running": False, "step": "", "step_label_my": "",
+                    "message_my": NO_CHAMPION_MY, "judge_calls": 0, "max_judge_calls": MAX_JUDGE_CALLS,
+                    "revisions_done": 0, "max_revisions": MAX_REVISIONS, "target_score": TARGET_SCORE,
+                    "best_score": None, "target_reached": False,
+                    "error_my": "", "error_reason_my": "", "error_detail": "", "updated_at": utc_now(),
+                },
                 "current_run": None, "current_version": None, "selected_version": None,
-                "draft": None, "critique": None, "revision": None,
-                "draft_version": None, "revision_version": None,
-                "versions": [], "critiques": [], "max_rounds": MAX_ROUNDS, "rounds_completed": 0,
+                "draft": None, "judge": None, "current_judgement": None, "judgements": [],
+                "revision": None, "draft_version": None, "revision_version": None,
+                "versions": [], "max_rounds": MAX_ROUNDS, "max_revisions": MAX_REVISIONS,
+                "rounds_completed": 0, "target_score": TARGET_SCORE, "target_reached": False,
+                "target_not_reached": False, "target_note_my": "",
+                "best_score": None, "recommended_version_id": None, "recommended_version": None,
+                "max_judge_calls": MAX_JUDGE_CALLS,
                 "sent_job_id": None, "sent_version_id": None, "sent_run_id": None,
                 "sent_research_version_id": None,
                 "error_my": "", "error_reason_my": "", "error_detail": "",
@@ -1594,7 +1763,7 @@ class ScriptStageService:
         research = self.latest_research(idea_id)
         versions_all = [item for item in document.get("versions", []) if isinstance(item, dict)]
         versions = [item for item in versions_all if item.get("kind") in ("draft", "revision")]
-        critiques_all = [item for item in document.get("critiques", []) if isinstance(item, dict)]
+        judgements_all = [item for item in document.get("judgements", []) if isinstance(item, dict)]
         runs = [item for item in document.get("runs", []) if isinstance(item, dict)]
         current_run: dict[str, Any] | None = None
         current_id = document.get("current_run_id")
@@ -1621,10 +1790,25 @@ class ScriptStageService:
             }
         running = bool(progress.get("running"))
         latest_version = versions[-1] if versions else None
+        recommended_version = self._recommended_version(document)
+        recommended_id = recommended_version.get("id") if recommended_version else None
+        best_score = self._best_score(versions)
+        completed = bool(current_run and current_run.get("status") == "complete")
+        target_reached = bool(best_score is not None and best_score >= TARGET_SCORE)
+        target_not_reached = bool(completed and not target_reached)
+        if target_reached:
+            target_note_my = "Target score 7/10 ရပါပြီ။ အမြင့်ဆုံး version ကို အကြံပြုထားပါသည်။"
+        elif target_not_reached:
+            target_note_my = (
+                "Target score 7/10 မရသေးပါ။ ပြင်ဆင်မှု အများဆုံး ၂ ကြိမ် ပြည့်သွားပါပြီ။ "
+                "အမြင့်ဆုံး version ကို အကြံပြုထားပါသည်။"
+            )
+        else:
+            target_note_my = ""
         current_version = None
-        if current_run and current_run.get("revision_version_id"):
+        if current_run and current_run.get("current_version_id"):
             current_version = next((item for item in versions
-                                    if item.get("id") == current_run.get("revision_version_id")), None)
+                                    if item.get("id") == current_run.get("current_version_id")), None)
         if current_version is None:
             current_version = latest_version
         draft_version = None
@@ -1634,29 +1818,26 @@ class ScriptStageService:
         if draft_version is None:
             draft_version = next((item for item in reversed(versions) if item.get("kind") == "draft"), None)
         revision_version = None
-        if current_run and current_run.get("revision_version_id"):
+        if current_run and current_run.get("current_version_id"):
             revision_version = next((item for item in versions
-                                     if item.get("id") == current_run.get("revision_version_id")), None)
+                                     if item.get("id") == current_run.get("current_version_id")
+                                     and item.get("kind") == "revision"), None)
         if revision_version is None:
             revision_version = next((item for item in reversed(versions) if item.get("kind") == "revision"), None)
-        critique_record = None
+        current_judgement = None
         if current_run:
-            critique_record = self._find_critique(document, current_run.get("critique_id"))
-        if critique_record is None and critiques_all:
-            critique_record = critiques_all[-1]
+            current_judgement = self._find_judgement(document, current_run.get("last_judgement_id"))
+        if current_judgement is None and judgements_all:
+            current_judgement = judgements_all[-1]
+        selected_judgement = None
+        if selected_version is not None:
+            selected_judgement = next(
+                (item for item in reversed(judgements_all)
+                 if item.get("target_version_id") == selected_version.get("id")), None)
         plan = self.resume_plan(current_run)
         can_resume = bool(plan) and not running and not missing_research
-        latest_complete = current_run is not None and current_run.get("status") == "complete"
-        complete_rounds = [int(item.get("round") or 1) for item in runs if item.get("status") == "complete"]
-        rounds_completed = max(complete_rounds) if complete_rounds else 0
-        has_round_two = any(int(item.get("round") or 1) >= 2 for item in runs)
-        can_next_round = (not running and not missing_research and latest_complete
-                          and int(current_run.get("round") or 1) < MAX_ROUNDS and not has_round_two)
-        can_run = (not running and not missing_research and not runs)
-        sendable_run = next((item for item in reversed(runs)
-                             if item.get("status") == "complete" and item.get("revision_version_id")), None)
-        can_send = bool(not running and not missing_research and sendable_run
-                        and self._find_script_version(document, sendable_run.get("revision_version_id")))
+        can_run = bool(not running and not missing_research and not runs)
+        can_send = bool(not running and not missing_research and versions)
         error_my = str((current_run or {}).get("error_my") or ("" if missing_research else document.get("error_my") or ""))
         error_reason_my = str((current_run or {}).get("error_reason_my") or
                               ("" if missing_research else document.get("error_reason_my") or ""))
@@ -1668,36 +1849,52 @@ class ScriptStageService:
             (current_run or {}).get("research_version_id") or (research or {}).get("id"))
         actual_cost = float((current_run or {}).get("actual_cost_usd") or 0.0)
         total_cost = float((current_run or {}).get("total_cost_usd") or actual_cost)
+        complete_rounds = [int(item.get("round") or 1) for item in runs if item.get("status") == "complete"]
+        version_summaries = [self._version_summary(item, recommended_id) for item in reversed(versions)]
+        judgement_summaries = [self._judgement_summary(item) for item in reversed(judgements_all)]
         return {
             "idea_id": idea_id,
             "chosen": card,
             "can_run": bool(can_run),
             "can_resume": bool(can_resume),
             "resume_step": plan,
-            "can_next_round": bool(can_next_round),
+            "can_next_round": False,
             "can_send": bool(can_send),
             "missing_research": missing_research,
             "message_my": MISSING_RESEARCH_MY if missing_research else "",
             "research_version_id": research_id,
             "research_version_used": research_id,
             "estimate": base_estimate,
-            "next_round_estimate": next_estimate,
             "estimated_cost_usd": base_estimate.get("estimated_cost_usd", 0.0),
             "actual_cost_usd": actual_cost,
             "total_cost_usd": total_cost,
             "progress": progress,
             "current_run": current_run,
-            "current_version": current_version,
-            "selected_version": selected_version,
-            "draft": draft_version,
-            "critique": self._critique_summary(critique_record),
-            "revision": revision_version,
-            "draft_version": draft_version,
-            "revision_version": revision_version,
-            "versions": [self._version_summary(item) for item in reversed(versions)],
-            "critiques": [self._critique_summary(item) for item in reversed(critiques_all)],
+            "current_version": self._version_summary(current_version, recommended_id) if current_version else None,
+            "selected_version": (self._version_summary(selected_version, recommended_id)
+                                 if selected_version else None),
+            "selected_judgement": self._judgement_summary(selected_judgement),
+            "draft": self._version_summary(draft_version, recommended_id) if draft_version else None,
+            "judge": self._judgement_summary(current_judgement),
+            "current_judgement": self._judgement_summary(current_judgement),
+            "judgements": judgement_summaries,
+            "revision": self._version_summary(revision_version, recommended_id) if revision_version else None,
+            "draft_version": self._version_summary(draft_version, recommended_id) if draft_version else None,
+            "revision_version": (self._version_summary(revision_version, recommended_id)
+                                 if revision_version else None),
+            "versions": version_summaries,
             "max_rounds": MAX_ROUNDS,
-            "rounds_completed": rounds_completed,
+            "max_revisions": MAX_REVISIONS,
+            "rounds_completed": max(complete_rounds) if complete_rounds else 0,
+            "target_score": TARGET_SCORE,
+            "target_reached": target_reached,
+            "target_not_reached": target_not_reached,
+            "target_note_my": target_note_my,
+            "best_score": best_score,
+            "recommended_version_id": recommended_id,
+            "recommended_version": (self._version_summary(recommended_version, recommended_id)
+                                    if recommended_version else None),
+            "max_judge_calls": MAX_JUDGE_CALLS,
             "sent_job_id": document.get("sent_job_id"),
             "sent_version_id": document.get("sent_version_id"),
             "sent_run_id": document.get("sent_run_id"),
@@ -1708,7 +1905,7 @@ class ScriptStageService:
         }
 
     def script_for_send(self, version_id: str | None = None) -> dict[str, Any]:
-        """Return any saved version for one-click sending, or the final revision by default."""
+        """Return any saved version for one-click sending, defaulting to the recommended one."""
         card = self.chosen_card()
         if not card:
             raise ScriptStageError(NO_CHAMPION_MY)
@@ -1722,20 +1919,13 @@ class ScriptStageService:
                             if isinstance(item, dict) and item.get("id") == version_id), None)
             if not version or not str(version.get("text") or "").strip():
                 raise ScriptStageError("ပို့ရန် script version ကို မတွေ့ပါ။")
-            run_id = version.get("run_id")
-            run = next((item for item in runs
-                        if item.get("id") == run_id or item.get("run_id") == run_id), None)
         else:
-            for candidate_run in reversed(runs):
-                if candidate_run.get("status") != "complete" or not candidate_run.get("revision_version_id"):
-                    continue
-                candidate_version = self._find_script_version(document, candidate_run.get("revision_version_id"))
-                if candidate_version and str(candidate_version.get("text") or "").strip():
-                    version = candidate_version
-                    run = candidate_run
-                    break
-            if version is None:
-                raise ScriptStageError("ပို့ရန် ပြီးဆုံးသော revised script မရှိသေးပါ။")
+            version = self._recommended_version(document)
+            if not version or not str(version.get("text") or "").strip():
+                raise ScriptStageError("ပို့ရန် script မရှိသေးပါ။")
+        run_id = version.get("run_id")
+        run = next((item for item in runs
+                    if item.get("id") == run_id or item.get("run_id") == run_id), None)
         research_id = (
             version.get("research_version_id")
             or (run or {}).get("research_version_id")
@@ -1748,6 +1938,7 @@ class ScriptStageService:
             "kind": version.get("kind") or "script",
             "label_my": version.get("label_my") or version.get("kind") or "Script",
             "research_version_id": research_id,
+            "score": version.get("score"),
             "text": str(version["text"]),
             "title": _clean(card.get("title_my")) or "ကိုယ်ပိုင်ဇာတ်လမ်း",
         }
@@ -1770,9 +1961,16 @@ class ScriptStageService:
         target = None
         if run_id:
             target = next((item for item in runs if item.get("id") == run_id), None)
+        if target is None and version_id is not None:
+            for run in reversed(runs):
+                ids = [run.get("draft_version_id"), run.get("current_version_id"),
+                       *(run.get("revision_version_ids") or [])]
+                if version_id in ids:
+                    target = run
+                    break
         if target is None:
             target = next((item for item in reversed(runs)
-                           if item.get("status") == "complete" and item.get("revision_version_id")), None)
+                           if item.get("status") == "complete"), None)
         if target is not None:
             target["sent_job_id"] = job_id
             if version_id is not None:
