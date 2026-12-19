@@ -596,17 +596,27 @@ def next_script_round() -> dict[str, Any]:
 
 
 @app.post("/api/script/send-to-job", status_code=202)
-def send_stage_script_to_job() -> dict[str, Any]:
+def send_stage_script_to_job(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    version_id = payload.get("version_id") if isinstance(payload, dict) else None
+    if version_id is not None and not isinstance(version_id, str):
+        raise HTTPException(422, "version_id မမှန်ပါ။")
     try:
-        final = script_service.final_script()
+        selected = script_service.script_for_send(version_id or None)
         state = store.create(
-            {"script": final["text"], "genres": [], "duration_minutes": None, "topic": final["title"]},
+            {"script": selected["text"], "genres": [], "duration_minutes": None, "topic": selected["title"]},
             origin="live" if not settings().get("stub_mode", True) else "stub",
         )
-        script_service.mark_sent(final["idea_id"], state["id"], final.get("run_id"))
+        script_service.mark_sent(
+            selected["idea_id"], state["id"], selected.get("run_id"),
+            selected.get("version_id"), selected.get("research_version_id"),
+        )
         WORKERS.submit(run_job, state["id"])
-        return {"job_id": state["id"], "script": final["text"], "idea_id": final["idea_id"],
-                "version_id": final.get("version_id")}
+        return {
+            "job_id": state["id"], "script": selected["text"], "idea_id": selected["idea_id"],
+            "version_id": selected.get("version_id"), "kind": selected.get("kind"),
+            "label_my": selected.get("label_my"),
+            "research_version_id": selected.get("research_version_id"),
+        }
     except ScriptStageError as exc:
         raise HTTPException(404, str(exc)) from exc
 

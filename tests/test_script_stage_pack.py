@@ -332,6 +332,42 @@ def test_live_pipeline_makes_exactly_three_routed_calls_and_records_cost(tmp_pat
     assert abs(sum(record["cost_usd"] for record in records) - 0.006) < 1e-9
 
 
+def test_out_of_band_draft_is_kept_flagged_and_fixed_by_revision_without_regeneration(tmp_path, monkeypatch):
+    draft = burmese_text(8000, "SHORT-DRAFT")
+    revision = burmese_text(10300, "LENGTH-FIXED")
+    service, provider = build_service(
+        tmp_path,
+        [draft, critique_json(), revision],
+        monkeypatch=monkeypatch,
+    )
+    view = service.run()
+
+    assert len(provider.calls) == 3
+    assert [call["role"] for call in view["current_run"]["model_calls"]] == ["draft", "critique", "revision"]
+    assert view["draft"]["text"].startswith("SHORT-DRAFT")
+    assert view["draft"]["text"] == draft
+    assert view["draft"]["char_count"] == len(draft) == 8000
+    assert view["draft"]["length_in_band"] is False
+    assert view["draft"]["length_band"]["in_band"] is False
+    assert view["draft"]["warnings"]
+    assert view["revision"]["length_in_band"] is True
+    assert len(view["versions"]) == 2
+
+    length_issues = view["critique"]["data"]["length_problems"]
+    assert length_issues
+    assert any("8,000" in issue["problem"] for issue in length_issues)
+    assert any("9,500" in issue["fix"] and "12,500" in issue["fix"] for issue in length_issues)
+    assert view["critique"]["data"]["length_in_band"] is False
+    assert view["critique"]["data"]["draft_char_count"] == 8000
+    assert "8,000" in provider.calls[1]["prompt"]
+    assert "9,500" in provider.calls[1]["prompt"] and "12,500" in provider.calls[1]["prompt"]
+    assert "MUST add a length_problems" in provider.calls[1]["prompt"]
+    assert "8,000" in provider.calls[2]["prompt"]
+    assert "9,500" in provider.calls[2]["prompt"] and "12,500" in provider.calls[2]["prompt"]
+    assert any("8,000" in issue["problem"] for issue in
+               json.loads(provider.calls[2]["prompt"].split("INPUT (JSON):\n", 1)[1])["critique"]["length_problems"])
+
+
 def test_live_second_round_once_on_latest_version_then_enforced_max(tmp_path, monkeypatch):
     draft = burmese_text(10000, "DRAFT")
     first_revision = burmese_text(10100, "REV1")
@@ -345,6 +381,12 @@ def test_live_second_round_once_on_latest_version_then_enforced_max(tmp_path, mo
     first_revision_id = view["revision"]["id"]
     assert view["can_next_round"] is True
     assert view["rounds_completed"] == 1
+    assert view["next_round_estimate"]["model_calls"] == 2
+    assert view["next_round_estimate"]["roles"] == {
+        "critique": "deepseek/deepseek-v4.1-flash-1214",
+        "revision": "google/gemini-3.8-flash",
+    }
+    assert abs(view["next_round_estimate"]["estimated_cost_usd"] - 0.0476) < 1e-9
 
     view = service.next_round()
 
@@ -376,52 +418,76 @@ def test_live_second_round_once_on_latest_version_then_enforced_max(tmp_path, mo
 
 # ---------- failure, diagnostics, resume ----------
 
-def test_critique_failure_keeps_draft_and_resume_does_not_re_spend_draft(tmp_path, monkeypatch):
+def test_unparsable_critique_keeps_raw_text_and_still_proceeds_to_revision(tmp_path, monkeypatch):
     draft = burmese_text(10000, "DRAFT-KEEP")
-    revision = burmese_text(10100, "REV-AFTER-RESUME")
+    raw_critique = "အစပိုင်းက နှေးနေတယ်။ ဒုတိယအပိုင်းမှာ ထပ်နေတယ်။ JSON မဟုတ်ဘဲ ဒီစာသားအတိုင်း ပြင်ပါ။"
+    revision = burmese_text(10100, "REV-AFTER-RAW-CRITIQUE")
     service, provider = build_service(
         tmp_path,
-        [draft, "not json at all"],
+        [draft, raw_critique, revision],
+        monkeypatch=monkeypatch,
+    )
+    view = service.run()
+    run = view["current_run"]
+
+    assert len(provider.calls) == 3
+    assert [call["role"] for call in run["model_calls"]] == ["draft", "critique", "revision"]
+    assert run["status"] == "complete"
+    assert run["failed_step"] is None
+    assert run["failed_calls"] == []
+    assert len(view["versions"]) == 2
+    assert len(view["critiques"]) == 1
+    assert view["draft"]["text"].startswith("DRAFT-KEEP")
+    assert view["revision"]["text"].startswith("REV-AFTER-RAW-CRITIQUE")
+    critique = view["critique"]
+    assert critique["parse_failed"] is True
+    assert critique["raw_text"] == raw_critique
+    assert critique["data"]["parse_failed"] is True
+    assert critique["data"]["raw_text"] == raw_critique
+    assert "JSON" in critique["summary_my"]
+    assert run["warnings"]
+    assert raw_critique in provider.calls[2]["prompt"]
+    assert "not valid JSON" in provider.calls[2]["prompt"]
+
+
+def test_parse_failed_critique_then_revision_failure_resumes_without_re_spending_steps(tmp_path, monkeypatch):
+    draft = burmese_text(10000, "DRAFT-RAW-KEEP")
+    raw_critique = "ဒီ critique က JSON မဟုတ်ပါ။ အစပိုင်း ပိုမြန်အောင် ပြင်ပါ။"
+    revision = burmese_text(10100, "REV-RAW-RESUMED")
+    service, provider = build_service(
+        tmp_path,
+        [draft, raw_critique, "# markdown heading is not allowed"],
         monkeypatch=monkeypatch,
     )
     failed = service.run()
     run = failed["current_run"]
-    assert len(provider.calls) == 2
-    assert len(failed["versions"]) == 1
+    assert len(provider.calls) == 3
     assert run["status"] == "partial"
-    assert run["failed_step"] == "critique"
-    assert failed["progress"]["running"] is False
-    assert failed["progress"]["step"] == "critique"
-    assert "စစ်ဆေး" in failed["progress"]["error_my"]
-    assert failed["progress"]["error_reason_my"]
-    assert failed["progress"]["error_detail"]
-    assert failed["can_resume"] is True
-    assert failed["resume_step"] == "critique"
-    assert run["model_calls"][1]["role"] == "critique"
+    assert run["failed_step"] == "revision"
+    assert len(failed["versions"]) == 1
+    assert len(failed["critiques"]) == 1
+    assert failed["critique"]["parse_failed"] is True
+    assert failed["critique"]["raw_text"] == raw_critique
+    assert failed["can_resume"] is True and failed["resume_step"] == "revision"
     first_run_id = run["id"]
     draft_id = failed["draft"]["id"]
+    critique_id = failed["critique"]["id"]
 
-    provider.responses.extend([critique_json(), revision])
+    provider.responses.append(revision)
     resumed = service.resume()
 
     assert len(provider.calls) == 4
-    assert [call["model"] for call in provider.calls[2:]] == [
-        "deepseek/deepseek-v4.1-flash-1214",
-        "gemini-3.8-flash",
-    ]
+    assert provider.calls[-1]["model"] == "gemini-3.8-flash"
     new_run = resumed["current_run"]
     assert new_run["id"] != first_run_id
-    assert new_run["resumed_from"] == first_run_id
-    assert new_run["resume_from"] == "critique"
-    assert new_run["status"] == "complete"
-    assert [call["role"] for call in new_run["model_calls"]] == ["critique", "revision"]
+    assert new_run["resume_from"] == "revision"
+    assert [call["role"] for call in new_run["model_calls"]] == ["revision"]
     assert resumed["draft"]["id"] == draft_id
-    assert resumed["revision"]["text"].startswith("REV-AFTER-RESUME")
+    assert resumed["critique"]["id"] == critique_id
+    assert resumed["critique"]["raw_text"] == raw_critique
     assert len(resumed["versions"]) == 2
     assert len(resumed["critiques"]) == 1
-    assert abs(new_run["actual_cost_usd"] - 0.002) < 1e-9
-    assert abs(new_run["prior_cost_usd"] - 0.002) < 1e-9
-    assert abs(new_run["total_cost_usd"] - 0.004) < 1e-9
+    assert resumed["revision"]["text"].startswith("REV-RAW-RESUMED")
 
 
 def test_revision_failure_keeps_draft_and_critique_and_resume_runs_only_revision(tmp_path, monkeypatch):
@@ -735,7 +801,10 @@ def test_ui_and_routes_contract():
     assert "progress.running" in js and "schedulePoll" in js
     assert "if (data.progress && data.progress.running) schedulePoll();" in js
     assert "estimated_cost_usd" in js and "actual_cost_usd" in js
+    assert "next_round_estimate" in js and "နောက်တစ်ကြိမ် စစ်ဆေးပြင်ဆင်မှု ခန့်မှန်း" in js
     assert "char_count" in js and "clipboard" in js
+    assert "data-send-version" in js and "version_id: sendVersionButton.dataset.sendVersion" in js
+    assert "parse_failed" in js and "raw_text" in js
     assert "/api/script/run" in js and "/api/script/resume" in js
     assert "/api/script/next-round" in js and "/api/script/send-to-job" in js
     assert "missing_research" in js and "runButton.hidden = missing" in js
@@ -804,7 +873,64 @@ def test_send_final_revised_script_uses_own_script_job_input_shape(tmp_path, mon
         "topic": CARD["title_my"],
     }
     assert payload["script"] == final_text
+    assert payload["research_version_id"] == RESEARCH_VERSION["id"]
     assert submitted and submitted[0][1] == (payload["job_id"],)
     document = json.loads((tmp_path / "ideas" / "scripts" / "idea-b1-c1.json").read_text(encoding="utf-8"))
     assert document["sent_job_id"] == payload["job_id"]
+    assert document["sent_version_id"] == view["revision"]["id"]
+    assert document["sent_research_version_id"] == RESEARCH_VERSION["id"]
     assert service.final_script()["text"] == final_text
+
+
+def test_any_saved_version_is_sendable_and_research_version_is_recorded(tmp_path, monkeypatch):
+    service, _ = build_service(tmp_path, [], stub=True)
+    first = service.run()
+    second = service.next_round()
+    versions = second["versions"]
+    assert len(versions) == 3
+    assert [version["kind"] for version in versions] == ["revision", "revision", "draft"]
+
+    job_store = JobStore(tmp_path / "jobs")
+    submitted = []
+
+    class FakeWorkers:
+        def submit(self, fn, *args):
+            submitted.append((fn, args))
+
+    from app import main
+    client = TestClient(main.app)
+    monkeypatch.setattr(main, "store", job_store)
+    monkeypatch.setattr(main, "script_service", service)
+    monkeypatch.setattr(main, "WORKERS", FakeWorkers())
+
+    for version in versions:
+        response = client.post("/api/script/send-to-job", json={"version_id": version["id"]})
+        assert response.status_code == 202
+        payload = response.json()
+        assert payload["version_id"] == version["id"]
+        assert payload["kind"] == version["kind"]
+        assert payload["research_version_id"] == RESEARCH_VERSION["id"]
+        assert payload["script"] == version["text"]
+        job = job_store.load(payload["job_id"])
+        assert job["input"] == {
+            "script": version["text"],
+            "genres": [],
+            "duration_minutes": None,
+            "topic": CARD["title_my"],
+        }
+        document = json.loads(
+            (tmp_path / "ideas" / "scripts" / "idea-b1-c1.json").read_text(encoding="utf-8")
+        )
+        assert document["sent_job_id"] == payload["job_id"]
+        assert document["sent_version_id"] == version["id"]
+        assert document["sent_run_id"] == version["run_id"]
+        assert document["sent_research_version_id"] == RESEARCH_VERSION["id"]
+        view = service.view()
+        assert view["sent_version_id"] == version["id"]
+        assert view["sent_research_version_id"] == RESEARCH_VERSION["id"]
+
+    assert len(submitted) == 3
+    bad = client.post("/api/script/send-to-job", json={"version_id": "missing-version"})
+    assert bad.status_code == 404
+    wrong_type = client.post("/api/script/send-to-job", json={"version_id": 123})
+    assert wrong_type.status_code == 422

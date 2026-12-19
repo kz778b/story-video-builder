@@ -47,7 +47,12 @@ function renderEstimate(data) {
   const estimate = data.estimate || {};
   const next = data.next_round_estimate || {};
   const labels = Object.entries(estimate.roles || {}).map(([role, model]) => `${role}: ${model}`).join(' · ');
-  estimateEl.textContent = `ခန့်မှန်း ကုန်ကျစရိတ် ${formatCost(estimate.estimated_cost_usd)} · model ${estimate.model_calls || 3} ကြိမ်${labels ? ` · ${labels}` : ''}${data.can_next_round ? ` · နောက်တစ်ကြိမ် ${formatCost(next.estimated_cost_usd)}` : ''}`;
+  const nextLabels = Object.entries(next.roles || {}).map(([role, model]) => `${role}: ${model}`).join(' · ');
+  let text = `ခန့်မှန်း ကုန်ကျစရိတ် ${formatCost(estimate.estimated_cost_usd)} · model ${estimate.model_calls || 3} ကြိမ်${labels ? ` · ${labels}` : ''}`;
+  if (data.can_next_round) {
+    text += ` · နောက်တစ်ကြိမ် စစ်ဆေးပြင်ဆင်မှု ခန့်မှန်း ${formatCost(next.estimated_cost_usd)} · model ${next.model_calls || 2} ကြိမ်${nextLabels ? ` · ${nextLabels}` : ''}`;
+  }
+  estimateEl.textContent = text;
 }
 
 function renderProgress(data) {
@@ -87,6 +92,11 @@ function renderIssues(issues) {
 function renderCritique(critique) {
   if (!critique) return '<p class="message">Critique မရှိသေးပါ။</p>';
   const data = critique.data || {};
+  const parseFailed = !!data.parse_failed || !!critique.parse_failed;
+  const rawText = critique.raw_text || data.raw_text || '';
+  const rawBlock = parseFailed
+    ? `<p class="message">Critique ကို JSON အဖြစ် ဖတ်၍မရပါ။ မူရင်း critique စာသားကို သိမ်းထားပြီး ပြင်ဆင်မှု ဆက်လုပ်ထားပါသည်။</p><pre style="white-space:pre-wrap;font-family:inherit">${esc(rawText)}</pre>`
+    : '';
   const categories = [
     ['weak_hook', 'အားနည်း hook / နှေးသော အစ'],
     ['repetition_drag', 'ထပ်ခါတလဲလဲ / ဆွဲငင်နေမှု / မတက်လှမ်းမှု'],
@@ -101,7 +111,7 @@ function renderCritique(critique) {
   }).join('');
   const strengths = (data.strengths || []).map(item => `<li>${esc(item)}</li>`).join('');
   const fixes = (data.fixes || []).map(item => `<li>${esc(item)}</li>`).join('');
-  return `<div class="source-pack"><p><strong>အနှစ်ချုပ်:</strong> ${esc(critique.summary_my || data.summary_my || '')}</p>${strengths ? `<h4>ကောင်းမွန်သောအချက်</h4><ul>${strengths}</ul>` : ''}${sections}${fixes ? `<details><summary>ပြင်ရန် ညွှန်ကြားချက်များ</summary><ol>${fixes}</ol></details>` : ''}</div>`;
+  return `<div class="source-pack"><p><strong>အနှစ်ချုပ်:</strong> ${esc(critique.summary_my || data.summary_my || '')}</p>${rawBlock}${strengths ? `<h4>ကောင်းမွန်သောအချက်</h4><ul>${strengths}</ul>` : ''}${sections}${fixes ? `<details><summary>ပြင်ရန် ညွှန်ကြားချက်များ</summary><ol>${fixes}</ol></details>` : ''}</div>`;
 }
 
 function renderScriptBlock(title, version) {
@@ -114,9 +124,10 @@ function renderRunInfo(data) {
   const run = data.current_run;
   if (!run) return '<p class="message">Script မရေးရသေးပါ။</p>';
   const failures = (run.failures || []).map(item => `<li><p>${esc(item.message_my)}${item.reason_my ? ` — ${esc(item.reason_my)}` : ''}</p>${item.detail ? `<details><summary>အသေးစိတ်</summary><pre class="usage-counts">${esc(item.detail)}</pre></details>` : ''}</li>`).join('');
+  const warnings = (run.warnings || []).map(item => `<li>${esc(item)}</li>`).join('');
   const calls = (run.model_calls || []).map(call => `<li>${esc(call.role)} · ${esc(call.model)} · ${esc(call.route)} · ${esc(call.finish_reason || '')} · tokens ${call.input_tokens || 0}/${call.output_tokens || 0} · reasoning ${call.reasoning_tokens || 0} · ${formatCost(call.cost_usd)}</li>`).join('');
   const resumed = run.resumed_from ? ` · ပြန်စခဲ့သည်: ${esc(run.resumed_from)} (${esc(run.resume_from || '')})` : '';
-  return `<p class="usage-counts">Run ${esc(run.id)} · round ${esc(run.round)} · ${esc(run.status)} · ကုန်ကျစရိတ် ${formatCost(run.actual_cost_usd)} · စုစုပေါင်း ${formatCost(data.total_cost_usd ?? run.total_cost_usd)}${run.failed_step ? ` · မအောင်မြင်သည့်အဆင့်: ${esc(stepLabel(run.failed_step))}` : ''}${resumed}</p>${failures ? `<ul class="message">${failures}</ul>` : ''}${calls ? `<details><summary>Model ခေါ်ဆိုမှု အသေးစိတ်</summary><ul class="usage-counts">${calls}</ul></details>` : ''}`;
+  return `<p class="usage-counts">Run ${esc(run.id)} · round ${esc(run.round)} · ${esc(run.status)} · research ${esc(run.research_version_id || '')} · ကုန်ကျစရိတ် ${formatCost(run.actual_cost_usd)} · စုစုပေါင်း ${formatCost(data.total_cost_usd ?? run.total_cost_usd)}${run.failed_step ? ` · မအောင်မြင်သည့်အဆင့်: ${esc(stepLabel(run.failed_step))}` : ''}${resumed}</p>${warnings ? `<ul class="message">${warnings}</ul>` : ''}${failures ? `<ul class="message">${failures}</ul>` : ''}${calls ? `<details><summary>Model ခေါ်ဆိုမှု အသေးစိတ်</summary><ul class="usage-counts">${calls}</ul></details>` : ''}`;
 }
 
 function renderOutput(data) {
@@ -128,7 +139,11 @@ function renderVersions(data) {
   if (!versions.length) {
     versionsEl.innerHTML = '<p class="usage-counts">Version မရှိသေးပါ။</p>';
   } else {
-    versionsEl.innerHTML = versions.map(version => `<article class="idea-card"><h3>${esc(version.label_my || version.kind || version.id)}</h3><p class="usage-counts">${esc(version.created_at || '')} · စာလုံးရေ ${version.char_count || 0}${version.length_in_band ? '' : ' · band ပြင်'}</p><div class="button-row"><button type="button" class="secondary" data-view-version="${esc(version.id)}">ကြည့်မယ်</button><button type="button" class="secondary" data-copy-version="${esc(version.id)}">Copy</button></div></article>`).join(' ');
+    versionsEl.innerHTML = versions.map(version => {
+      const sent = data.sent_job_id && data.sent_version_id === version.id
+        ? ` · Job ${esc(data.sent_job_id)} သို့ ပို့ပြီး` : '';
+      return `<article class="idea-card"><h3>${esc(version.label_my || version.kind || version.id)}</h3><p class="usage-counts">${esc(version.created_at || '')} · စာလုံးရေ ${version.char_count || 0}${version.length_in_band ? '' : ' · band ပြင်'} · research ${esc(version.research_version_id || '')}${sent}</p><div class="button-row"><button type="button" class="secondary" data-view-version="${esc(version.id)}">ကြည့်မယ်</button><button type="button" class="secondary" data-copy-version="${esc(version.id)}">Copy</button><button type="button" class="secondary" data-send-version="${esc(version.id)}">Job သို့ ပို့မယ်</button></div></article>`;
+    }).join(' ');
   }
   const selected = versions.find(item => item.id === selectedVersionId);
   versionViewEl.innerHTML = selected
@@ -140,7 +155,7 @@ function render(data) {
   renderChampion(data);
   renderEstimate(data);
   renderProgress(data);
-  const key = `${data.current_run?.id || ''}|${data.current_run?.status || ''}|${data.current_run?.revision_version_id || ''}|${data.current_run?.critique_id || ''}|${data.progress?.step || ''}|${data.progress?.running}|${data.progress?.error_detail || ''}|${data.critique?.id || ''}|${(data.versions || []).map(v => v.id).join(',')}|${data.can_resume}|${data.resume_step || ''}|${data.can_next_round}|${data.can_send}`;
+  const key = `${data.current_run?.id || ''}|${data.current_run?.status || ''}|${data.current_run?.revision_version_id || ''}|${data.current_run?.critique_id || ''}|${data.progress?.step || ''}|${data.progress?.running}|${data.progress?.error_detail || ''}|${data.critique?.id || ''}|${(data.versions || []).map(v => v.id).join(',')}|${data.can_resume}|${data.resume_step || ''}|${data.can_next_round}|${data.can_send}|${data.sent_job_id || ''}|${data.sent_version_id || ''}`;
   if (key !== lastKey) {
     lastKey = key;
     renderOutput(data);
@@ -247,6 +262,7 @@ sendButton.addEventListener('click', async () => {
 versionsEl.addEventListener('click', async event => {
   const viewButton = event.target.closest('[data-view-version]');
   const copyButton = event.target.closest('[data-copy-version]');
+  const sendVersionButton = event.target.closest('[data-send-version]');
   if (viewButton) {
     selectedVersionId = viewButton.dataset.viewVersion;
     lastKey = '';
@@ -258,6 +274,21 @@ versionsEl.addEventListener('click', async event => {
     if (version) {
       await copyText(version.text || '');
       messageEl.textContent = `Copy လုပ်ပြီးပါပြီ (${version.char_count || 0} လုံး)။`;
+    }
+    return;
+  }
+  if (sendVersionButton) {
+    sendVersionButton.disabled = true;
+    messageEl.textContent = '';
+    try {
+      const sent = await api('/api/script/send-to-job', {
+        method: 'POST', body: JSON.stringify({version_id: sendVersionButton.dataset.sendVersion}),
+      });
+      messageEl.textContent = `Job ဖန်တီးပြီးပါပြီ: ${sent.job_id}`;
+      await refresh();
+    } catch (error) {
+      messageEl.textContent = error.message;
+      sendVersionButton.disabled = false;
     }
   }
 });

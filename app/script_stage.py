@@ -338,6 +338,73 @@ def parse_critique(text: Any) -> dict[str, Any]:
     return result
 
 
+def fallback_critique(raw_text: Any, error: Any) -> dict[str, Any]:
+    """Keep unparsable critique text so revision can still proceed."""
+    raw = str(raw_text or "")
+    return {
+        "summary_my": (
+            "Critique ကို JSON ပုံစံအဖြစ် ဖတ်၍မရပါ။ မူရင်း critique စာသားကို သိမ်းထားပြီး "
+            "ပြင်ဆင်မှုကို ဆက်လုပ်ပါမည်။"
+        ),
+        "issues": [],
+        "fixes": [],
+        "strengths": [],
+        "weak_hook": [],
+        "repetition_drag": [],
+        "unsupported_facts": [],
+        "uncertainty_as_fact": [],
+        "forbidden_copied": [],
+        "length_problems": [],
+        "raw_text": raw,
+        "parse_failed": True,
+        "parse_error": sanitize_error(str(error)),
+    }
+
+
+def apply_length_critique(critique_data: dict[str, Any], draft_text: str) -> dict[str, Any]:
+    """Flag an out-of-band total length even if the model omitted it."""
+    band = check_length_band(draft_text)
+    critique_data["draft_char_count"] = band["char_count"]
+    critique_data["length_in_band"] = band["in_band"]
+    if band["in_band"]:
+        return critique_data
+    existing = critique_data.get("length_problems")
+    existing = existing if isinstance(existing, list) else []
+
+    def already_flagged(item: Any) -> bool:
+        if not isinstance(item, dict):
+            return False
+        text = " ".join(str(item.get(key, "")) for key in ("problem", "evidence", "fix"))
+        return (f"{band['char_count']:,}" in text or "9,500" in text or "12,500" in text
+                or str(band["char_count"]) in text)
+
+    if not any(already_flagged(item) for item in existing):
+        issue = {
+            "area": "length_problems",
+            "problem": (
+                f"စုစုပေါင်း စာလုံးရေ {band['char_count']:,} သည် သတ်မှတ် band "
+                f"{band['min_chars']:,}-{band['max_chars']:,} ပြင်ပဖြစ်သည်။"
+            ),
+            "evidence": f"စုစုပေါင်း စာလုံးရေ {band['char_count']:,}",
+            "fix": (
+                f"စုစုပေါင်း စာလုံးရေ {TARGET_CHARS:,} ခန့် "
+                f"({band['min_chars']:,}-{band['max_chars']:,}) ဖြစ်အောင် ဖြတ်တောက်/ဖြည့်စွက်ပါ။"
+            ),
+        }
+        existing.append(issue)
+        critique_data["length_problems"] = existing
+        issues = critique_data.get("issues")
+        issues = issues if isinstance(issues, list) else []
+        issues.append(issue)
+        critique_data["issues"] = issues
+        fixes = critique_data.get("fixes")
+        fixes = fixes if isinstance(fixes, list) else []
+        if issue["fix"] not in fixes:
+            fixes.append(issue["fix"])
+        critique_data["fixes"] = fixes
+    return critique_data
+
+
 class ScriptStageStore:
     """UTF-8 append-only script stage persistence under ideas/scripts/<idea_id>.json."""
 
@@ -1214,8 +1281,13 @@ class ScriptStageService:
         try:
             critique_data = parse_critique(result.text)
         except Exception as exc:
-            raise StepError("critique", "Script စစ်ဆေးချက်ကို ဖတ်၍ မရပါ။", sanitize_error(str(exc)),
-                            call=record) from exc
+            # Unparsable critique is still advice: keep the raw text and let
+            # revision proceed instead of failing or discarding the draft.
+            critique_data = fallback_critique(result.text, exc)
+            run.setdefault("warnings", []).append(
+                "Critique ကို JSON အဖြစ် ဖတ်၍မရပါ။ မူရင်း critique စာသားကို သိမ်းထားပြီး revision ဆက်လုပ်ခဲ့သည်။"
+            )
+        critique_data = apply_length_critique(critique_data, str(target.get("text") or ""))
         critique_record = {
             "id": f"critique-{run['id']}",
             "created_at": utc_now(),
@@ -1225,7 +1297,8 @@ class ScriptStageService:
             "target_char_count": target.get("char_count", len(str(target.get("text") or ""))),
             "summary_my": critique_data["summary_my"],
             "data": critique_data,
-            "raw_text": critique_data.get("raw_text", ""),
+            "raw_text": critique_data.get("raw_text", str(result.text or "")),
+            "parse_failed": bool(critique_data.get("parse_failed")),
         }
         document.setdefault("critiques", []).append(critique_record)
         run["critique_id"] = critique_record["id"]
@@ -1338,7 +1411,14 @@ class ScriptStageService:
     def _critique_prompt(card: dict[str, Any], research: dict[str, Any], draft_text: str) -> str:
         pack = research.get("pack") if isinstance(research.get("pack"), dict) else {}
         outline = research.get("outline") if isinstance(research.get("outline"), dict) else {}
-        block = {"champion_card": _card_info(card), "outline": outline, "pack": pack, "draft": draft_text}
+        band = check_length_band(draft_text)
+        block = {
+            "champion_card": _card_info(card), "outline": outline, "pack": pack, "draft": draft_text,
+            "draft_char_count": band["char_count"],
+            "target_chars": TARGET_CHARS,
+            "acceptable_length_range": [BAND_MIN, BAND_MAX],
+            "draft_in_length_band": band["in_band"],
+        }
         return (
             "You are a script editor giving structured advice for revision, NOT a pass/fail gate. Never discard the draft.\n"
             "Read the draft, the research pack, and the outline. Check only these areas:\n"
@@ -1347,7 +1427,10 @@ class ScriptStageService:
             "- unsupported_facts: facts not supported by pack evidence (quote the line)\n"
             "- uncertainty_as_fact: uncertainty claims stated as fact\n"
             "- forbidden_copied: forbidden structure or angle copied\n"
-            "- length_problems: length problems per section against the outline's target_chars\n"
+            f"- length_problems: length problems per section against the outline's target_chars, AND the total draft "
+            f"length against the {BAND_MIN:,}-{BAND_MAX:,} character band (the draft is currently "
+            f"{band['char_count']:,} characters). If the total is outside that band, you MUST add a length_problems "
+            "issue with the exact character count and a concrete fix instruction.\n"
             "For every issue give a concrete fix instruction (what to change, not a full rewrite). If an area is fine, "
             "return an empty list for it and briefly say so in strengths.\n"
             "Write human-readable text in Burmese (Myanmar Unicode). Return JSON only, no markdown, with exactly this shape:\n"
@@ -1366,7 +1449,19 @@ class ScriptStageService:
         pack = research.get("pack") if isinstance(research.get("pack"), dict) else {}
         critique_data = (critique_record.get("data") if isinstance(critique_record.get("data"), dict)
                          else critique_record)
-        block = {"draft": draft_text, "critique": critique_data, "pack": pack}
+        band = check_length_band(draft_text)
+        block = {
+            "draft": draft_text, "critique": critique_data, "pack": pack,
+            "draft_char_count": band["char_count"],
+            "target_chars": TARGET_CHARS,
+            "acceptable_length_range": [BAND_MIN, BAND_MAX],
+            "draft_in_length_band": band["in_band"],
+        }
+        raw_critique_note = (
+            "- The critique was not valid JSON. Its raw text is in critique.raw_text; use that raw critique "
+            "as advice and fix the issues it describes.\n"
+            if critique_data.get("parse_failed") else ""
+        )
         return (
             SCRIPT_PROMPT +
             "\n--- TASK 016 TARGETED REVISION ---\n"
@@ -1375,10 +1470,13 @@ class ScriptStageService:
             "- Fix every critiqued issue, but keep everything else unchanged: same style rules from above, same "
             "structure, and keep good lines and style unchanged.\n"
             "- Do not rewrite the whole script from scratch; make targeted edits only.\n"
-            f"- Keep the same length band: about {TARGET_CHARS:,} Burmese characters "
-            f"(acceptable range {BAND_MIN:,} to {BAND_MAX:,} characters).\n"
+            f"- The current draft is {band['char_count']:,} characters. "
+            f"The revised script MUST be inside the {BAND_MIN:,}-{BAND_MAX:,} character band "
+            f"(about {TARGET_CHARS:,} characters). If the draft is outside the band or the critique flags a length "
+            "problem, fix the length; otherwise keep the same length band.\n"
             "- Do not add facts that are not in the pack evidence. Claims listed under uncertainties must stay uncertain. "
             "Respect the forbidden list.\n"
+            + raw_critique_note +
             "- Return narration text only, no markdown or JSON wrapper.\n"
             "INPUT (JSON):\n" + json.dumps(block, ensure_ascii=False)
         )
@@ -1415,7 +1513,9 @@ class ScriptStageService:
                 "draft": None, "critique": None, "revision": None,
                 "draft_version": None, "revision_version": None,
                 "versions": [], "critiques": [], "max_rounds": MAX_ROUNDS, "rounds_completed": 0,
-                "sent_job_id": None, "error_my": "", "error_reason_my": "", "error_detail": "",
+                "sent_job_id": None, "sent_version_id": None, "sent_run_id": None,
+                "sent_research_version_id": None,
+                "error_my": "", "error_reason_my": "", "error_detail": "",
             }
         idea_id = self.idea_id(card)
         document = self.store.load(idea_id)
@@ -1528,34 +1628,72 @@ class ScriptStageService:
             "max_rounds": MAX_ROUNDS,
             "rounds_completed": rounds_completed,
             "sent_job_id": document.get("sent_job_id"),
+            "sent_version_id": document.get("sent_version_id"),
+            "sent_run_id": document.get("sent_run_id"),
+            "sent_research_version_id": document.get("sent_research_version_id"),
             "error_my": error_my,
             "error_reason_my": error_reason_my,
             "error_detail": error_detail,
         }
 
-    def final_script(self) -> dict[str, Any]:
+    def script_for_send(self, version_id: str | None = None) -> dict[str, Any]:
+        """Return any saved version for one-click sending, or the final revision by default."""
         card = self.chosen_card()
         if not card:
             raise ScriptStageError(NO_CHAMPION_MY)
         idea_id = self.idea_id(card)
         document = self.store.load(idea_id)
-        for run in reversed([item for item in document.get("runs", []) if isinstance(item, dict)]):
-            if run.get("status") != "complete" or not run.get("revision_version_id"):
-                continue
-            version = self._find_script_version(document, run.get("revision_version_id"))
-            if version and version.get("text"):
-                return {
-                    "idea_id": idea_id,
-                    "run_id": run.get("id"),
-                    "version_id": version.get("id"),
-                    "text": str(version["text"]),
-                    "title": _clean(card.get("title_my")) or "ကိုယ်ပိုင်ဇာတ်လမ်း",
-                }
-        raise ScriptStageError("ပို့ရန် ပြီးဆုံးသော revised script မရှိသေးပါ။")
+        runs = [item for item in document.get("runs", []) if isinstance(item, dict)]
+        version: dict[str, Any] | None = None
+        run: dict[str, Any] | None = None
+        if version_id is not None:
+            version = next((item for item in document.get("versions", [])
+                            if isinstance(item, dict) and item.get("id") == version_id), None)
+            if not version or not str(version.get("text") or "").strip():
+                raise ScriptStageError("ပို့ရန် script version ကို မတွေ့ပါ။")
+            run_id = version.get("run_id")
+            run = next((item for item in runs
+                        if item.get("id") == run_id or item.get("run_id") == run_id), None)
+        else:
+            for candidate_run in reversed(runs):
+                if candidate_run.get("status") != "complete" or not candidate_run.get("revision_version_id"):
+                    continue
+                candidate_version = self._find_script_version(document, candidate_run.get("revision_version_id"))
+                if candidate_version and str(candidate_version.get("text") or "").strip():
+                    version = candidate_version
+                    run = candidate_run
+                    break
+            if version is None:
+                raise ScriptStageError("ပို့ရန် ပြီးဆုံးသော revised script မရှိသေးပါ။")
+        research_id = (
+            version.get("research_version_id")
+            or (run or {}).get("research_version_id")
+            or document.get("research_version_id")
+        )
+        return {
+            "idea_id": idea_id,
+            "run_id": (run or {}).get("id") or version.get("run_id"),
+            "version_id": version.get("id"),
+            "kind": version.get("kind") or "script",
+            "label_my": version.get("label_my") or version.get("kind") or "Script",
+            "research_version_id": research_id,
+            "text": str(version["text"]),
+            "title": _clean(card.get("title_my")) or "ကိုယ်ပိုင်ဇာတ်လမ်း",
+        }
 
-    def mark_sent(self, idea_id: str, job_id: str, run_id: str | None = None) -> None:
+    def final_script(self) -> dict[str, Any]:
+        return self.script_for_send(None)
+
+    def mark_sent(self, idea_id: str, job_id: str, run_id: str | None = None,
+                  version_id: str | None = None, research_version_id: str | None = None) -> None:
         document = self.store.load(idea_id)
         document["sent_job_id"] = job_id
+        if version_id is not None:
+            document["sent_version_id"] = version_id
+        if run_id is not None:
+            document["sent_run_id"] = run_id
+        if research_version_id is not None:
+            document["sent_research_version_id"] = research_version_id
         document["updated_at"] = utc_now()
         runs = [item for item in document.get("runs", []) if isinstance(item, dict)]
         target = None
@@ -1566,4 +1704,8 @@ class ScriptStageService:
                            if item.get("status") == "complete" and item.get("revision_version_id")), None)
         if target is not None:
             target["sent_job_id"] = job_id
+            if version_id is not None:
+                target["sent_version_id"] = version_id
+            if research_version_id is not None:
+                target["sent_research_version_id"] = research_version_id
         self.store.save(document)
