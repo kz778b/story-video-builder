@@ -28,6 +28,7 @@ from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, ScriptWrite
 from .seed_bank import SeedBank, SeedBankError
 from .champions import ChampionService
 from .research_pack import ResearchPackService, ResearchPackError
+from .script_stage import ScriptStageService, ScriptStageError
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
@@ -38,6 +39,7 @@ source_pack_store = SourcePackStore(ideas_path())
 seed_bank = SeedBank(ROOT, settings())
 champion_service = ChampionService(ROOT, settings())
 research_service = ResearchPackService(ideas_path(), settings(), champion_service=champion_service, seed_bank=seed_bank)
+script_service = ScriptStageService(ideas_path(), settings(), champion_service=champion_service, research_service=research_service)
 pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
 _ACTIVE_JOBS: set[str] = set()
@@ -459,6 +461,11 @@ def research_page() -> FileResponse:
     return FileResponse(ROOT / "static" / "research.html")
 
 
+@app.get("/script", include_in_schema=False)
+def script_page() -> FileResponse:
+    return FileResponse(ROOT / "static" / "script.html")
+
+
 @app.get("/api/champions")
 def list_champions() -> dict[str, Any]:
     state = champion_service.state()
@@ -532,6 +539,76 @@ def run_research() -> dict[str, Any]:
         raise HTTPException(422, str(exc)) from exc
     WORKERS.submit(research_service.execute, idea_id, version_id)
     return {"accepted": True, "idea_id": idea_id, "version_id": version_id, "estimate": research_service.estimate()}
+
+
+@app.get("/api/script")
+def get_script_stage(version: str | None = None) -> dict[str, Any]:
+    try:
+        return script_service.view(version)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Script version မတွေ့ပါ။") from exc
+
+
+@app.get("/api/script/versions/{version_id}")
+def get_script_stage_version(version_id: str) -> dict[str, Any]:
+    try:
+        return script_service.view(version_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Script version မတွေ့ပါ။") from exc
+
+
+@app.post("/api/script/run", status_code=202)
+def run_script_stage() -> dict[str, Any]:
+    try:
+        idea_id, run_id = script_service.begin()
+    except ScriptStageError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    WORKERS.submit(script_service.execute, idea_id, run_id)
+    return {"accepted": True, "idea_id": idea_id, "run_id": run_id, "version_id": run_id,
+            "estimate": script_service.estimate("full")}
+
+
+@app.post("/api/script/resume", status_code=202)
+def resume_script_stage(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    run_id = ((payload.get("run_id") or payload.get("version_id"))
+              if isinstance(payload, dict) else None)
+    if run_id is not None and not isinstance(run_id, str):
+        raise HTTPException(422, "run_id မမှန်ပါ။")
+    try:
+        idea_id, new_run_id = script_service.begin_resume(run_id or None)
+    except ScriptStageError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    WORKERS.submit(script_service.execute, idea_id, new_run_id)
+    return {"accepted": True, "idea_id": idea_id, "run_id": new_run_id,
+            "version_id": new_run_id, "resumed_from": run_id,
+            "estimate": script_service.estimate()}
+
+
+@app.post("/api/script/next-round", status_code=202)
+def next_script_round() -> dict[str, Any]:
+    try:
+        idea_id, run_id = script_service.begin_next_round()
+    except ScriptStageError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    WORKERS.submit(script_service.execute, idea_id, run_id)
+    return {"accepted": True, "idea_id": idea_id, "run_id": run_id,
+            "version_id": run_id, "estimate": script_service.estimate("next_round")}
+
+
+@app.post("/api/script/send-to-job", status_code=202)
+def send_stage_script_to_job() -> dict[str, Any]:
+    try:
+        final = script_service.final_script()
+        state = store.create(
+            {"script": final["text"], "genres": [], "duration_minutes": None, "topic": final["title"]},
+            origin="live" if not settings().get("stub_mode", True) else "stub",
+        )
+        script_service.mark_sent(final["idea_id"], state["id"], final.get("run_id"))
+        WORKERS.submit(run_job, state["id"])
+        return {"job_id": state["id"], "script": final["text"], "idea_id": final["idea_id"],
+                "version_id": final.get("version_id")}
+    except ScriptStageError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @app.post("/api/seeds/refresh")

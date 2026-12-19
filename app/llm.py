@@ -389,13 +389,39 @@ class LLM:
                         payload = {"text": ""}
                     text = payload.get("text", "")
                     finish_reason = str(payload.get("finish_reason") or "")
+                    provider_name = "stub" if isinstance(call_provider, StubProvider) else ("openrouter" if route == "openrouter" else self.config.get("provider", "gemini"))
+                    payload_usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {
+                        "prompt_tokens": int(payload.get("input_tokens", 0) or 0),
+                        "completion_tokens": int(payload.get("output_tokens", 0) or 0),
+                        "reasoning_tokens": int(payload.get("reasoning_tokens", 0) or 0),
+                    }
                     if "MAX_TOKENS" in finish_reason:
                         if attempt < max_attempts:
+                            # A truncated call may already be billed. Record its
+                            # diagnostics before the budget-doubling retry.
+                            truncated = LLMResult(
+                                text="", input_tokens=int(payload.get("input_tokens", 0) or 0),
+                                output_tokens=int(payload.get("output_tokens", 0) or 0),
+                                attempts=attempt, provider=provider_name, model=requested_model,
+                                finish_reason=payload.get("finish_reason"),
+                                thoughts_tokens=int(payload.get("thoughts_tokens", 0) or 0),
+                                error_type="IncompleteResponse",
+                                error_message="MAX_TOKENS after doubled output budget",
+                                requested_model=primary_model, fallback_used=fallback_used,
+                                route=route, cost_usd=float(payload.get("cost_usd") or 0),
+                                cost_source="api" if payload.get("cost_usd") is not None else "estimate",
+                                role=job_type or stage,
+                                reasoning_tokens=int(payload.get("reasoning_tokens", 0) or 0),
+                                native_finish_reason=payload.get("native_finish_reason"),
+                                usage=payload_usage,
+                            )
+                            self._safe_log(job_id, stage, truncated, started)
                             budget = (budget or 8192) * 2
                             time.sleep(float(retry.get("backoff_seconds", 0.5)))
                             continue
                         error = RuntimeError("IncompleteResponse: MAX_TOKENS after doubled output budget")
                         error.partial_text = text
+                        error.payload = payload
                         raise error
                     error_type = payload.get("error_type")
                     error_message = sanitize_error(payload.get("error_message", "")) if payload.get("error_message") else None
@@ -425,7 +451,6 @@ class LLM:
                             empty_error = RuntimeError(empty_message)
                         empty_error.payload = diagnostics
                         raise empty_error
-                    provider_name = "stub" if isinstance(call_provider, StubProvider) else ("openrouter" if route == "openrouter" else self.config.get("provider", "gemini"))
                     result = LLMResult(text, payload.get("input_tokens", 0), payload.get("output_tokens", 0),
                         attempt, provider_name, requested_model, payload.get("sources", []), bool(payload.get("grounding_used")),
                         payload.get("grounding_error"), payload.get("finish_reason"), payload.get("thoughts_tokens", 0),

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="my">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Script · Story Video Builder</title><link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="ideas-page">
+  <main class="ideas-shell">
+    <nav><a href="/research">← Research pack</a> · <a href="/champions">Champion များ</a> · <a href="/ideas">အကြံများ</a></nav>
+    <header class="ideas-hero">
+      <p class="eyebrow">SCRIPT DRAFT · CRITIQUE · REVISION</p>
+      <h1>Script ရေး၊ စစ်ဆေး၊ ပြင်ဆင်</h1>
+      <p>ရွေးထားတဲ့ champion နဲ့ ပြီးမြောက်သော research pack ကိုသုံးပြီး မူကြမ်းရေး၊ စစ်ဆေး၊ ပြင်ဆင်ပါ။ Version တိုင်း သိမ်းထားပါသည်။</p>
+    </header>
+    <section class="ideas-control">
+      <div id="script-champion"><p class="usage-counts">Champion ကို ဖတ်နေသည်…</p></div>
+      <p id="script-research-version" class="usage-counts"></p>
+      <div class="ideas-actions">
+        <button id="run-script" type="button" hidden disabled>Script ရေးမယ်</button>
+        <button id="resume-script" type="button" class="secondary" hidden>ပြန်စမယ်</button>
+        <button id="next-round" type="button" class="secondary" hidden>နောက်တစ်ကြိမ် စစ်ဆေးပြင်ဆင်မယ်</button>
+        <button id="send-script" type="button" class="secondary" hidden>Job သို့ ပို့မယ်</button>
+        <span id="script-message" role="status" class="message"></span>
+      </div>
+      <p id="script-estimate" class="usage-counts"></p>
+      <p id="script-progress" class="usage-counts"></p>
+    </section>
+    <section id="script-output"></section>
+    <section>
+      <h2>Script version များ</h2>
+      <div id="script-versions"></div>
+      <div id="script-version-view"></div>
+    </section>
+  </main>
+  <script src="/static/script.js"></script>
+</body>
+</html>

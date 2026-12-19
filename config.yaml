@@ -59,6 +59,9 @@ openrouter:
   max_attempts: 2
   pack_max_output_tokens: 24000
   outline_max_output_tokens: 24000
+  draft_max_output_tokens: 24000
+  revision_max_output_tokens: 24000
+  critique_max_output_tokens: 24000
   structured_reasoning:
     max_tokens: 8000
   deepseek_provider:
