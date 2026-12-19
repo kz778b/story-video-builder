@@ -46,6 +46,39 @@ DEFAULT_THINKING_BUDGET = 512
 SCRIPT_STALE_SECONDS = 10 * 60
 ESTIMATE_FALLBACK_USD = 0.15
 
+# Speaking-voice rules extracted from the owner's reference scripts.
+# Prompts carry these rules, never a channel name: the model cannot know
+# the channel, it can only follow concrete rules.
+VOICE_RULES = (
+    "- Talk like a friend thinking aloud in a tea shop, never a lecturer\n"
+    "  or essay. Narrator says ကျွန်တော် occasionally; address the viewer\n"
+    "  as ခင်ဗျား / ခင်ဗျားတို့ only a few times in the whole script.\n"
+    "- Open inside a familiar moment or feeling from the viewer's own\n"
+    "  life, then the paradox, then the big question. Inner thoughts are\n"
+    "  first-person, as the viewer would think them (ငါ ... မလဲ).\n"
+    "- Thinking-aloud connectors: ဆိုတော့, ဒါပေမဲ့, အဲ့ဒါ ဘာလဲဆိုတော့,\n"
+    "  ပြဿနာက ဘာလဲဆိုတော့, ဆိုလို့ရှိရင်, ကျတော့, ထားပါတော့. Pivot\n"
+    "  with ဒါပေမဲ့ when the obvious explanation turns out incomplete.\n"
+    "- Spoken sentence endings: mostly တယ်; ပေါ့ / နော် now and then;\n"
+    "  ဗျ rarely (at most about 12 times in the whole script); almost\n"
+    "  never formal ပါတယ် / ပါသည်; avoid မဟုတ်လား. Particles are\n"
+    "  seasoning, not filler — do not end most sentences with one.\n"
+    "- Spread 9-17 rhetorical questions through the script, pulling the\n"
+    "  viewer along. Short fragments and punch sentences are welcome;\n"
+    "  repeating a phrase for spoken emphasis is natural.\n"
+    "- English loanwords where Burmese speakers actually use them\n"
+    "  (experience, accident, signal, bias, phone, Facebook): do not\n"
+    "  translate them stiffly, do not show off with them either.\n"
+    "- Light self-aware humour or a small aside now and then, then\n"
+    "  straight back to the topic. Slang sparse, never a forced joke\n"
+    "  in every paragraph.\n"
+    "- Everyday Myanmar texture where natural: phone at midnight,\n"
+    "  contact list, tea shop, family, bus.\n"
+    "- Close reflective, or with a question left with the viewer. No\n"
+    "  moral, no lecture, no call to action.\n"
+    "- If a sentence would not be said aloud to a friend, shorten it."
+)
+
 TASTE_PROFILE = (
     "1. Concrete anchors everywhere: named person, year, place, number.\n"
     "   Vague \"scientists found\" is a defect.\n"
@@ -53,9 +86,9 @@ TASTE_PROFILE = (
     "   kept, immediately followed by plain image/example.\n"
     "3. Cause-effect chain, escalating layers; each section answers the\n"
     "   previous question and raises a deeper one. No repetition/filler.\n"
-    "4. Speaking style is TBH Labs: natural spoken Burmese, light humour\n"
-    "   and occasional slang sparse, lively, short/medium sentences,\n"
-    "   never bookish essay voice.\n"
+    "4. Speaking voice — follow these rules exactly; they are the whole\n"
+    "   voice, nothing else may colour register, humour, or particles:\n"
+    + VOICE_RULES + "\n"
     "5. Viewer inside it: second-person scenes, direct address,\n"
     "   Myanmar-life texture where natural.\n"
     "6. Root-cause reveal + reframe ending; viewer sees topic/life\n"
@@ -64,7 +97,7 @@ TASTE_PROFILE = (
 )
 
 SCORING_GUIDE = (
-    "9-10: anchors dense, strong escalating chain, light TBH Labs voice, clear reframe.\n"
+    "9-10: anchors dense, strong escalating chain, light spoken voice per rule 4, clear reframe.\n"
     "7-8: publishable with minor patches.\n"
     "5-6: correct but bookish or vague.\n"
     "3-4: drags, repeats, or lectures.\n"
@@ -410,8 +443,10 @@ def apply_length_judgement(judgement_data: dict[str, Any], draft_text: str) -> d
         if not isinstance(item, dict):
             return False
         text = " ".join(str(item.get(key, "")) for key in ("quote", "rule", "fix"))
+        lowered = text.lower()
         return (f"{band['char_count']:,}" in text or "9,500" in text or "12,500" in text
-                or str(band["char_count"]) in text)
+                or str(band["char_count"]) in text or "length" in lowered
+                or "အရှည်" in text or "စာလုံးအရေအတွက်" in text or "စာလုံးရေ" in text)
 
     if not any(already_flagged(item) for item in defects):
         defects.append({
@@ -807,7 +842,7 @@ class ScriptStageService:
         versions = cls._versions(document)
         if not versions:
             return None
-        scored: list[tuple[float, int, dict[str, Any]]] = []
+        scored: list[tuple[float, int, int, int, dict[str, Any]]] = []
         for version in versions:
             score = cls._version_score(version)
             if score is None:
@@ -816,9 +851,16 @@ class ScriptStageService:
                 number = int(version.get("version_number") or 0)
             except (TypeError, ValueError):
                 number = 0
-            scored.append((score, number, version))
+            try:
+                char_count = int(version.get("char_count") or version.get("character_count")
+                                 or len(str(version.get("text") or "")))
+            except (TypeError, ValueError):
+                char_count = len(str(version.get("text") or ""))
+            in_band = 1 if BAND_MIN <= char_count <= BAND_MAX else 0
+            distance = abs(TARGET_CHARS - char_count)
+            scored.append((score, in_band, -distance, number, version))
         if scored:
-            return max(scored, key=lambda item: (item[0], item[1]))[2]
+            return max(scored, key=lambda item: item[:4])[4]
         def number(version: dict[str, Any]) -> int:
             try:
                 return int(version.get("version_number") or 0)
@@ -994,10 +1036,6 @@ class ScriptStageService:
                 raise ScriptStageError(MISSING_RESEARCH_MY)
             runs = document.get("runs") if isinstance(document.get("runs"), list) else []
             latest = runs[-1] if runs and isinstance(runs[-1], dict) else None
-            if latest and latest.get("status") == "complete":
-                raise ScriptStageError(
-                    "Script ရှိပြီးသားဖြစ်ပါသည်။ Version များကို ကြည့်ပြီး Job သို့ ပို့နိုင်ပါသည်။"
-                )
             if latest and latest.get("status") in ("running", "partial", "failed"):
                 if self.resume_plan(latest):
                     raise ScriptStageError("မပြီးသေးသော script run ရှိပါသည်။ 'ပြန်စမယ်' ကို နှိပ်ပါ။")
@@ -1575,7 +1613,11 @@ class ScriptStageService:
             "Write ONE complete Burmese narration script for this idea using the outline and research pack below.\n"
             "Rules for this draft, in addition to the style rules above:\n"
             f"- Follow the outline's sections, turns, and target lengths. Total about {TARGET_CHARS:,} Burmese characters "
-            f"(acceptable range {BAND_MIN:,} to {BAND_MAX:,} characters).\n"
+            f"(acceptable range {BAND_MIN:,} to {BAND_MAX:,} characters). Control length by sentences, not characters: "
+            "write 110-130 sentences in total, most of them 5-10 words and none over about 18 words. Distribute "
+            "sentences across the outline sections in proportion to their target lengths, with no main section under "
+            "15 sentences. Before finishing, count your sentences; if under 110, expand concrete scenes, examples, "
+            "and cause-effect steps from the pack — never filler, recap, or repeated limitations.\n"
             "- Use ONLY facts in the pack evidence. Never invent numbers, dates, names, events, studies, or quotes.\n"
             "- Use pack_anchors and concrete scenes where provided: when an evidence item has named_people, year, "
             "institution_or_place, what_they_found, or concrete_detail other than \"not in source\", name that "
@@ -1590,14 +1632,16 @@ class ScriptStageService:
             "- Claims listed under uncertainties must NOT be stated as fact. Where a number conflicts, use the sourced "
             "range from the pack evidence or say it is uncertain.\n"
             "- Respect the forbidden list: build our own story, angle, and example order; never copy the source's "
-            "structure.\n"
+            "distinctive angle, example order, or conclusion. Following the natural logical order of the facts "
+            "(question, mechanism, evidence, deeper mechanism) is NOT copying and must not be contorted to look "
+            "different; keep the cause-effect chain in the order a viewer can follow.\n"
             "- The hook must put the viewer inside a concrete scene in the first 30 seconds. Ask the big question within "
             "the first minute.\n"
             "- Include the outlined mid-turn and ending takeaway as outlined. No moral lecture and no CTA.\n"
-            "- Write natural spoken Burmese like telling a friend in a tea shop, with light humour and occasional slang "
-            "in the TBH Labs style, used sparsely and only where it fits, never forced into every paragraph. Avoid "
-            "bookish or formal phrasing; if a sentence sounds like an essay, say it shorter and more plainly. Keep "
-            "sentences short/medium and lively.\n"
+            "- Speaking voice — follow these rules exactly; they are the whole voice, and no other reference may "
+            "colour register, humour, or particles (other references teach only content flow, structure, and "
+            "concreteness):\n" + VOICE_RULES + "\n"
+            "- Avoid bookish or formal phrasing; keep sentences short/medium and lively.\n"
             "- Explain every technical term in plain Burmese with an everyday example the viewer can picture. Do not "
             "leave a term unexplained and do not define it like a dictionary.\n"
             "- Plain spoken Burmese narration, second person where natural. Return narration text only, no markdown or "
@@ -1621,6 +1665,9 @@ class ScriptStageService:
             "target_length": {"target_chars": TARGET_CHARS, "min_chars": BAND_MIN, "max_chars": BAND_MAX},
             "draft": draft_text,
             "draft_char_count": band["char_count"],
+            "draft_sentence_count": len([s for s in re.split(r"[။!?]+", draft_text) if s.strip()]),
+            "target_sentence_range": [110, 130],
+            "filler_particle_counts": {"ဗျ": draft_text.count("ဗျ"), "မဟုတ်လား": draft_text.count("မဟုတ်လား")},
             "target_chars": TARGET_CHARS,
             "acceptable_length_range": [BAND_MIN, BAND_MAX],
             "draft_in_length_band": band["in_band"],
@@ -1637,15 +1684,22 @@ class ScriptStageService:
             "- Do NOT deduct for absent humour alone; light humour and occasional slang should be sparse, not forced "
             "into every paragraph.\n"
             "- Deduct for bookish/heavy/dragging sentences, unexplained technical terms, repetition, uncertainty "
-            "stated as fact, forbidden source structure or copied source angle, and facts not supported by pack "
-            "evidence.\n"
+            "stated as fact, copied source angle, and facts not supported by pack evidence. Forbidden structure means "
+            "copying the source's distinctive angle, example order, or conclusion — NOT following the natural logical "
+            "order of the facts (question, mechanism, evidence, deeper mechanism). Never demand reordering a logical "
+            "cause-effect chain just to look different from the source.\n"
+            "- Return at most 4 defects, ranked by impact: only the defects that most block a score of 7. Merge "
+            "related defects into one. Minor polish that would not change the score does not belong in the list. "
+            "If filler particles are excessive (see filler_particle_counts; 'ဗျ' over about 12 or repeated "
+            "'မဟုတ်လား'), count that as one defect. If draft_sentence_count is under 110, the length fix must "
+            "ask for 110-130 sentences by expanding concrete scenes and cause-effect steps, not filler or recap.\n"
             "- You MUST flag a weak hook or slow opening (quote the exact lines), and you MUST flag a total length "
             f"outside {BAND_MIN:,}-{BAND_MAX:,} characters (target about {TARGET_CHARS:,}; the draft is currently "
             f"{band['char_count']:,} characters). If outside the band, add a defect with the exact character count and "
             "a concrete fix.\n"
             "- Judge against the supplied pack anchors, pack uncertainties, forbidden source structure, and target "
             "length. Check the question->answer->deeper-question chain, concrete object/scene for abstract ideas, "
-            "cause-effect escalation without repetition, TBH Labs spoken style, viewer-inside scenes, and root-cause "
+            "cause-effect escalation without repetition, speaking voice against taste rule 4, viewer-inside scenes, and root-cause "
             "reveal + reframe ending.\n"
             "- For every defect give quote (exact quoted line), rule (which taste rule or check failed), and fix "
             "(concrete fix instruction, not a full rewrite).\n"
@@ -1695,16 +1749,23 @@ class ScriptStageService:
             "- Do not rewrite the whole script from scratch; make targeted edits only. Never auto-regenerate the "
             "draft from scratch.\n"
             f"- The current draft is {band['char_count']:,} characters. The revised script MUST be inside the "
-            f"{BAND_MIN:,}-{BAND_MAX:,} character band (about {TARGET_CHARS:,} characters). If the draft is outside "
-            "the band or the judge flags a length defect, fix the length.\n"
+            f"{BAND_MIN:,}-{BAND_MAX:,} character band (about {TARGET_CHARS:,} characters) AND 110-130 sentences, "
+            "most of them 5-10 words and none over about 18 words. Never let a revision shrink below the band: "
+            "if fixing a defect removes text, replace it with concrete scenes, examples, or cause-effect steps "
+            "from the pack. Before finishing, count your sentences; if under 110, expand — never with filler, "
+            "recap, or repeated limitations.\n"
             "- Use ONLY pack facts and pack_anchors. Never invent a named reference, person, year, institution, "
             "place, number, study, or finding to raise the score. If a field is \"not in source\", never add or "
             "guess it. Do not add facts absent from the pack evidence.\n"
-            "- Pack uncertainties must never be stated as fact. Respect forbidden source structure; build our own "
-            "angle, structure, and example order.\n"
-            "- Fix bookish, formal, heavy, or dragging sentences with natural lively spoken Burmese in the TBH Labs "
-            "style: light humour and occasional slang kept sparse, not forced into every paragraph, short/medium "
-            "sentences. Keep technical terms but immediately follow each with a plain everyday image/example. "
+            "- Pack uncertainties must never be stated as fact. Respect forbidden source structure: never copy the "
+            "source's distinctive angle, example order, or conclusion. But following the natural logical order of "
+            "the facts is not copying — do not move a layer out of its logical place just to look different, and "
+            "never break the cause-effect chain the viewer is following.\n"
+            "- Fix bookish, formal, heavy, or dragging sentences so the voice matches taste profile rule 4 "
+            "exactly (thinking-aloud connectors, spoken endings, rare ဗျ, no formal ပါတယ်, rhetorical "
+            "questions, natural English loanwords, sparse humour). No other reference may colour register, "
+            "humour, or particles. Keep short/medium sentences. Keep "
+            "technical terms but immediately follow each with a plain everyday image/example. "
             "Show abstract ideas as concrete object/scene; use concrete anchors everywhere the pack provides them.\n"
             + raw_judge_note +
             "- Return narration text only, no markdown or JSON wrapper.\n"
@@ -1836,7 +1897,7 @@ class ScriptStageService:
                  if item.get("target_version_id") == selected_version.get("id")), None)
         plan = self.resume_plan(current_run)
         can_resume = bool(plan) and not running and not missing_research
-        can_run = bool(not running and not missing_research and not runs)
+        can_run = bool(not running and not missing_research)
         can_send = bool(not running and not missing_research and versions)
         error_my = str((current_run or {}).get("error_my") or ("" if missing_research else document.get("error_my") or ""))
         error_reason_my = str((current_run or {}).get("error_reason_my") or

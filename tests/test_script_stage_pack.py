@@ -19,6 +19,7 @@ from app.script_stage import (
     TARGET_CHARS,
     TARGET_SCORE,
     TASTE_PROFILE,
+    VOICE_RULES,
     ScriptStageError,
     ScriptStageService,
     apply_length_judgement,
@@ -426,9 +427,10 @@ def test_prompts_require_pack_anchors_taste_profile_plain_terms_and_revision_gua
         assert "what_they_found" in prompt
         assert "concrete_detail" in prompt
 
-    assert "TBH Labs" in draft_prompt
-    assert "light humour" in draft_prompt
-    assert "occasional slang" in draft_prompt
+    assert VOICE_RULES in draft_prompt
+    assert "TBH" not in draft_prompt
+    assert "thinking aloud" in draft_prompt
+    assert "Slang sparse" in draft_prompt
     assert "bookish" in draft_prompt and "everyday example" in draft_prompt
     assert "Never invent" in draft_prompt
     assert '"pack_anchors"' in draft_prompt
@@ -457,7 +459,9 @@ def test_prompts_require_pack_anchors_taste_profile_plain_terms_and_revision_gua
     assert "uncertainties must never be stated as fact" in revision_prompt
     assert "forbidden source structure" in revision_prompt
     assert "everyday image/example" in revision_prompt
-    assert "not forced into every paragraph" in revision_prompt
+    assert VOICE_RULES in revision_prompt
+    assert "Slang sparse" in revision_prompt
+    assert "No other reference may colour register" in revision_prompt
 
     assert [call["model"] for call in provider.calls] == [
         "gemini-3.8-flash",
@@ -578,9 +582,8 @@ def test_loop_caps_at_two_revisions_and_recommends_highest_scoring_version(tmp_p
     assert "7/10" in view["target_note_my"] and "မရ" in view["target_note_my"]
     assert "အကြံပြု" in view["progress"]["message_my"]
     assert view["can_send"] is True
+    assert view["can_run"] is True
     assert len(view["judgements"]) == 3
-    with pytest.raises(ScriptStageError):
-        service.begin()
     assert len(provider.calls) == 6
     assert service.script_for_send()["version_id"] == view["draft"]["id"]
     document = json.loads((tmp_path / "ideas" / "scripts" / "idea-b1-c1.json").read_text(encoding="utf-8"))
@@ -881,7 +884,7 @@ def test_stub_mode_runs_taste_loop_keeps_append_only_versions_and_no_manual_seco
     assert view["recommended_version"]["recommended"] is True
     assert view["target_reached"] is True
     assert view["can_next_round"] is False
-    assert view["can_run"] is False
+    assert view["can_run"] is True
     for version in view["versions"]:
         band = check_length_band(version["text"])
         assert band["in_band"] is True
@@ -891,8 +894,6 @@ def test_stub_mode_runs_taste_loop_keeps_append_only_versions_and_no_manual_seco
 
     document_before = json.loads((tmp_path / "ideas" / "scripts" / "idea-b1-c1.json").read_text(encoding="utf-8"))
     first_versions = json.loads(json.dumps(document_before["versions"]))
-    with pytest.raises(ScriptStageError):
-        service.begin()
     with pytest.raises(ScriptStageError):
         service.begin_resume()
     assert not hasattr(service, "begin_next_round")
@@ -1212,3 +1213,19 @@ def test_any_saved_version_is_sendable_and_research_version_is_recorded(tmp_path
     assert bad.status_code == 404
     wrong_type = client.post("/api/script/send-to-job", json={"version_id": 123})
     assert wrong_type.status_code == 422
+
+
+def test_recommended_version_tie_prefers_in_band_then_closest_to_target():
+    document = {"versions": [
+        {"id": "v4", "kind": "revision", "version_number": 4, "score": 6.0,
+         "char_count": 9752, "text": "x"},
+        {"id": "v5", "kind": "revision", "version_number": 5, "score": 6.0,
+         "char_count": 8511, "text": "x"},
+    ]}
+    assert ScriptStageService._recommended_version(document)["id"] == "v4"
+
+    document["versions"][1]["char_count"] = 10900
+    assert ScriptStageService._recommended_version(document)["id"] == "v5"
+
+    document["versions"][0]["score"] = 6.5
+    assert ScriptStageService._recommended_version(document)["id"] == "v4"
