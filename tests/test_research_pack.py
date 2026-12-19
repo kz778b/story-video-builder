@@ -7,6 +7,7 @@ import pytest
 from app.research_pack import (
     MAX_PACK_PAGE_CHARS,
     MAX_PACK_TOTAL_CHARS,
+    NOT_IN_SOURCE,
     OUTLINE_MAX_OUTPUT_TOKENS,
     PACK_MAX_OUTPUT_TOKENS,
     ResearchPackError,
@@ -205,10 +206,62 @@ def test_pack_parser_accepts_list_fence_and_alternate_field_names():
     assert pack["main_question"] == "Q"
     assert pack["assumed_answer"] == "A"
     assert pack["mechanism"] == "M"
-    assert pack["evidence"] == [{"fact": "F", "why_it_matters": "W", "source": "seed"}]
+    assert pack["evidence"] == [{
+        "fact": "F", "why_it_matters": "W", "source": "seed",
+        "named_people": "not in source", "year": "not in source",
+        "institution_or_place": "not in source", "what_they_found": "not in source",
+    }]
     assert pack["layers"] == [{"question": "LQ", "evidence": ["F"]}]
     assert pack["uncertainties"] == ["C"]
     assert pack["forbidden"] == ["X"]
+
+
+def test_pack_parser_records_named_source_fields_and_defaults_not_in_source():
+    raw = json.dumps({
+        "question": "Q", "assumption": "A", "mechanism": "M",
+        "evidence": [
+            {"fact": "F1", "why_it_matters": "W", "source": "u",
+             "named_people": "Jane Doe", "year": "1930",
+             "institution_or_place": "Example University",
+             "what_they_found": "heart rate fell in seals"},
+            {"fact": "F2", "why_it_matters": "W2", "source": "u2",
+             "named_people": "", "year": "Not In Source",
+             "institution": "not in source", "finding_summary": "not in source"},
+        ],
+        "myanmar_connection": "none found", "uncertainties": [], "forbidden": [],
+    }, ensure_ascii=False)
+    pack = parse_pack(raw)
+    assert pack["evidence"][0] == {
+        "fact": "F1", "why_it_matters": "W", "source": "u",
+        "named_people": "Jane Doe", "year": "1930",
+        "institution_or_place": "Example University",
+        "what_they_found": "heart rate fell in seals",
+    }
+    assert pack["evidence"][1]["named_people"] == NOT_IN_SOURCE
+    assert pack["evidence"][1]["year"] == NOT_IN_SOURCE
+    assert pack["evidence"][1]["institution_or_place"] == NOT_IN_SOURCE
+    assert pack["evidence"][1]["what_they_found"] == NOT_IN_SOURCE
+
+
+def test_evidence_guard_preserves_named_source_fields_for_supported_fact():
+    pack = parse_pack(json.dumps({
+        "main_question": "Q", "assumed_answer": "A", "mechanism": "M",
+        "evidence": [{
+            "fact": "Diving seals lower their heart rate through the diving reflex.",
+            "why_it_matters": "W", "source": "https://example.org/q1-a",
+            "named_people": "Jane Doe", "year": "1930",
+            "institution_or_place": "Example University",
+            "what_they_found": "heart rate fell in seals",
+        }],
+        "myanmar_connection": "none found", "uncertainties": [], "forbidden": [],
+    }, ensure_ascii=False))
+    kept = list(pages().values())[0] + list(pages().values())[1] + list(pages().values())[2]
+    guarded, moved = apply_evidence_guard(pack, SEEDS, kept)
+    assert moved == []
+    assert guarded["evidence"][0]["named_people"] == "Jane Doe"
+    assert guarded["evidence"][0]["year"] == "1930"
+    assert guarded["evidence"][0]["institution_or_place"] == "Example University"
+    assert guarded["evidence"][0]["what_they_found"] == "heart rate fell in seals"
 
 
 def test_outline_parser_accepts_fence_alternate_names_and_fills_target_chars():
@@ -278,9 +331,16 @@ def test_live_pack_prompt_uses_pages_and_forbids_invented_facts(tmp_path):
     provider = FakeProvider([json.dumps({"questions": QUESTIONS}), pack_response(), outline_response()])
     service = build_service(tmp_path, provider=provider, exa=FakeExa(pages()))
     service.run()
-    assert "Use ONLY facts present in the seed records" in provider.calls[1]["prompt"]
-    assert "https://example.org/q1-a" in provider.calls[1]["prompt"]
+    prompt = provider.calls[1]["prompt"]
+    assert "Use ONLY facts present in the seed records" in prompt
+    assert "https://example.org/q1-a" in prompt
     assert "Never introduce facts absent from the pack" in provider.calls[2]["prompt"]
+    assert '"named_people":"... or not in source"' in prompt
+    assert '"year":"... or not in source"' in prompt
+    assert '"institution_or_place":"... or not in source"' in prompt
+    assert '"what_they_found":"... or not in source"' in prompt
+    assert 'write exactly "not in source"' in prompt
+    assert "Never infer, guess, combine, or invent a person, year, institution, place" in prompt
 
 
 def test_exa_failure_degrades_to_seed_only_and_is_marked(tmp_path):

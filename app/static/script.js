@@ -104,6 +104,10 @@ function renderCritique(critique) {
     ['uncertainty_as_fact', 'မသေချာမှုကို အမှန်အဖြစ်ပြောမှု'],
     ['forbidden_copied', 'မကူးယူရမည့် ပုံစံ/ရှုထောင့် ကူးယူမှု'],
     ['length_problems', 'အပိုင်းအလိုက် အရှည်ပြဿနာ'],
+    ['bookish_phrasing', 'စာအုပ်ဆန်သော / တရားဝင်ဆန်သော အသုံးအနှုန်း'],
+    ['unexplained_terms', 'ရှင်းမပြသော နည်းပညာဝေါဟာရ'],
+    ['lack_of_lightness', 'ပေါ့ပါးမှု / ဟာသ လျော့နည်းခြင်း'],
+    ['missing_named_reference', 'pack ပေးထားသော အမည်ရည်ညွှန်း ချန်ထားမှု'],
   ];
   const sections = categories.map(([field, label]) => {
     const issues = data[field] || [];

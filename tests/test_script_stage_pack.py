@@ -232,6 +232,23 @@ def test_critique_parser_accepts_fence_list_and_alternate_keys():
     assert parsed_prose["length_problems"][0]["fix"] == "ချုံ့ပါ"
 
 
+def test_critique_parser_accepts_spoken_style_and_named_reference_categories():
+    parsed = parse_critique(json.dumps({
+        "summary_my": "ပိုပြောစကားဆန်အောင် ပြင်ရမယ်။",
+        "bookish_sentences": [{"problem": "စာအုပ်ဆန်", "evidence": "ဤအချက်ကို တင်ပြသည်။",
+                               "fix": "ပြောစကားဆန်အောင် ပြင်ပါ။"}],
+        "unexplained_technical_terms": [{"problem": "ဝေါဟာရ မရှင်းပြပါ", "evidence": "diving reflex",
+                                         "fix": "နေ့စဉ်ဥပမာနဲ့ ရှင်းပါ။"}],
+        "lack_of_humor": [{"problem": "ပေါ့ပါးမှုနည်း", "evidence": "အပိုင်း ၂", "fix": "ဟာသအနည်းငယ်ထည့်ပါ။"}],
+        "missing_named_references": [{"problem": "Jane Doe မပါ", "evidence": "သုတေသီများ",
+                                      "fix": "Jane Doe ကို ထည့်ပါ။"}],
+    }, ensure_ascii=False))
+    assert parsed["bookish_phrasing"][0]["fix"] == "ပြောစကားဆန်အောင် ပြင်ပါ။"
+    assert parsed["unexplained_terms"][0]["evidence"] == "diving reflex"
+    assert parsed["lack_of_lightness"][0]["problem"] == "ပေါ့ပါးမှုနည်း"
+    assert parsed["missing_named_reference"][0]["fix"] == "Jane Doe ကို ထည့်ပါ။"
+
+
 def test_length_band_check_uses_9500_to_12500_around_11000():
     assert TARGET_CHARS == 11000 and BAND_MIN == 9500 and BAND_MAX == 12500
     assert check_length_band("x" * 9499)["in_band"] is False
@@ -330,6 +347,101 @@ def test_live_pipeline_makes_exactly_three_routed_calls_and_records_cost(tmp_pat
     assert [record["role"] for record in records] == ["draft", "critique", "revision"]
     assert all(record["job_id"] == run["id"] for record in records)
     assert abs(sum(record["cost_usd"] for record in records) - 0.006) < 1e-9
+
+
+def test_prompts_require_named_refs_spoken_style_light_humour_and_plain_term_examples(tmp_path, monkeypatch):
+    evidence = {
+        **PACK["evidence"][0],
+        "named_people": "Jane Doe",
+        "year": "1930",
+        "institution_or_place": "Example University",
+        "what_they_found": "seal heart rate dropped",
+    }
+    pack = {**PACK, "evidence": [evidence]}
+    save_research(tmp_path, [{**RESEARCH_VERSION, "pack": pack}])
+    draft = burmese_text(10200, "DRAFT-NAMED")
+    revision = burmese_text(10300, "REV-NAMED")
+    extended_critique = {
+        **CRITIQUE,
+        "bookish_phrasing": [{
+            "problem": "ပိုစာအုပ်ဆန်နေတယ်။",
+            "evidence": "ဤအချက်ကို ရှင်းလင်းစွာ တင်ပြသည်။",
+            "fix": "ပြောစကားဆန်အောင် ပြင်ပါ။",
+        }],
+        "unexplained_terms": [{
+            "problem": "diving reflex ကို မရှင်းပြပါ။",
+            "evidence": "diving reflex",
+            "fix": "ရေထဲငုပ်တဲ့အခါ ဖြစ်တတ်တဲ့ နေ့စဉ်ဥပမာနဲ့ ရှင်းပါ။",
+        }],
+        "lack_of_lightness": [{
+            "problem": "အပိုင်းတစ်ခုလုံး လေးလံနေတယ်။",
+            "evidence": "စာကြောင်းရှည်များ",
+            "fix": "ဟာသအနည်းငယ်နဲ့ ပေါ့ပါးအောင် လုပ်ပါ။",
+        }],
+        "missing_named_reference": [{
+            "problem": "Jane Doe မပါပါ။",
+            "evidence": "သုတေသီတွေ တွေ့ရှိခဲ့တယ်။",
+            "fix": "Jane Doe ရဲ့ တွေ့ရှိချက်ကို ထည့်ပါ။",
+        }],
+    }
+    service, provider = build_service(
+        tmp_path,
+        [draft, json.dumps(extended_critique, ensure_ascii=False), revision],
+        research=False,
+        monkeypatch=monkeypatch,
+    )
+    view = service.run()
+    assert len(provider.calls) == 3
+    draft_prompt, critique_prompt, revision_prompt = [call["prompt"] for call in provider.calls]
+
+    for prompt in (draft_prompt, critique_prompt, revision_prompt):
+        assert "Jane Doe" in prompt
+        assert "Example University" in prompt
+        assert "what_they_found" in prompt
+        assert "not in source" in prompt
+        assert "TBH Labs" in prompt
+        assert "light humour" in prompt
+        assert "occasional slang" in prompt
+
+    assert "bookish" in draft_prompt and "everyday example" in draft_prompt
+    assert "Never invent" in draft_prompt
+    assert "named_people" in draft_prompt and "institution_or_place" in draft_prompt
+    assert '"pack_named_references"' in draft_prompt
+
+    for area in ("bookish_phrasing", "unexplained_terms", "lack_of_lightness", "missing_named_reference"):
+        assert area in critique_prompt
+    assert "ONLY when pack_named_references lists a named reference" in critique_prompt
+    assert "If pack_named_references is empty" in critique_prompt
+    assert "do not demand any named reference" in critique_prompt
+    assert "plain everyday example" in critique_prompt
+    assert "bookish" in critique_prompt
+    assert "lecture-like" in critique_prompt
+
+    for fix in ("ပြောစကားဆန်အောင် ပြင်ပါ။", "ရေထဲငုပ်တဲ့အခါ ဖြစ်တတ်တဲ့ နေ့စဉ်ဥပမာနဲ့ ရှင်းပါ။",
+                "ဟာသအနည်းငယ်နဲ့ ပေါ့ပါးအောင် လုပ်ပါ။", "Jane Doe ရဲ့ တွေ့ရှိချက်ကို ထည့်ပါ။"):
+        assert fix in revision_prompt
+    assert "everyday example" in revision_prompt
+    assert "not forced into every paragraph" in revision_prompt
+    assert "pack_named_references" in revision_prompt
+
+    critique_data = view["critique"]["data"]
+    assert critique_data["bookish_phrasing"][0]["fix"] == "ပြောစကားဆန်အောင် ပြင်ပါ။"
+    assert critique_data["unexplained_terms"][0]["evidence"] == "diving reflex"
+    assert critique_data["lack_of_lightness"][0]["problem"] == "အပိုင်းတစ်ခုလုံး လေးလံနေတယ်။"
+    assert critique_data["missing_named_reference"][0]["fix"] == "Jane Doe ရဲ့ တွေ့ရှိချက်ကို ထည့်ပါ။"
+
+
+def test_critique_prompt_has_no_named_reference_demand_when_pack_provides_none(tmp_path, monkeypatch):
+    service, provider = build_service(
+        tmp_path,
+        [burmese_text(10000, "DRAFT"), critique_json(), burmese_text(10100, "REV")],
+        monkeypatch=monkeypatch,
+    )
+    service.run()
+    critique_prompt = provider.calls[1]["prompt"]
+    assert '"pack_named_references": []' in critique_prompt
+    assert "do not demand any named reference" in critique_prompt
+    assert "not in source" in critique_prompt
 
 
 def test_out_of_band_draft_is_kept_flagged_and_fixed_by_revision_without_regeneration(tmp_path, monkeypatch):
@@ -444,6 +556,8 @@ def test_unparsable_critique_keeps_raw_text_and_still_proceeds_to_revision(tmp_p
     assert critique["raw_text"] == raw_critique
     assert critique["data"]["parse_failed"] is True
     assert critique["data"]["raw_text"] == raw_critique
+    for area in ("bookish_phrasing", "unexplained_terms", "lack_of_lightness", "missing_named_reference"):
+        assert critique["data"][area] == []
     assert "JSON" in critique["summary_my"]
     assert run["warnings"]
     assert raw_critique in provider.calls[2]["prompt"]
@@ -805,6 +919,8 @@ def test_ui_and_routes_contract():
     assert "char_count" in js and "clipboard" in js
     assert "data-send-version" in js and "version_id: sendVersionButton.dataset.sendVersion" in js
     assert "parse_failed" in js and "raw_text" in js
+    for field in ("bookish_phrasing", "unexplained_terms", "lack_of_lightness", "missing_named_reference"):
+        assert field in js
     assert "/api/script/run" in js and "/api/script/resume" in js
     assert "/api/script/next-round" in js and "/api/script/send-to-job" in js
     assert "missing_research" in js and "runButton.hidden = missing" in js

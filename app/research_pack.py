@@ -25,6 +25,7 @@ MAX_PACK_PAGE_CHARS = 6000
 PACK_MAX_OUTPUT_TOKENS = 24000
 OUTLINE_MAX_OUTPUT_TOKENS = 24000
 STRUCTURED_REASONING_MAX_TOKENS = 8000
+NOT_IN_SOURCE = "not in source"
 STEPS = ("questions", "search", "pack", "outline")
 STEP_LABELS_MY = {
     "questions": "မေးခွန်းထုတ်",
@@ -108,6 +109,14 @@ def utc_now() -> str:
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _source_field(value: Any) -> str:
+    """Keep a source-stated detail, otherwise use the exact canonical marker."""
+    text = _clean(value)
+    if not text or text.lower() == NOT_IN_SOURCE:
+        return NOT_IN_SOURCE
+    return text
 
 
 def _has_ascii_words(text: Any) -> bool:
@@ -242,14 +251,33 @@ def parse_pack(text: Any) -> dict[str, Any]:
     for item in evidence_raw if isinstance(evidence_raw, list) else [evidence_raw]:
         if isinstance(item, str):
             fact, why, source = _clean(item), "", ""
+            named_people = year = institution = what_found = NOT_IN_SOURCE
         elif isinstance(item, dict):
             fact = _clean(_pick(item, "fact", "claim", "text", "statement", "summary", "finding", default=""))
             why = _clean(_pick(item, "why_it_matters", "why", "importance", "relevance", "significance", default=""))
             source = _clean(_pick(item, "source", "url", "source_url", "citation", "link", "source_id", default=""))
+            named_people = _source_field(_pick(
+                item, "named_people", "people", "named_person", "researchers", "researcher",
+                "scientists", "authors", "author", default=""))
+            year = _source_field(_pick(item, "year", "publication_year", "published_year", "date", default=""))
+            institution = _source_field(_pick(
+                item, "institution_or_place", "institution", "place", "institution_place",
+                "university", "location", "research_institution", default=""))
+            what_found = _source_field(_pick(
+                item, "what_they_found", "findings", "what_found", "finding_summary",
+                "what_the_source_found", default=""))
         else:
             continue
         if fact:
-            evidence.append({"fact": fact, "why_it_matters": why, "source": source})
+            evidence.append({
+                "fact": fact,
+                "why_it_matters": why,
+                "source": source,
+                "named_people": named_people,
+                "year": year,
+                "institution_or_place": institution,
+                "what_they_found": what_found,
+            })
 
     layers_raw = _pick(data, "layers", "layer_map", "layer_questions", "structure", default=[])
     layers: list[dict[str, Any]] = []
@@ -1258,13 +1286,19 @@ class ResearchPackService:
             "Write all human-readable fields in Burmese (Myanmar Unicode); keep proper names, technical terms and URLs "
             "in English where needed. Do not transliterate Burmese. Return JSON only, no markdown, with exactly this shape:\n"
             "{\"main_question\":\"...\",\"assumed_answer\":\"...\",\"mechanism\":\"...\","
-            "\"evidence\":[{\"fact\":\"...\",\"why_it_matters\":\"...\",\"source\":\"<page url or seed>\"}],"
+            "\"evidence\":[{\"fact\":\"...\",\"why_it_matters\":\"...\",\"source\":\"<page url or seed>\","
+            "\"named_people\":\"... or not in source\",\"year\":\"... or not in source\","
+            "\"institution_or_place\":\"... or not in source\",\"what_they_found\":\"... or not in source\"}],"
             "\"layers\":[{\"question\":\"...\",\"evidence\":[\"...\"]}],"
             "\"myanmar_connection\":\"... or none found\",\"uncertainties\":[\"...\"],\"forbidden\":[\"...\"]}\n"
             "Rules: 3 to 5 evidence items; 4 to 5 layers, each with its question and the evidence item(s) that answer it; "
             "one concrete Myanmar connection or exactly \"none found\"; uncertainties must list unsupported card claims, "
             "conflicting numbers, animal/ex-vivo vs human limits, and missing sources; forbidden must state which source "
             "angle, structure, or examples order must not be copied (facts only, rebuild our own story).\n"
+            "For every evidence item also record named_people, year, institution_or_place, and what_they_found. Fill each "
+            "one ONLY when the supplied source text (seed record or kept page) states it. If the source does not state it, "
+            "write exactly \"not in source\". Never infer, guess, combine, or invent a person, year, institution, place, "
+            "or finding; do not copy a name or year from the champion card unless the source states it.\n"
             "CHAMPION CARD:\n" + json.dumps(card, ensure_ascii=False) +
             "\nSEED RECORDS:\n" + json.dumps(seeds, ensure_ascii=False) +
             "\nKEPT PAGES:\n" + json.dumps(page_block, ensure_ascii=False)
@@ -1334,8 +1368,13 @@ class ResearchPackService:
                 "assumed_answer": _clean(card.get("assumed_answer")) or "လူအများ ထင်ထားသည့် အလွယ်အဖြေ။",
                 "mechanism": mechanism,
                 "evidence": [
-                    {"fact": "Offline stub fact from the seed record.", "why_it_matters": "Mechanism ကို ရှင်းပြရန်။", "source": "seed"},
-                    {"fact": "Offline stub page detail.", "why_it_matters": "ဥပမာကို ထောက်ပံ့ရန်။", "source": "https://example.org/research/stub"},
+                    {"fact": "Offline stub fact from the seed record.", "why_it_matters": "Mechanism ကို ရှင်းပြရန်။",
+                     "source": "seed", "named_people": NOT_IN_SOURCE, "year": NOT_IN_SOURCE,
+                     "institution_or_place": NOT_IN_SOURCE, "what_they_found": NOT_IN_SOURCE},
+                    {"fact": "Offline stub page detail.", "why_it_matters": "ဥပမာကို ထောက်ပံ့ရန်။",
+                     "source": "https://example.org/research/stub", "named_people": NOT_IN_SOURCE,
+                     "year": NOT_IN_SOURCE, "institution_or_place": NOT_IN_SOURCE,
+                     "what_they_found": NOT_IN_SOURCE},
                 ],
                 "layers": [
                     {"question": "ပထမအလွှာ: ဘာကြောင့် ဒီလိုဖြစ်တာလဲ?", "evidence": ["Offline stub fact from the seed record."]},

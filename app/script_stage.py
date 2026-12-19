@@ -11,7 +11,7 @@ from .costs import CostLedger
 from .idea_engine.script_writer import SCRIPT_PROMPT, ScriptWriterError, validate_script
 from .jobs import atomic_write
 from .llm import LLM, sanitize_error
-from .research_pack import ResearchPackStore, describe_error, failure_record
+from .research_pack import NOT_IN_SOURCE, ResearchPackStore, describe_error, failure_record
 from .settings import cost_usage_path
 
 STEPS = ("draft", "critique", "revision")
@@ -58,6 +58,10 @@ CATEGORY_FIELDS = (
     "uncertainty_as_fact",
     "forbidden_copied",
     "length_problems",
+    "bookish_phrasing",
+    "unexplained_terms",
+    "lack_of_lightness",
+    "missing_named_reference",
 )
 
 _ALIASES: dict[str, tuple[str, ...]] = {
@@ -77,6 +81,19 @@ _ALIASES: dict[str, tuple[str, ...]] = {
                          "forbidden_structure_copied", "copied_forbidden"),
     "length_problems": ("length_problems", "length", "section_lengths", "length_issues", "lengths",
                         "section_length_problems", "length_problems_per_section"),
+    "bookish_phrasing": ("bookish_phrasing", "bookish", "bookish_sentences", "bookish_language",
+                         "formal_phrasing", "formal_sentences", "essay_like_phrasing",
+                         "bookish_or_formal_phrasing", "stiff_phrasing"),
+    "unexplained_terms": ("unexplained_terms", "unexplained_technical_terms", "technical_terms",
+                          "technical_jargon", "jargon", "unexplained_jargon", "term_explanations",
+                          "missing_term_explanations", "unexplained_concepts"),
+    "lack_of_lightness": ("lack_of_lightness", "lightness", "too_heavy", "heavy_tone",
+                          "lack_of_humour", "lack_of_humor", "missing_lightness", "no_humour",
+                          "no_humor", "humour_and_slang", "humor_and_slang"),
+    "missing_named_reference": ("missing_named_reference", "missing_named_references",
+                                "missing_reference", "missing_references", "missing_citation",
+                                "missing_citations", "unnamed_research", "missing_researcher",
+                                "named_references", "missing_source_reference"),
 }
 _KEY_TO_FIELD = {alias: field for field, aliases in _ALIASES.items() for alias in aliases}
 
@@ -355,6 +372,10 @@ def fallback_critique(raw_text: Any, error: Any) -> dict[str, Any]:
         "uncertainty_as_fact": [],
         "forbidden_copied": [],
         "length_problems": [],
+        "bookish_phrasing": [],
+        "unexplained_terms": [],
+        "lack_of_lightness": [],
+        "missing_named_reference": [],
         "raw_text": raw,
         "parse_failed": True,
         "parse_error": sanitize_error(str(error)),
@@ -443,6 +464,22 @@ def _card_info(card: dict[str, Any]) -> dict[str, Any]:
         "changed_view": _clean(card.get("changed_view")),
         "bucket": card.get("bucket"),
     }
+
+
+def _named_references(pack: dict[str, Any]) -> list[dict[str, str]]:
+    """Return only evidence items where the source actually supplied a named detail."""
+    references: list[dict[str, str]] = []
+    evidence = pack.get("evidence") if isinstance(pack.get("evidence"), list) else []
+    for item in evidence:
+        if not isinstance(item, dict):
+            continue
+        fields = {
+            key: _clean(item.get(key))
+            for key in ("named_people", "year", "institution_or_place", "what_they_found")
+        }
+        if any(value and value.lower() != NOT_IN_SOURCE for value in fields.values()):
+            references.append({"fact": _clean(item.get("fact")), **fields})
+    return references
 
 
 def _stub_narration(card: dict[str, Any], outline: dict[str, Any], *, round_no: int = 1,
@@ -1386,7 +1423,10 @@ class ScriptStageService:
     def _draft_prompt(card: dict[str, Any], research: dict[str, Any]) -> str:
         pack = research.get("pack") if isinstance(research.get("pack"), dict) else {}
         outline = research.get("outline") if isinstance(research.get("outline"), dict) else {}
-        block = {"champion_card": _card_info(card), "outline": outline, "pack": pack}
+        block = {
+            "champion_card": _card_info(card), "outline": outline, "pack": pack,
+            "pack_named_references": _named_references(pack),
+        }
         return (
             SCRIPT_PROMPT +
             "\n--- TASK 016 DRAFT ---\n"
@@ -1395,6 +1435,9 @@ class ScriptStageService:
             f"- Follow the outline's sections, turns, and target lengths. Total about {TARGET_CHARS:,} Burmese characters "
             f"(acceptable range {BAND_MIN:,} to {BAND_MAX:,} characters).\n"
             "- Use ONLY facts in the pack evidence. Never invent numbers, dates, names, events, studies, or quotes.\n"
+            "- Use the pack's named references where it provides them: when an evidence item has named_people, year, "
+            "institution_or_place, or what_they_found other than \"not in source\", name that person, institution and "
+            "year and say what they found in the narration. If a field is \"not in source\", do not add or guess it.\n"
             "- Claims listed under uncertainties must NOT be stated as fact. Where a number conflicts, use the sourced "
             "range from the pack evidence or say it is uncertain.\n"
             "- Respect the forbidden list: build our own story, angle, and example order; never copy the source's "
@@ -1402,6 +1445,11 @@ class ScriptStageService:
             "- The hook must put the viewer inside a concrete scene in the first 30 seconds. Ask the big question within "
             "the first minute.\n"
             "- Include the outlined mid-turn and ending takeaway as outlined. No moral lecture and no CTA.\n"
+            "- Write natural spoken Burmese like telling a friend in a tea shop, with light humour and occasional slang "
+            "in the TBH Labs style, used sparsely and only where it fits, never forced into every paragraph. Avoid "
+            "bookish or formal phrasing; if a sentence sounds like an essay, say it shorter and more plainly.\n"
+            "- Explain every technical term in plain Burmese with an everyday example the viewer can picture. Do not "
+            "leave a term unexplained and do not define it like a dictionary.\n"
             "- Plain spoken Burmese narration, second person where natural. Return narration text only, no markdown or "
             "JSON wrapper.\n"
             "INPUT (JSON):\n" + json.dumps(block, ensure_ascii=False)
@@ -1414,6 +1462,7 @@ class ScriptStageService:
         band = check_length_band(draft_text)
         block = {
             "champion_card": _card_info(card), "outline": outline, "pack": pack, "draft": draft_text,
+            "pack_named_references": _named_references(pack),
             "draft_char_count": band["char_count"],
             "target_chars": TARGET_CHARS,
             "acceptable_length_range": [BAND_MIN, BAND_MAX],
@@ -1431,6 +1480,16 @@ class ScriptStageService:
             f"length against the {BAND_MIN:,}-{BAND_MAX:,} character band (the draft is currently "
             f"{band['char_count']:,} characters). If the total is outside that band, you MUST add a length_problems "
             "issue with the exact character count and a concrete fix instruction.\n"
+            "- bookish_phrasing: bookish or formal sentences that would not be said aloud in a tea shop (quote the exact "
+            "sentence)\n"
+            "- unexplained_terms: technical terms left unexplained or without a plain everyday example (quote the term)\n"
+            "- lack_of_lightness: stretches that feel too heavy or lecture-like, with no light humour and no natural "
+            "slang. Light humour and occasional slang like TBH Labs should be sparse, not forced into every paragraph, "
+            "so flag only where lightness is genuinely missing.\n"
+            "- missing_named_reference: flag ONLY when pack_named_references lists a named reference (named person, "
+            "year, institution/place, or what they found; never a \"not in source\" field) that the draft omitted. If "
+            "pack_named_references is empty, or the draft already uses the provided reference, return an empty list "
+            "and do not demand any named reference.\n"
             "For every issue give a concrete fix instruction (what to change, not a full rewrite). If an area is fine, "
             "return an empty list for it and briefly say so in strengths.\n"
             "Write human-readable text in Burmese (Myanmar Unicode). Return JSON only, no markdown, with exactly this shape:\n"
@@ -1439,7 +1498,12 @@ class ScriptStageService:
             '"unsupported_facts":[{"problem":"...","evidence":"exact quoted line","fix":"..."}],'
             '"uncertainty_as_fact":[{"problem":"...","evidence":"...","fix":"..."}],'
             '"forbidden_copied":[{"problem":"...","evidence":"...","fix":"..."}],'
-            '"length_problems":[{"problem":"...","evidence":"...","fix":"..."}],"strengths":["..."]}\n'
+            '"length_problems":[{"problem":"...","evidence":"...","fix":"..."}],'
+            '"bookish_phrasing":[{"problem":"...","evidence":"exact quoted line","fix":"..."}],'
+            '"unexplained_terms":[{"problem":"...","evidence":"exact quoted term","fix":"..."}],'
+            '"lack_of_lightness":[{"problem":"...","evidence":"...","fix":"..."}],'
+            '"missing_named_reference":[{"problem":"...","evidence":"...","fix":"..."}],'
+            '"strengths":["..."]}\n'
             "INPUT (JSON):\n" + json.dumps(block, ensure_ascii=False)
         )
 
@@ -1452,6 +1516,7 @@ class ScriptStageService:
         band = check_length_band(draft_text)
         block = {
             "draft": draft_text, "critique": critique_data, "pack": pack,
+            "pack_named_references": _named_references(pack),
             "draft_char_count": band["char_count"],
             "target_chars": TARGET_CHARS,
             "acceptable_length_range": [BAND_MIN, BAND_MAX],
@@ -1476,6 +1541,12 @@ class ScriptStageService:
             "problem, fix the length; otherwise keep the same length band.\n"
             "- Do not add facts that are not in the pack evidence. Claims listed under uncertainties must stay uncertain. "
             "Respect the forbidden list.\n"
+            "- Use the pack's named references where it provides them: when pack_named_references has a person, year, "
+            "institution/place, or finding, name it in the narration. If a field is \"not in source\", never add or "
+            "guess a name, year, institution, place, or finding.\n"
+            "- Fix any bookish or formal wording, unexplained technical terms, or missing lightness flagged in the "
+            "critique: use natural spoken Burmese with light humour and occasional slang in the TBH Labs style, kept "
+            "sparse and not forced into every paragraph, and explain technical terms with a plain everyday example.\n"
             + raw_critique_note +
             "- Return narration text only, no markdown or JSON wrapper.\n"
             "INPUT (JSON):\n" + json.dumps(block, ensure_ascii=False)
