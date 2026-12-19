@@ -352,6 +352,16 @@ def test_research_ui_polls_only_while_running_and_shows_step_labels():
         assert label in module
 
 
+def test_fewer_questions_still_make_three_searches(tmp_path):
+    provider = FakeProvider([json.dumps({"questions": ["only one question"]}), pack_response(), outline_response()])
+    exa = FakeExa(pages())
+    service = build_service(tmp_path, provider=provider, exa=exa)
+    view = service.run()
+    assert len(exa.queries) == 3
+    assert exa.queries[0] == "only one question"
+    assert view["current_version"]["status"] == "complete"
+
+
 # ---------- persistence / cost / stale ----------
 
 def test_versioning_keeps_old_version_on_rerun(tmp_path):

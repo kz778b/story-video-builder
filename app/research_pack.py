@@ -731,7 +731,7 @@ class ResearchPackService:
             result = llm.generate(run_id, "research_questions", self._questions_prompt(card, seeds),
                                   json_mode=True, job_type="research", retry_empty=False,
                                   timeout_seconds=180, max_output_tokens=2000)
-            questions = parse_questions(result.text)
+            questions = self._ensure_question_count(parse_questions(result.text), card)
         except Exception as exc:
             raise StepError("questions", "မေးခွန်းများ ထုတ်၍ မရပါ။", sanitize_error(str(exc))) from exc
         version["questions"] = questions
@@ -795,6 +795,21 @@ class ResearchPackService:
         return {"role": role, "model": getattr(result, "model", ""), "route": getattr(result, "route", ""),
                 "input_tokens": getattr(result, "input_tokens", 0), "output_tokens": getattr(result, "output_tokens", 0),
                 "cost_usd": getattr(result, "cost_usd", 0.0)}
+
+    @staticmethod
+    def _ensure_question_count(questions: list[str], card: dict[str, Any]) -> list[str]:
+        """Keep 3-5 searches even when the model returns fewer questions."""
+        fallbacks = [
+            f"{_clean(card.get('mechanism'))} evidence peer reviewed study",
+            f"{_clean(card.get('title_my'))} primary source research",
+            f"{_clean(card.get('concrete_example'))} measured data institutional report",
+        ]
+        for question in fallbacks:
+            if len(questions) >= 3:
+                break
+            if question and question not in questions:
+                questions.append(question)
+        return questions[:5]
 
     def _keep_best_pages(self, collected: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
         """Round-robin by result rank so no single question fills every slot."""
