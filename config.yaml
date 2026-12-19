@@ -57,11 +57,10 @@ exa:
 openrouter:
   timeout_seconds: 240
   max_attempts: 2
-  pack_max_output_tokens: 8192
-  outline_max_output_tokens: 8192
+  pack_max_output_tokens: 24000
+  outline_max_output_tokens: 24000
   structured_reasoning:
-    effort: low
-    exclude: true
+    max_tokens: 8000
   deepseek_provider:
     order: []
     allow_fallbacks: true

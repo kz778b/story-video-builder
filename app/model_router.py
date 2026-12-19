@@ -54,18 +54,13 @@ class OpenRouterClient:
         self.base_url = base_url
 
     def generate(self, prompt: str, *, model: str, max_output_tokens: int | None = None,
-                 provider: dict[str, Any] | None = None, reasoning_effort: str | None = None,
-                 exclude_reasoning: bool = False, **_: Any) -> dict[str, Any]:
+                 provider: dict[str, Any] | None = None,
+                 reasoning_max_tokens: int | None = None, **_: Any) -> dict[str, Any]:
         body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": prompt}]}
         if max_output_tokens is not None:
             body["max_tokens"] = max_output_tokens
-        if reasoning_effort or exclude_reasoning:
-            reasoning: dict[str, Any] = {}
-            if reasoning_effort:
-                reasoning["effort"] = reasoning_effort
-            if exclude_reasoning:
-                reasoning["exclude"] = True
-            body["reasoning"] = reasoning
+        if reasoning_max_tokens is not None:
+            body["reasoning"] = {"max_tokens": int(reasoning_max_tokens)}
         if provider:
             provider = dict(provider)
             max_price = provider.get("max_price")

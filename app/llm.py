@@ -148,8 +148,7 @@ class GeminiProvider:
 
     def generate(self, prompt: str, *, model: str | None = None, grounded: bool = False, json_mode: bool = False,
                  response_schema: Any = None, max_output_tokens: int | None = None, thinking_budget: int | None = None, timeout_seconds: float | None = None,
-                 video_url: str | None = None, reasoning_effort: str | None = None,
-                 exclude_reasoning: bool = False) -> dict[str, Any]:
+                 video_url: str | None = None, reasoning_max_tokens: int | None = None) -> dict[str, Any]:
         from google.genai import types
         kwargs: dict[str, Any] = {}
         contents: Any = prompt
@@ -229,8 +228,7 @@ class OpenRouterProvider:
         provider = router.get("deepseek_provider") if model.startswith("deepseek/") else None
         return self.client.generate(prompt, model=model, max_output_tokens=kwargs.get("max_output_tokens"),
                                     provider=provider,
-                                    reasoning_effort=kwargs.get("reasoning_effort"),
-                                    exclude_reasoning=bool(kwargs.get("exclude_reasoning")))
+                                    reasoning_max_tokens=kwargs.get("reasoning_max_tokens"))
 
     def generate_vision(self, prompt: str, images: list[tuple[str, bytes]], **kwargs: Any) -> dict[str, Any]:
         raise RuntimeError("OpenRouter image calls are not enabled in this stage")
@@ -348,7 +346,7 @@ class LLM:
                  thinking_budget: int | None = None, retry_empty: bool = False,
                  timeout_seconds: float | None = None, job_type: str | None = None,
                  model: str | None = None, video_url: str | None = None,
-                 reasoning_effort: str | None = None, exclude_reasoning: bool = False) -> LLMResult:
+                 reasoning_max_tokens: int | None = None) -> LLMResult:
         retry = self.config.get("retry", {})
         primary_model = self.resolve_model(job_type, model)
         if isinstance(self.provider, StubProvider):
@@ -385,8 +383,8 @@ class LLM:
                         payload = call_provider.generate(prompt, model=call_model, grounded=grounded, json_mode=json_mode,
                                                          response_schema=response_schema, max_output_tokens=budget,
                                                          thinking_budget=thinking_budget, timeout_seconds=timeout_seconds,
-                                                         video_url=video_url, reasoning_effort=reasoning_effort,
-                                                         exclude_reasoning=exclude_reasoning)
+                                                         video_url=video_url,
+                                                         reasoning_max_tokens=reasoning_max_tokens)
                     else:
                         payload = {"text": ""}
                     text = payload.get("text", "")

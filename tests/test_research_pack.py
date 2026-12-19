@@ -263,12 +263,12 @@ def test_live_run_makes_exactly_three_model_calls_and_keeps_pages(tmp_path):
     assert version["status"] == "complete"
     assert view["progress"]["running"] is False
     assert abs(version["actual_cost_usd"] - 0.003) < 1e-9
-    assert provider.calls[1]["max_output_tokens"] == 8192
-    assert provider.calls[1]["reasoning_effort"] == "low"
-    assert provider.calls[1]["exclude_reasoning"] is True
-    assert provider.calls[2]["max_output_tokens"] == 8192
-    assert provider.calls[2]["reasoning_effort"] == "low"
-    assert provider.calls[2]["exclude_reasoning"] is True
+    assert provider.calls[1]["max_output_tokens"] == 24000
+    assert provider.calls[1]["reasoning_max_tokens"] == 8000
+    assert "exclude_reasoning" not in provider.calls[1]
+    assert provider.calls[2]["max_output_tokens"] == 24000
+    assert provider.calls[2]["reasoning_max_tokens"] == 8000
+    assert "exclude_reasoning" not in provider.calls[2]
     assert version["model_calls"][1]["finish_reason"] == "STOP"
     assert version["model_calls"][1]["reasoning_tokens"] == 0
     assert "usage" in version["model_calls"][1]
@@ -532,9 +532,9 @@ def test_pack_empty_response_surfaces_reason_and_detail_in_version_and_progress(
     assert "test-exa-key" not in json.dumps(document, ensure_ascii=False)
 
 
-def test_empty_pack_response_retries_once_with_larger_budget_and_low_reasoning(tmp_path):
-    empty = {"text": "", "input_tokens": 12000, "output_tokens": 8192,
-             "reasoning_tokens": 8192, "finish_reason": "length", "cost_usd": 0.0}
+def test_empty_pack_response_retries_once_with_larger_budget_and_bounded_reasoning(tmp_path):
+    empty = {"text": "", "input_tokens": 12000, "output_tokens": 24000,
+             "reasoning_tokens": 8000, "finish_reason": "length", "cost_usd": 0.0}
     provider = FakeProvider([
         json.dumps({"questions": QUESTIONS}),
         empty, pack_response(), outline_response(),
@@ -547,14 +547,14 @@ def test_empty_pack_response_retries_once_with_larger_budget_and_low_reasoning(t
     assert version["status"] == "complete"
     assert len(provider.calls) == 4
     assert len(exa.queries) == 3
-    assert provider.calls[1]["max_output_tokens"] == 8192
-    assert provider.calls[2]["max_output_tokens"] == 16384
+    assert provider.calls[1]["max_output_tokens"] == 24000
+    assert provider.calls[2]["max_output_tokens"] == 48000
     for call in provider.calls[1:3]:
-        assert call["reasoning_effort"] == "low"
-        assert call["exclude_reasoning"] is True
-    assert provider.calls[3]["max_output_tokens"] == 8192
-    assert provider.calls[3]["reasoning_effort"] == "low"
-    assert provider.calls[3]["exclude_reasoning"] is True
+        assert call["reasoning_max_tokens"] == 8000
+        assert "exclude_reasoning" not in call
+    assert provider.calls[3]["max_output_tokens"] == 24000
+    assert provider.calls[3]["reasoning_max_tokens"] == 8000
+    assert "exclude_reasoning" not in provider.calls[3]
     assert [record["role"] for record in version["model_calls"]] == ["research", "research", "outline"]
     assert version["model_calls"][1]["attempts"] == 2
     assert version["model_calls"][1]["finish_reason"] == "STOP"
@@ -791,8 +791,8 @@ def test_ui_and_config_expose_resume_failure_detail_and_keep_roles():
         assert token in js
     assert MAX_PACK_TOTAL_CHARS == 24000
     assert MAX_PACK_PAGE_CHARS == 6000
-    assert PACK_MAX_OUTPUT_TOKENS == 8192
-    assert OUTLINE_MAX_OUTPUT_TOKENS == 8192
+    assert PACK_MAX_OUTPUT_TOKENS == 24000
+    assert OUTLINE_MAX_OUTPUT_TOKENS == 24000
 
     import yaml
     loaded = yaml.safe_load(config_text)
@@ -800,6 +800,6 @@ def test_ui_and_config_expose_resume_failure_detail_and_keep_roles():
     assert loaded["roles"]["outline"] == "deepseek/deepseek-v4.1-flash-1214"
     assert loaded["exa"]["pack_total_chars"] == 24000
     assert loaded["exa"]["pack_page_chars"] == 6000
-    assert loaded["openrouter"]["pack_max_output_tokens"] == 8192
-    assert loaded["openrouter"]["outline_max_output_tokens"] == 8192
-    assert loaded["openrouter"]["structured_reasoning"] == {"effort": "low", "exclude": True}
+    assert loaded["openrouter"]["pack_max_output_tokens"] == 24000
+    assert loaded["openrouter"]["outline_max_output_tokens"] == 24000
+    assert loaded["openrouter"]["structured_reasoning"] == {"max_tokens": 8000}

@@ -22,10 +22,9 @@ RESEARCH_STALE_SECONDS = 10 * 60
 RUN_ESTIMATE_CEILING_USD = 0.05
 MAX_PACK_TOTAL_CHARS = 24000
 MAX_PACK_PAGE_CHARS = 6000
-PACK_MAX_OUTPUT_TOKENS = 8192
-OUTLINE_MAX_OUTPUT_TOKENS = 8192
-STRUCTURED_REASONING_EFFORT = "low"
-EXCLUDE_STRUCTURED_REASONING = True
+PACK_MAX_OUTPUT_TOKENS = 24000
+OUTLINE_MAX_OUTPUT_TOKENS = 24000
+STRUCTURED_REASONING_MAX_TOKENS = 8000
 STEPS = ("questions", "search", "pack", "outline")
 STEP_LABELS_MY = {
     "questions": "မေးခွန်းထုတ်",
@@ -654,8 +653,7 @@ class ResearchPackService:
                                           int(router_config.get("pack_max_output_tokens", PACK_MAX_OUTPUT_TOKENS)))
         self.outline_max_output_tokens = max(OUTLINE_MAX_OUTPUT_TOKENS,
                                              int(router_config.get("outline_max_output_tokens", OUTLINE_MAX_OUTPUT_TOKENS)))
-        self.reasoning_effort = str(reasoning_config.get("effort") or STRUCTURED_REASONING_EFFORT)
-        self.exclude_reasoning = bool(reasoning_config.get("exclude", EXCLUDE_STRUCTURED_REASONING))
+        self.reasoning_max_tokens = int(reasoning_config.get("max_tokens", STRUCTURED_REASONING_MAX_TOKENS))
         self.exa = exa_client or ExaClient(
             config.get("exa_api_key"),
             timeout_seconds=float(exa_config.get("timeout_seconds", 30)),
@@ -1138,8 +1136,7 @@ class ResearchPackService:
                 result = llm.generate(run_id, "research_pack", self._pack_prompt(card, seeds, prompt_pages),
                                       json_mode=True, job_type="research", retry_empty=True,
                                       timeout_seconds=180, max_output_tokens=self.pack_max_output_tokens,
-                                      reasoning_effort=self.reasoning_effort,
-                                      exclude_reasoning=self.exclude_reasoning)
+                                      reasoning_max_tokens=self.reasoning_max_tokens)
                 pack = parse_pack(result.text)
             except Exception as exc:
                 raise StepError("pack", "Research pack ဆောက်၍ မရပါ။", sanitize_error(str(exc)),
@@ -1161,8 +1158,7 @@ class ResearchPackService:
             result = llm.generate(run_id, "research_outline", self._outline_prompt(pack),
                                   json_mode=True, job_type="outline", retry_empty=True,
                                   timeout_seconds=180, max_output_tokens=self.outline_max_output_tokens,
-                                  reasoning_effort=self.reasoning_effort,
-                                  exclude_reasoning=self.exclude_reasoning)
+                                  reasoning_max_tokens=self.reasoning_max_tokens)
             outline = parse_outline(result.text)
         except Exception as exc:
             raise StepError("outline", "Outline ဆွဲ၍ မရပါ။", sanitize_error(str(exc)),
