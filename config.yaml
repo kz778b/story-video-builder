@@ -47,6 +47,11 @@ roles:
   skeptic_judge: openai/gpt-6.1-terra
   bulk: google/gemini-3.5-flash-lite
   extraction: google/gemini-3.5-flash-lite
+exa:
+  timeout_seconds: 30
+  results_per_query: 3
+  max_pages: 5
+  max_page_chars: 20000
 openrouter:
   timeout_seconds: 240
   max_attempts: 2

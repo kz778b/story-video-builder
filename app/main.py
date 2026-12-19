@@ -27,6 +27,7 @@ from .quota import DailyModelCounter
 from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, ScriptWriter, ScriptWriterError, SourcePackEngine, SourcePackError, SourcePackStore
 from .seed_bank import SeedBank, SeedBankError
 from .champions import ChampionService
+from .research_pack import ResearchPackService, ResearchPackError
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
@@ -36,6 +37,7 @@ idea_store = IdeaStore(ideas_path())
 source_pack_store = SourcePackStore(ideas_path())
 seed_bank = SeedBank(ROOT, settings())
 champion_service = ChampionService(ROOT, settings())
+research_service = ResearchPackService(ideas_path(), settings(), champion_service=champion_service, seed_bank=seed_bank)
 pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
 _ACTIVE_JOBS: set[str] = set()
@@ -452,6 +454,11 @@ def champions_page() -> FileResponse:
     return FileResponse(ROOT / "static" / "champions.html")
 
 
+@app.get("/research", include_in_schema=False)
+def research_page() -> FileResponse:
+    return FileResponse(ROOT / "static" / "research.html")
+
+
 @app.get("/api/champions")
 def list_champions() -> dict[str, Any]:
     state = champion_service.state()
@@ -485,6 +492,32 @@ def choose_champion(candidate_id: str) -> dict[str, Any]:
         return {"chosen": chosen, "idea_id": idea["id"], "batch_id": batch_id}
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/research")
+def get_research(version: str | None = None) -> dict[str, Any]:
+    try:
+        return research_service.view(version)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Research version မတွေ့ပါ။") from exc
+
+
+@app.get("/api/research/versions/{version_id}")
+def get_research_version(version_id: str) -> dict[str, Any]:
+    try:
+        return research_service.view(version_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Research version မတွေ့ပါ။") from exc
+
+
+@app.post("/api/research/run", status_code=202)
+def run_research() -> dict[str, Any]:
+    try:
+        idea_id, version_id = research_service.begin()
+    except ResearchPackError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    WORKERS.submit(research_service.execute, idea_id, version_id)
+    return {"accepted": True, "idea_id": idea_id, "version_id": version_id, "estimate": research_service.estimate()}
 
 
 @app.post("/api/seeds/refresh")

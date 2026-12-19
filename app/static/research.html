@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="my">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Research pack · Story Video Builder</title><link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="ideas-page">
+  <main class="ideas-shell">
+    <nav><a href="/champions">← Champion များ</a> · <a href="/ideas">အကြံများ</a> · <a href="/seeds">Seed bank</a></nav>
+    <header class="ideas-hero">
+      <p class="eyebrow">RESEARCH + OUTLINE</p>
+      <h1>သုတေသန pack နှင့် outline</h1>
+      <p>ရွေးထားတဲ့ champion အတွက် ရင်းမြစ်စစ်ပြီး research pack နဲ့ outline ကို တစ်ချက်နှိပ်ပြီး ဆောက်ပါ။</p>
+    </header>
+    <section class="ideas-control">
+      <div id="research-champion"><p class="usage-counts">Champion ကို ဖတ်နေသည်…</p></div>
+      <div class="ideas-actions">
+        <button id="run-research" type="button" disabled>Research လုပ်မယ်</button>
+        <span id="research-message" role="status" class="message"></span>
+      </div>
+      <p id="research-estimate" class="usage-counts"></p>
+      <p id="research-progress" class="usage-counts"></p>
+    </section>
+    <section id="research-output"></section>
+    <section><h2>Version များ</h2><div id="research-versions"></div></section>
+  </main>
+  <script src="/static/research.js"></script>
+</body>
+</html>
