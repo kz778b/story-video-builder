@@ -134,20 +134,18 @@ def _split_text(text: str, count: int) -> list[str] | None:
     points = _candidate_points(text)
     if not points:
         return None
-    ordered = sorted(points.items(), key=lambda item: (item[1], item[0]))
-    chosen: list[int] = []
-    for tier in (1, 2, 3):
-        chosen.extend(position for position, point_tier in ordered if point_tier == tier)
-        if len(chosen) >= count - 1:
-            break
-    remaining = sorted(chosen)
+    # Balance piece lengths while still preferring clause boundaries:
+    # a comma/marker near the ideal position beats a space, but an early
+    # comma no longer wins over a well-placed space (that left a very
+    # long final piece on long sentence chunks).
+    remaining = sorted(points)
     boundaries_needed = min(count - 1, len(remaining))
     boundaries: list[int] = []
     for index in range(boundaries_needed):
         needed = boundaries_needed - index
         pool = remaining[: len(remaining) - needed + 1]
         ideal = len(text) * (index + 1) / (boundaries_needed + 1)
-        best = min(pool, key=lambda position: (abs(position - ideal), position))
+        best = min(pool, key=lambda position: (abs(position - ideal) + (points[position] - 1) * len(text) * 0.08, position))
         boundaries.append(best)
         remaining = remaining[remaining.index(best) + 1:]
 

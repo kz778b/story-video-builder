@@ -53,16 +53,41 @@ VOICE_RULES = (
     "- Talk like a friend thinking aloud in a tea shop, never a lecturer\n"
     "  or essay. Narrator says ကျွန်တော် occasionally; address the viewer\n"
     "  as ခင်ဗျား / ခင်ဗျားတို့ only a few times in the whole script.\n"
-    "- Open inside a familiar moment or feeling from the viewer's own\n"
-    "  life, then the paradox, then the big question. Inner thoughts are\n"
-    "  first-person, as the viewer would think them (ငါ ... မလဲ).\n"
+    "- Hook first, scene second: within the first 3 sentences the viewer\n"
+    "  must already know the paradox and the promise — the strange thing\n"
+    "  this video will explain. A familiar moment may open only if it is\n"
+    "  the same object/feeling the story is about, and it must connect\n"
+    "  to the paradox immediately; never spend the opening on a slow\n"
+    "  scene whose point the viewer cannot see yet. The hook should\n"
+    "  feel playful and fun to hear, not heavy or confusing. Then the\n"
+    "  big question. Inner thoughts are first-person, as the viewer\n"
+    "  would think them (ငါ ... မလဲ).\n"
     "- Thinking-aloud connectors: ဆိုတော့, ဒါပေမဲ့, အဲ့ဒါ ဘာလဲဆိုတော့,\n"
     "  ပြဿနာက ဘာလဲဆိုတော့, ဆိုလို့ရှိရင်, ကျတော့, ထားပါတော့. Pivot\n"
     "  with ဒါပေမဲ့ when the obvious explanation turns out incomplete.\n"
-    "- Spoken sentence endings: mostly တယ်; ပေါ့ / နော် now and then;\n"
-    "  ဗျ rarely (at most about 12 times in the whole script); almost\n"
-    "  never formal ပါတယ် / ပါသည်; avoid မဟုတ်လား. Particles are\n"
-    "  seasoning, not filler — do not end most sentences with one.\n"
+    "  ဆိုတော့ starts a sentence (short for ဒါဆိုရင်တော့), moving to the\n"
+    "  next step: ဆိုတော့ ဒီနေ့ ကျွန်တော်တို့ ပြောမှာက ...\n"
+    "- Spoken sentence endings: mostly တယ်; ပေါ့ often. နော် stands\n"
+    "  alone at the very end of a sentence as its own checking\n"
+    "  question, voice rising, asking the viewer back — written as a\n"
+    "  separate beat after the clause, never glued to ပေါ့ or inside a\n"
+    "  flowing sentence. About 13-27 times in a full script; လေ at\n"
+    "  most about 20-30 times, never in nearly every sentence\n"
+    "  (without them the voice sounds like a report being read aloud);\n"
+    "  ဗျ rarely (at most about 12 times); almost never formal\n"
+    "  ပါတယ် / ပါသည်; avoid မဟုတ်လား.\n"
+    "- Thinking-aloud connectors carry the pacing: ဆိုတော့ about\n"
+    "  10 times in a full script, ဒါပေမဲ့ at every turn where the\n"
+    "  obvious answer fails. A script with almost no connectors\n"
+    "  reads flat even if every sentence is short.\n"
+    "- Sentences are long and flowing, the way a person actually talks:\n"
+    "  most sentences run 60-90 Burmese characters, chaining clauses\n"
+    "  but never so long the listener runs out of breath,\n"
+    "  with commas and connectors, thinking aloud as they go. Short\n"
+    "  punch sentences are rare seasoning (a question, a denial, a\n"
+    "  reveal), never the default. Uniform short declaratives sound\n"
+    "  like a news report, not a friend talking. Avoid report verbs (ဖြစ်ပေါ်လာခဲ့တယ်, တွေ့ရှိရတယ်,\n"
+    "  ဖြစ်နေတာပေါ့ repeated) — say it the way a person says it.\n"
     "- Spread 9-17 rhetorical questions through the script, pulling the\n"
     "  viewer along. Short fragments and punch sentences are welcome;\n"
     "  repeating a phrase for spoken emphasis is natural.\n"
@@ -74,16 +99,24 @@ VOICE_RULES = (
     "  in every paragraph.\n"
     "- Everyday Myanmar texture where natural: phone at midnight,\n"
     "  contact list, tea shop, family, bus.\n"
-    "- Close reflective, or with a question left with the viewer. No\n"
-    "  moral, no lecture, no call to action.\n"
-    "- If a sentence would not be said aloud to a friend, shorten it."
+    "- Ending lifts, never fades: honest limits come BEFORE the final\n"
+    "  lift, never as the last word. Close with a conclusion marker\n"
+    "  (ဆိုတော့ conclusion ပြောရရင်), then 4-6 short lively sentences,\n"
+    "  return to the opening scene with energy, and end on a direct\n"
+    "  question to the viewer. No trailing summary, no moral, no\n"
+    "  lecture, no call to action.\n"
+    "- If a sentence would not be said aloud to a friend, rewrite it\n"
+    "  the way a friend would say it."
 )
 
 TASTE_PROFILE = (
     "1. Concrete anchors everywhere: named person, year, place, number.\n"
     "   Vague \"scientists found\" is a defect.\n"
     "2. Abstract ideas shown as concrete object/scene; technical term\n"
-    "   kept, immediately followed by plain image/example.\n"
+    "   kept, immediately followed by plain image/example. The image\n"
+    "   must map onto how the thing physically works — no invented\n"
+    "   framing systems or decorative metaphors that reality does not\n"
+    "   match.\n"
     "3. Cause-effect chain, escalating layers; each section answers the\n"
     "   previous question and raises a deeper one. No repetition/filler.\n"
     "4. Speaking voice — follow these rules exactly; they are the whole\n"
@@ -110,22 +143,8 @@ _DRAFT_ASSUMPTION = ("draft", 8000, 12000)
 
 _PLAN_ASSUMPTIONS: dict[str, tuple[tuple[str, int, int], ...]] = {
     # Worst case: draft + up to 3 judge + 2 targeted revisions.
-    "full": (
-        _DRAFT_ASSUMPTION,
-        _JUDGE_ASSUMPTION,
-        _REVISION_ASSUMPTION,
-        _JUDGE_ASSUMPTION,
-        _REVISION_ASSUMPTION,
-        _JUDGE_ASSUMPTION,
-    ),
-    "draft": (
-        _DRAFT_ASSUMPTION,
-        _JUDGE_ASSUMPTION,
-        _REVISION_ASSUMPTION,
-        _JUDGE_ASSUMPTION,
-        _REVISION_ASSUMPTION,
-        _JUDGE_ASSUMPTION,
-    ),
+    "full": (_DRAFT_ASSUMPTION,),
+    "draft": (_DRAFT_ASSUMPTION,),
     "judge": (
         _JUDGE_ASSUMPTION,
         _REVISION_ASSUMPTION,
@@ -840,6 +859,10 @@ class ScriptStageService:
     @classmethod
     def _recommended_version(cls, document: dict[str, Any]) -> dict[str, Any] | None:
         versions = cls._versions(document)
+        current_run_id = document.get("current_run_id")
+        scoped = [v for v in versions if v.get("run_id") == current_run_id]
+        if scoped:
+            versions = scoped
         if not versions:
             return None
         scored: list[tuple[float, int, int, int, dict[str, Any]]] = []
@@ -873,7 +896,9 @@ class ScriptStageService:
                           error_my: str = "", error_reason_my: str = "",
                           error_detail: str = "") -> dict[str, Any]:
         versions = self._versions(document)
-        best = self._best_score(versions)
+        run_id = (run or {}).get("id") or document.get("current_run_id")
+        scoped = [v for v in versions if v.get("run_id") == run_id]
+        best = self._best_score(scoped or versions)
         recommended = self._recommended_version(document)
         run = run or {}
         return {
@@ -1031,9 +1056,7 @@ class ScriptStageService:
                     raise ScriptStageError("Script လုပ်ဆောင်နေဆဲဖြစ်ပါသည်။ ပြီးအောင်စောင့်ပါ။")
                 self.recover_stale(idea_id, document)
                 document = self.store.load(idea_id)
-            research = self.latest_research(idea_id)
-            if not research:
-                raise ScriptStageError(MISSING_RESEARCH_MY)
+            research = self.latest_research(idea_id) or {"id": "none"}
             runs = document.get("runs") if isinstance(document.get("runs"), list) else []
             latest = runs[-1] if runs and isinstance(runs[-1], dict) else None
             if latest and latest.get("status") in ("running", "partial", "failed"):
@@ -1059,29 +1082,12 @@ class ScriptStageService:
 
     @staticmethod
     def _next_step(run: dict[str, Any]) -> str | None:
+        # Feeling-first direct writing: draft, then one expand pass if short.
         if not run.get("draft_version_id"):
             return "draft"
-        current_id = run.get("current_version_id") or run.get("draft_version_id")
-        if not current_id:
-            return "draft"
-        judged = [str(item) for item in run.get("judged_version_ids", []) if item]
-        if current_id not in judged:
-            return "judge"
-        score = run.get("last_score")
-        if score is not None:
-            try:
-                if float(score) >= TARGET_SCORE:
-                    return None
-            except (TypeError, ValueError):
-                pass
-        elif not run.get("last_has_guidance"):
-            return None
-        revisions = run.get("revision_version_ids") or []
-        if len(revisions) >= MAX_REVISIONS:
-            return None
-        if not run.get("last_judgement_id"):
-            return None
-        return "revision"
+        if int(run.get("expands_done") or 0) < 2 and int(run.get("draft_chars") or 0) < BAND_MIN:
+            return "expand"
+        return None
 
     @staticmethod
     def resume_plan(run: dict[str, Any] | None) -> str | None:
@@ -1130,7 +1136,7 @@ class ScriptStageService:
             research = (self._research_version(idea_id, source.get("research_version_id"))
                         or self.latest_research(idea_id))
             if not research:
-                raise ScriptStageError(MISSING_RESEARCH_MY)
+                research = {"id": "none"}
             if plan in ("judge", "revision"):
                 target_id = source.get("current_version_id") or source.get("draft_version_id")
                 if not self._find_script_version(document, target_id):
@@ -1236,8 +1242,7 @@ class ScriptStageService:
             if not research:
                 research = self.latest_research(idea_id)
             if not research:
-                step = self._next_step(run) or "draft"
-                raise StepError(step, MISSING_RESEARCH_MY, "Missing complete research version for script run.")
+                research = {"id": "none"}  # feeling-first: research optional
             if self.config.get("stub_mode", True):
                 self._stub_steps(document, run, card, research)
             else:
@@ -1469,6 +1474,8 @@ class ScriptStageService:
             self._save_progress(document, run, step)
             if step == "draft":
                 self._draft_step(document, run, card, research, llm, run_id)
+            elif step == "expand":
+                self._expand_step(document, run, card, research, llm, run_id)
             elif step == "judge":
                 self._judge_step(document, run, card, research, llm, run_id)
             else:
@@ -1497,6 +1504,35 @@ class ScriptStageService:
                             call=record) from exc
         run["draft_version_id"] = version["id"]
         run["current_version_id"] = version["id"]
+        run["draft_chars"] = len(str(result.text or ""))
+        self.store.save(document)
+
+    def _expand_step(self, document, run, card, research, llm, run_id) -> None:
+        target = self._find_script_version(document, run.get("current_version_id"))
+        draft_text = str((target or {}).get("text") or "")
+        prompt = (
+            "Below is a Burmese narration draft that is too short. Rewrite it as ONE complete "
+            f"script of about {TARGET_CHARS:,} Burmese characters, 110-130 sentences. Keep the same "
+            "feeling, hook, voice and ending. Expand ONLY with concrete everyday scenes, deeper "
+            "cause-effect layers about the viewer's own life, and short real examples. Never add a "
+            "case chronicle, technical detail, filler, or recap. At most 3 technical terms total.\n"
+            "Voice rules:\n" + VOICE_RULES + "\nDRAFT:\n" + draft_text
+        )
+        result = llm.generate(run_id, "script_expand", prompt, grounded=False, json_mode=False,
+                              job_type="revision", retry_empty=True,
+                              timeout_seconds=self.call_timeout,
+                              max_output_tokens=self.revision_max_output_tokens,
+                              thinking_budget=self.thinking_budget)
+        record = self._call_record("revision", result, self.call_timeout)
+        run.setdefault("model_calls", []).append(record)
+        version = self._create_script_version(document, run, "revision", result.text,
+                                              route=str(getattr(result, "route", "")),
+                                              model=str(getattr(result, "model", "")))
+        run.setdefault("revision_version_ids", []).append(version["id"])
+        run["current_version_id"] = version["id"]
+        run["expanded"] = True
+        run["expands_done"] = int(run.get("expands_done") or 0) + 1
+        run["draft_chars"] = len(str(result.text or ""))
         self.store.save(document)
 
     def _judge_step(self, document: dict[str, Any], run: dict[str, Any], card: dict[str, Any],
@@ -1572,6 +1608,7 @@ class ScriptStageService:
                 version = self._create_script_version(document, run, "draft", text)
                 run["draft_version_id"] = version["id"]
                 run["current_version_id"] = version["id"]
+                run["draft_chars"] = BAND_MAX
                 self.store.save(document)
             elif step == "judge":
                 target_id = run.get("current_version_id") or run.get("draft_version_id")
@@ -1598,55 +1635,42 @@ class ScriptStageService:
 
     @staticmethod
     def _draft_prompt(card: dict[str, Any], research: dict[str, Any]) -> str:
-        pack = research.get("pack") if isinstance(research.get("pack"), dict) else {}
-        outline = research.get("outline") if isinstance(research.get("outline"), dict) else {}
-        block = {
-            "champion_card": _card_info(card),
-            "outline": outline,
-            "pack": pack,
-            "pack_anchors": _pack_anchors(pack),
-            "pack_named_references": _named_references(pack),
-        }
+        # Feeling-first: write from the viewer's feeling/question on the
+        # card. No research pack, no case chronicle. Science serves the
+        # feeling; a named case may appear only as a short example.
         return (
             SCRIPT_PROMPT +
-            "\n--- TASK 017 DRAFT ---\n"
-            "Write ONE complete Burmese narration script for this idea using the outline and research pack below.\n"
-            "Rules for this draft, in addition to the style rules above:\n"
-            f"- Follow the outline's sections, turns, and target lengths. Total about {TARGET_CHARS:,} Burmese characters "
-            f"(acceptable range {BAND_MIN:,} to {BAND_MAX:,} characters). Control length by sentences, not characters: "
-            "write 110-130 sentences in total, most of them 5-10 words and none over about 18 words. Distribute "
-            "sentences across the outline sections in proportion to their target lengths, with no main section under "
-            "15 sentences. Before finishing, count your sentences; if under 110, expand concrete scenes, examples, "
-            "and cause-effect steps from the pack — never filler, recap, or repeated limitations.\n"
-            "- Use ONLY facts in the pack evidence. Never invent numbers, dates, names, events, studies, or quotes.\n"
-            "- Use pack_anchors and concrete scenes where provided: when an evidence item has named_people, year, "
-            "institution_or_place, what_they_found, or concrete_detail other than \"not in source\", name that "
-            "person, institution and year, say what they found, and show the concrete detail/scene/object in the "
-            "narration. If a field is \"not in source\", do not add or guess it.\n"
-            "- Use concrete anchors everywhere (named person, year, place, number) wherever the pack provides them; "
-            "vague \"scientists found\" without a pack-supplied name is a defect. Show abstract ideas as a concrete "
-            "object/scene. Keep technical terms and immediately follow them with a plain everyday image/example.\n"
-            "- Build a cause-effect chain of escalating layers: each section answers the previous question and raises "
-            "a deeper one. Put the viewer inside second-person scenes with Myanmar-life texture where natural, and end "
-            "with a root-cause reveal + reframe; keep uncertainties plain and honest.\n"
-            "- Claims listed under uncertainties must NOT be stated as fact. Where a number conflicts, use the sourced "
-            "range from the pack evidence or say it is uncertain.\n"
-            "- Respect the forbidden list: build our own story, angle, and example order; never copy the source's "
-            "distinctive angle, example order, or conclusion. Following the natural logical order of the facts "
-            "(question, mechanism, evidence, deeper mechanism) is NOT copying and must not be contorted to look "
-            "different; keep the cause-effect chain in the order a viewer can follow.\n"
-            "- The hook must put the viewer inside a concrete scene in the first 30 seconds. Ask the big question within "
-            "the first minute.\n"
-            "- Include the outlined mid-turn and ending takeaway as outlined. No moral lecture and no CTA.\n"
-            "- Speaking voice — follow these rules exactly; they are the whole voice, and no other reference may "
-            "colour register, humour, or particles (other references teach only content flow, structure, and "
-            "concreteness):\n" + VOICE_RULES + "\n"
-            "- Avoid bookish or formal phrasing; keep sentences short/medium and lively.\n"
-            "- Explain every technical term in plain Burmese with an everyday example the viewer can picture. Do not "
-            "leave a term unexplained and do not define it like a dictionary.\n"
-            "- Plain spoken Burmese narration, second person where natural. Return narration text only, no markdown or "
-            "JSON wrapper.\n"
-            "INPUT (JSON):\n" + json.dumps(block, ensure_ascii=False)
+            "\n--- FEELING-FIRST DIRECT SCRIPT ---\n"
+            "Write ONE complete Burmese narration script from the champion card below.\n"
+            "The card gives the viewer's feeling/question, the mechanism, and the changed view. "
+            "The whole script serves that feeling: every section must answer a question the viewer "
+            "is actually asking about their own body, mind, or life.\n"
+            "- Resource material is a menu, not a checklist. However much material is supplied, "
+            "choose only the few facts, examples, and details that best serve the viewer's feeling "
+            "and the six surprises. Leave the rest unused; leaving material out is success, not "
+            "failure. Never include a fact merely because it was supplied.\n"
+            "- The opening scene must be something almost every viewer has personally lived "
+            "(a boss, senior, teacher, friend or family member singling them out, praising them, "
+            "or asking a favour). NEVER open with an exotic event most viewers never had, such as "
+            "a secret-society message at midnight. Test: would 9 of 10 viewers say 'that happened "
+            "to me'? If not, choose a more ordinary scene.\n"
+            "- NEVER turn the script into one person's case record, one study, or one foreign event "
+            "told start to finish. A named case/example may take at most a short stretch as an "
+            "illustration, then return to the viewer's own life.\n"
+            "- At most 3 new technical terms in the whole script, each immediately shown as a plain "
+            "everyday image. At most 2-3 easy foreign proper names. If you need more, simplify.\n"
+            f"- Total about {TARGET_CHARS:,} Burmese characters (acceptable {BAND_MIN:,}-{BAND_MAX:,}). "
+            "Control length by sentences: 110-130 sentences, most 5-10 words, none over about 18. "
+            "Expand with concrete everyday scenes and cause-effect steps, never filler or recap.\n"
+            "- Build SIX escalating layers, about 20 sentences each (120 total). Every layer must "
+            "contain one genuine surprise: something the viewer would not have guessed, ideally "
+            "showing the obvious answer is wrong or incomplete. A layer that only repeats the "
+            "previous point in new words is forbidden. Each answer must raise a deeper question "
+            "the viewer now wants answered. The last layer lands the changed view concretely. "
+            "Do not stop early: a script under 110 sentences is incomplete.\n"
+            "- Speaking voice — follow these rules exactly:\n" + VOICE_RULES + "\n"
+            "- Plain spoken Burmese narration only. No markdown, no JSON.\n"
+            "CARD (JSON):\n" + json.dumps(_card_info(card), ensure_ascii=False)
         )
 
     @staticmethod
@@ -1842,7 +1866,7 @@ class ScriptStageService:
             "message_my": IDLE_MESSAGE_MY, "error_my": "", "error_reason_my": "", "error_detail": "",
             "updated_at": utc_now(),
         }
-        missing_research = research is None
+        missing_research = False  # research optional since feeling-first writing
         if missing_research:
             progress = {
                 **progress, "state": "idle", "running": False, "step": "", "step_label_my": "",
@@ -1853,7 +1877,8 @@ class ScriptStageService:
         latest_version = versions[-1] if versions else None
         recommended_version = self._recommended_version(document)
         recommended_id = recommended_version.get("id") if recommended_version else None
-        best_score = self._best_score(versions)
+        scoped_versions = [v for v in versions if current_run and v.get("run_id") == current_run.get("id")]
+        best_score = self._best_score(scoped_versions or versions)
         completed = bool(current_run and current_run.get("status") == "complete")
         target_reached = bool(best_score is not None and best_score >= TARGET_SCORE)
         target_not_reached = bool(completed and not target_reached)
@@ -1866,6 +1891,10 @@ class ScriptStageService:
             )
         else:
             target_note_my = ""
+        if completed and target_note_my:
+            progress = {**progress, "message_my": target_note_my,
+                        "best_score": best_score, "target_reached": target_reached,
+                        "recommended_version_id": recommended_id}
         current_version = None
         if current_run and current_run.get("current_version_id"):
             current_version = next((item for item in versions
@@ -1897,8 +1926,8 @@ class ScriptStageService:
                  if item.get("target_version_id") == selected_version.get("id")), None)
         plan = self.resume_plan(current_run)
         can_resume = bool(plan) and not running and not missing_research
-        can_run = bool(not running and not missing_research)
-        can_send = bool(not running and not missing_research and versions)
+        can_run = bool(not running)
+        can_send = bool(not running and versions)
         error_my = str((current_run or {}).get("error_my") or ("" if missing_research else document.get("error_my") or ""))
         error_reason_my = str((current_run or {}).get("error_reason_my") or
                               ("" if missing_research else document.get("error_reason_my") or ""))
@@ -1922,7 +1951,7 @@ class ScriptStageService:
             "can_next_round": False,
             "can_send": bool(can_send),
             "missing_research": missing_research,
-            "message_my": MISSING_RESEARCH_MY if missing_research else "",
+            "message_my": "",
             "research_version_id": research_id,
             "research_version_used": research_id,
             "estimate": base_estimate,

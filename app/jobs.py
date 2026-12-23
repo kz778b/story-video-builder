@@ -170,7 +170,12 @@ class JobStore:
         state = read_json(folder / "job.json")
         if not force and state.get("status") in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
             raise RuntimeError("ဤ job သည် လက်ရှိလုပ်ဆောင်နေသေးသောကြောင့် ဖျက်၍မရပါ။")
-        shutil.rmtree(folder)
+        trash = self.base.parent / "trash"
+        trash.mkdir(parents=True, exist_ok=True)
+        dest = trash / job_id
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.move(str(folder), str(dest))
 
     def save_stage(self, state: dict[str, Any], stage: str, result: dict[str, Any]) -> None:
         folder = self.path(state["id"])

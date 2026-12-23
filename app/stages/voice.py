@@ -1,4 +1,6 @@
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -6,7 +8,7 @@ from ..jobs import JobStore, write_json
 from ..settings import settings
 
 
-SUMMARY = "အသံဖိုင်ဆောက်ရန် chunks.json ကို ရေးသားပြီးပါပြီ။ Google Drive သို့ တင်၍ Colab တွင် voice_worker ကို run ပါ။"
+SUMMARY = "Local voice စတင်ပြီးပါပြီ။ Progress ကို voice_job/status.json မှာ ကြည့်နိုင်ပြီး ပြီးရင် narration.wav ရပါမယ်။"
 
 
 def _split_long_segment(segment: str, limit: int) -> list[str]:
@@ -31,7 +33,7 @@ def _split_long_segment(segment: str, limit: int) -> list[str]:
     return pieces
 
 
-def split_script(text: str, limit: int = 180) -> list[str]:
+def split_script(text: str, limit: int = 220) -> list[str]:
     """Split narration at sentence/paragraph boundaries, then safe word boundaries."""
     if limit <= 0:
         raise ValueError("limit must be positive")
@@ -54,17 +56,23 @@ def run(job: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
     ]
     payload = {
         "job_id": job["id"],
-        "voice": job.get("input", {}).get("voice", "shoon"),
+        "voice": job.get("input", {}).get("voice", "oarya"),
         "chunks": chunks,
     }
     folder = Path(job["_job_folder"]) if job.get("_job_folder") else JobStore().path(job["id"])
     chunks_path = folder / "voice_job" / "chunks.json"
     write_json(chunks_path, payload)
-    print(
-        f"VOICE STEP: Upload {chunks_path.resolve()} to My Drive/StoryVoice/jobs/{job['id']}/chunks.json "
-        "then run the Colab voice_worker notebook.",
-        flush=True,
-    )
+    root = Path(__file__).resolve().parents[2]
+    voice_python = root / ".venv-voice" / "Scripts" / "python.exe"
+    log_path = folder / "voice_job" / "local_voice.log"
+    with open(log_path, "ab") as log:
+        subprocess.Popen(
+            [str(voice_python), "-m", "app.local_voice", "--job", str(folder),
+             "--voice", payload["voice"]],
+            cwd=root, stdout=log, stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    print(f"VOICE STEP: local voice started for {len(chunks)} chunks; progress in voice_job/status.json", flush=True)
     return {
         "stage": "voice",
         "status": "completed",

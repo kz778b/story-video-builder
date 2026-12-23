@@ -28,7 +28,7 @@ Use concrete everyday Myanmar scenes such as a tea shop, bus, family, or a phone
 Most sentences must be 5-12 words, with a hard aim of no sentence over about 18 words. Use one idea per sentence and put a short punch sentence after a longer one. For တို aim for 70-90 sentences, ပုံမှန် 120-160 sentences, and ရှည် 150-190 sentences. Spread 9-17 rhetorical questions through a full script, not in one cluster; scale down for တို.
 A science/history layer is REQUIRED: name at least one real psychology concept, experiment, or historical mechanism relevant to the idea, and explain what it predicts the protagonist feels or does through a scene, not as a definition-first lecture. Model knowledge and hearsay are allowed; no citations or source lists; do not add a fact-checking system.
 Do not recycle scenes: every paragraph must add a new layer, place, or fact. The opening scene may return only once at the end, changed; reuse the same prop, sound, or image at most twice in the whole script.
-End with the final 2-4 sentences returning to the changed opening scene or leaving one quiet question with the viewer. No lecture, moral, lesson summary, or CTA.
+End with energy, never a fade: a conclusion marker (ဆိုတော့ conclusion ပြောရရင်), then 4-6 short lively sentences returning to the opening scene, ending on a direct question to the viewer. Honest limits come before this final lift, never as the last word. No lecture, moral, lesson summary, or CTA.
 Keep Myanmar Unicode script, occasional English concept names, and digits only. Never output Korean, Chinese, Cyrillic, Thai, or another writing system.
 No headings, bullets, markdown, stage directions, or [pause]. Return narration only, with no JSON wrapper.
 """
