@@ -1,4 +1,5 @@
 .env
+kaggle.json
 .claude/
 .venv/
 __pycache__/
@@ -29,3 +30,21 @@ style/rhythm_refs.md
 
 jobs_archive/
 reference/
+*.bak-*
+nara-test/
+app/resource-bank/
+app/seed-bank/
+champions/
+ideas/
+voices/
+evolution-job/
+voice-test-job/
+llama.cpp-omni/
+trash/
+backups/
+models/
+model-costs.jsonl
+model-usage.json
+*.zip
+*.onnx
+.venv*/
