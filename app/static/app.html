@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="my"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Thalika Studio</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:#f7f9fc;color:#202124}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:248px;background:#fff;border-right:1px solid #dadce0;padding:24px 16px;position:sticky;top:0;height:100vh;display:flex;flex-direction:column}
+.logo{font-size:22px;font-weight:700;color:#20beff;margin:0 8px 4px}.logo span{color:#202124}
+.sub{color:#5f6368;font-size:13px;margin:0 8px 28px}
+.sidebar button{display:block;width:100%;text-align:left;background:none;border:none;color:#3c4043;padding:12px 16px;border-radius:24px;margin-bottom:4px;font-size:15px;cursor:pointer}
+.sidebar button:hover{background:#f1f3f4}.sidebar button.active{background:#e8f0fe;color:#1967d2;font-weight:600}
+.spacer{flex:1}.danger{color:#d93025!important}
+.main{flex:1;padding:36px 44px;max-width:1000px;min-width:0}
+h1{font-size:28px;margin:0 0 6px}.hint{color:#5f6368;margin:0 0 24px}
+.card{background:#fff;border:1px solid #dadce0;border-radius:12px;padding:24px;margin:20px 0}
+.btn{padding:10px 24px;border-radius:24px;border:1px solid #dadce0;background:#fff;color:#1967d2;cursor:pointer;font-size:15px;font-weight:600}
+.btn.primary{background:#20beff;border-color:#20beff;color:#fff}.btn.green{background:#188038;border-color:#188038;color:#fff}
+.btn.red{color:#d93025}.btn:disabled{opacity:.45;cursor:not-allowed}
+textarea{width:100%;min-height:110px;font-size:16px;line-height:1.7;padding:16px;border-radius:12px;border:1px solid #dadce0;font-family:inherit}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:16px}
+.bar-bg{background:#e8eaed;border-radius:8px;height:10px;overflow:hidden;margin:16px 0}
+.bar{background:#188038;height:100%;width:0;transition:width .5s}
+.term{background:#202124;color:#a8dab5;font-family:Consolas,monospace;font-size:13px;border-radius:8px;padding:14px;height:180px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;margin-top:16px}
+.hidden{display:none}pre{white-space:pre-wrap;font-family:inherit;line-height:1.9;font-size:16px}
+.proj{margin:0 8px 8px 0}.proj.sel{background:#e8f0fe;color:#1967d2;border-color:#1967d2}
+.prompt-card{background:#fff;border:1px solid #dadce0;border-radius:12px;padding:18px 20px;margin:14px 0}
+.prompt-card .serial{display:inline-block;background:#20beff;color:#fff;font-weight:700;border-radius:50%;width:30px;height:30px;line-height:30px;text-align:center;margin-right:10px}
+.prompt-card p{display:inline;line-height:1.7}
+.chunk-text{color:#5f6368;background:#f1f3f4;border-radius:8px;padding:10px 14px;margin-top:12px;line-height:1.7}
+</style></head><body><div class="layout">
+<nav class="sidebar"><p class="logo">Thalika <span>Studio</span></p><p class="sub">Story video builder</p>
+<button data-view="idea" class="active">💡 Idea</button>
+<button data-view="script">📝 Script</button>
+<button data-view="voice">🎙️ Voice</button>
+<button data-view="visual">🖼️ Visual</button>
+<button data-view="assemble">🎬 Assemble</button>
+<button data-view="tracker">📁 Project progress</button>
+<button data-view="trash">♻️ Recycle Bin</button>
+<p class="sub" id="quota" style="margin-top:20px">Kaggle quota: …</p>
+<div class="spacer"></div>
+<button id="delete-projects" class="danger">🗑 Delete projects</button></nav>
+<div class="main">
+<section id="view-idea"><h1>Idea</h1><p class="hint">Mood ရေးပါ၊ ဒါမှမဟုတ် Auto နှိပ်ပါ။</p>
+<div class="card"><textarea id="mood" placeholder="ဘယ်လို story မျိုးလုပ်ချင်လဲ ရေးပါ..."></textarea>
+<div class="row"><button class="btn primary" id="create-btn">Create</button>
+<button class="btn" id="auto-btn">Auto</button>
+<button class="btn red" id="delete-ideas" style="margin-left:auto">Delete all ideas</button></div>
+<p id="msg"></p><div id="idea-results"></div></div>
+<div class="card"><div style="display:flex;align-items:center;gap:12px"><h3 style="margin-top:0">Resources</h3><button class="btn" id="unzip-btn" style="margin-left:auto">📦 Bundle unzip လုပ်မယ်</button></div><p id="unzip-msg" class="hint"></p>
+<p class="hint" style="margin-bottom:12px">Tick လုပ်ထားတာတွေထဲက Create လုပ်မယ်။</p>
+<input id="resource-search" placeholder="ရှာပါ..." style="width:100%;padding:12px 16px;border:1px solid #dadce0;border-radius:24px;font-size:15px;margin-bottom:12px">
+<div id="resource-list" style="max-height:400px;overflow-y:auto"></div></div></section>
+
+<section id="view-script" class="hidden"><h1>Script</h1><p class="hint" id="script-meta">Script မရှိသေးပါ။</p>
+<div class="card" id="script-card" style="display:none"><h3 id="script-title"></h3><pre id="script-text"></pre>
+<div class="row"><button class="btn" id="edit-btn">Edit</button>
+<button class="btn red" id="delete-edits">Delete all edits</button><span id="edit-msg"></span></div>
+<div class="row"><button class="btn green" id="voice-btn">Voice ထုတ်မယ်</button><span id="voice-msg"></span></div>
+</div></section>
+
+<section id="view-voice" class="hidden"><h1>Voice</h1><p class="hint">Kaggle cloud voice</p>
+<div id="voice-projects"></div>
+<div class="card"><div class="bar-bg"><div class="bar" id="voice-bar"></div></div>
+<p id="voice-progress-text">Voice မစတင်ရသေးပါ။</p>
+<div class="row"><button class="btn green" id="cloud-btn">Cloud voice (Kaggle)</button>
+<button class="btn red" id="stop-btn" disabled>Stop voice</button><span id="cloud-msg"></span></div>
+<audio id="player" controls style="width:100%;margin-top:16px;display:none"></audio>
+<div class="term" id="term"></div></div></section>
+
+<section id="view-visual" class="hidden">
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;position:sticky;top:0;background:#f7f9fc;padding:16px 0;z-index:10;border-bottom:1px solid #dadce0">
+<div><h1>Visual</h1><p class="hint" style="margin:0">Image prompts — ၄ စက္ကန့် တစ်ပုံ</p></div>
+<div class="row" style="margin:0">
+<button class="btn primary" id="prompts-btn">✨ Image prompts ထုတ်မယ်</button>
+<button class="btn" id="download-txt" disabled>⬇ Download .txt</button>
+<button class="btn" id="toggle-chunks">Chunks ဖျောက်မယ်</button></div></div>
+<div id="visual-projects" style="margin-top:20px"></div>
+<p id="visual-msg" style="color:#5f6368"></p>
+<div id="prompts-list"></div></section>
+<section id="view-assemble" class="hidden"><h1>Assemble</h1><p class="hint">Timeline ကြည့်ပြီး edit လုပ်ပါ၊ ဒါမှမဟုတ် Auto assemble နှိပ်ပါ။</p>
+<div id="assemble-projects"></div>
+<div class="row"><label class="btn">📦 ပုံ zip upload + unzip<input type="file" id="zip-input" accept=".zip" hidden></label><span id="zip-msg"></span></div>
+<div class="row"><button class="btn" id="suggest-btn">✂️ Edit suggestion ထုတ်မယ်</button><span id="suggest-msg"></span></div>
+<div class="row"><button class="btn primary" id="assemble-btn">🎬 Auto assemble — mp4 ထုတ်မယ်</button>
+<span id="assemble-msg"></span></div>
+<div class="row"><button class="btn" id="assemble-delete-btn" style="background:#fce8e6;color:#c5221f">🗑 Project ဖျက်မယ်</button><span id="assemble-delete-msg"></span></div>
+<video id="video-player" controls style="width:100%;margin-top:20px;display:none;border-radius:12px"></video>
+<div id="timeline" style="margin-top:20px"></div></section>
+<section id="view-tracker" class="hidden"><h1>Project progress</h1><p class="hint">Project အားလုံး</p>
+<div class="card"><div id="project-list">မရှိသေးပါ။</div></div>
+</section>
+<section id="view-trash" class="hidden"><h1>Recycle Bin</h1><p class="hint">ဖျက်ထားတဲ့ project တွေ</p>
+<div class="card"><div id="trash-list">မရှိသေးပါ။</div></div></section>
+</div></div>
+<script>
+const $=s=>document.querySelector(s);
+let currentScript=JSON.parse(localStorage.getItem('currentScript')||'null');
+let selectedJob=currentScript?currentScript.job_id:null;
+function showView(n){localStorage.setItem('currentView',n);['idea','script','voice','visual','assemble','tracker','trash'].forEach(v=>$('#view-'+v).classList.toggle('hidden',v!==n));
+ document.querySelectorAll('.sidebar button[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===n));
+ if(n==='voice'||n==='visual'||n==='assemble'){loadProjects();poll();}
+ if(n==='assemble')loadTimeline();
+ if(n==='tracker'||n==='trash')loadTracker();}
+document.querySelectorAll('.sidebar button[data-view]').forEach(b=>b.addEventListener('click',()=>showView(b.dataset.view))); 
+function showScript(){if(!currentScript)return;$('#script-card').style.display='block';
+ $('#script-title').textContent=currentScript.title||'';
+ $('#script-text').textContent=currentScript.script||'';
+ $('#script-meta').textContent='စာလုံးရေ '+(currentScript.script||'').length;}
+showScript();
+(async()=>{if(!currentScript)return;
+ try{const jobs=await(await fetch('/api/jobs')).json();
+  if(!jobs.some(j=>j.id===currentScript.job_id)){
+   localStorage.removeItem('currentScript');currentScript=null;selectedJob=null;
+   $('#script-card').style.display='none';
+   $('#script-meta').textContent='Script မရှိသေးပါ။';}}catch(e){}})();
+async function runIdea(auto){let mood=$('#mood').value.trim();
+ const ticked=[...document.querySelectorAll('.resource-tick:checked')].map(c=>c.value);
+ if(ticked.length)mood=(mood?mood+'\n':'')+'ဒီ resource တွေကို အခြေခံပါ: '+ticked.join('; ');
+ if(!auto&&!mood){$('#msg').textContent='တစ်ခုခု ရေးပါ။';return;}
+ $('#create-btn').disabled=$('#auto-btn').disabled=true;$('#msg').textContent='ရှာနေသည်…';
+ try{const r=await fetch('/api/idea/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mood:auto?'':mood,auto})});
+  const d=await r.json();if(!r.ok)throw new Error(d.detail||'မအောင်မြင်ပါ။');
+  $('#msg').textContent='';const box=$('#idea-results');box.innerHTML='';
+  (d.ideas||[]).forEach(idea=>{const c=document.createElement('div');c.className='card';
+   c.innerHTML='<h3></h3><pre></pre>';c.querySelector('h3').textContent=idea.title||'';
+   c.querySelector('pre').textContent=idea.outline||idea.summary||'';
+   const b=document.createElement('button');b.className='btn primary';b.textContent='Writer script';
+   b.onclick=async()=>{b.disabled=true;b.textContent='ရေးနေသည်…';
+    const r2=await fetch('/api/idea/write-script',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idea})});
+    const d2=await r2.json();if(!r2.ok){alert(d2.detail||'မအောင်မြင်ပါ။');b.disabled=false;return;}
+    currentScript=d2;selectedJob=d2.job_id;localStorage.setItem('currentScript',JSON.stringify(d2));showScript();showView('script');};
+   const del=document.createElement('button');del.className='btn red';del.textContent='Delete idea';
+   del.onclick=()=>c.remove();const row=document.createElement('div');row.className='row';
+   row.append(b,del);c.appendChild(row);box.appendChild(c);});
+ }catch(e){$('#msg').textContent=e.message;}
+ $('#create-btn').disabled=$('#auto-btn').disabled=false;}
+$('#create-btn').onclick=()=>runIdea(false);
+$('#auto-btn').onclick=()=>runIdea(true);
+$('#delete-ideas').onclick=()=>{$('#idea-results').innerHTML='';};
+let editing=false,original='';
+$('#edit-btn').onclick=async()=>{const pre=$('#script-text');
+ if(!editing){original=pre.textContent;pre.contentEditable=true;pre.focus();
+  $('#edit-btn').textContent='Confirm edit';editing=true;return;}
+ pre.contentEditable=false;$('#edit-btn').textContent='Edit';editing=false;
+ const r=await fetch('/api/jobs/'+currentScript.job_id+'/script',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:pre.textContent})});
+ if(!r.ok){$('#edit-msg').textContent='Edit မသိမ်းနိုင်ပါ — ပြန်စမ်းပါ။';return;}
+ currentScript.script=pre.textContent;localStorage.setItem('currentScript',JSON.stringify(currentScript));
+ showScript();$('#edit-msg').textContent='Edit confirmed.';};
+
+$('#delete-edits').onclick=async()=>{if(!currentScript)return;const r=await fetch('/api/jobs/'+currentScript.job_id+'/script/restore-original',{method:'POST'});const d=await r.json().catch(()=>({}));if(r.ok&&d.text!==undefined){currentScript.script=d.text;localStorage.setItem('currentScript',JSON.stringify(currentScript));showScript();$('#edit-msg').textContent='မူရင်း script ပြန်ရောက်ပြီ။';}else{$('#edit-msg').textContent='မူရင်း ပြန်မယူနိုင်ပါ။';}};
+$('#voice-btn').onclick=async()=>{selectedJob=currentScript?currentScript.job_id:selectedJob;
+ localStorage.removeItem('currentScript');currentScript=null;
+ $('#script-card').style.display='none';
+ $('#script-meta').textContent='Script မရှိသေးပါ။';showView('voice');
+ await fetch('/api/jobs/'+selectedJob+'/voice/cloud',{method:'POST'}).catch(()=>{});
+ $('#cloud-msg').textContent='Cloud voice စတင်ပြီ။';poll();};
+async function loadProjects(){try{const jobs=await(await fetch('/api/jobs')).json();
+ const box=$('#voice-projects');box.innerHTML='';
+ const vbox=$('#visual-projects');if(vbox)vbox.innerHTML='';
+ const abox=$('#assemble-projects');if(abox)abox.innerHTML='';
+ jobs.forEach(j=>{const b=document.createElement('button');
+  b.className='btn proj'+(selectedJob===j.id?' sel':'');
+  b.textContent=j.display_title||(j.input&&(j.input.topic||j.input.title))||'Project';
+  b.onclick=()=>{selectedJob=j.id;loadProjects();poll();};box.appendChild(b);
+  if(vbox){const b2=b.cloneNode(true);b2.onclick=()=>{selectedJob=j.id;loadProjects();loadPrompts();};vbox.appendChild(b2);}
+  if(abox){const b3=b.cloneNode(true);b3.onclick=()=>{selectedJob=j.id;loadProjects();loadTimeline();};abox.appendChild(b3);}});
+ if(!selectedJob&&jobs.length)selectedJob=jobs[0].id;}catch(e){}}
+async function poll(){if(!selectedJob)return;
+ try{const p=await(await fetch('/api/jobs/'+selectedJob+'/voice/progress')).json();
+  const term=$('#term');term.textContent=p.log||'';term.scrollTop=term.scrollHeight;
+  if(p.total>0){const pct=Math.round(p.done/p.total*100);
+   $('#voice-bar').style.width=pct+'%';
+   $('#voice-progress-text').textContent='Voice: '+p.done+' / '+p.total+' chunk ('+pct+'%) — '+p.status;
+   const running=p.done<p.total;
+   $('#stop-btn').disabled=!running;$('#cloud-btn').disabled=running;
+   const pl=$('#player');
+   if(!running){const src='/api/jobs/'+selectedJob+'/voice/narration';
+    if(!pl.src.endsWith(src))pl.src=src;pl.style.display='block';}
+  }else{$('#voice-bar').style.width='0%';
+   const lg=p.log||'';
+   const lastErr=lg.lastIndexOf('Traceback');
+   const lastRun=Math.max(lg.lastIndexOf('QUEUED'),lg.lastIndexOf('RUNNING'),lg.lastIndexOf('စောင့်နေတယ်'),lg.lastIndexOf('kernels status'));
+   const started=lg.includes('Cloud voice')||lastRun>=0;
+   const errored=lastErr>=0&&lastErr>lastRun;
+   const running=started&&!errored;
+   $('#voice-progress-text').textContent=errored?'Voice error — terminal ကြည့်ပါ။':(running?'Voice ထုတ်နေသည်… (Kaggle စောင့်နေသည်)':'Voice မစတင်ရသေးပါ။');
+   if(started)$('#cloud-msg').textContent='';
+   $('#stop-btn').disabled=!running;$('#cloud-btn').disabled=running;$('#player').style.display='none';}
+ }catch(e){}}
+setInterval(poll,5000);
+function loadQuota(){fetch('/api/kaggle/quota').then(r=>r.json()).then(d=>{$('#quota').textContent='Kaggle quota: '+(d.text||'—');}).catch(()=>{});}
+loadQuota();setInterval(loadQuota,60000);
+$('#cloud-btn').onclick=async()=>{if(!selectedJob){$('#cloud-msg').textContent='Project အရင် ရွေးပါ။';return;}
+ $('#cloud-btn').disabled=true;$('#cloud-msg').textContent='Kaggle ကို ပို့နေသည်…';
+ const r=await fetch('/api/jobs/'+selectedJob+'/voice/cloud',{method:'POST'});
+ const d=await r.json().catch(()=>({}));
+ $('#cloud-msg').textContent=r.ok?'Cloud voice စတင်ပြီ။':(d.detail||'မစတင်နိုင်ပါ။');
+ if(!r.ok)$('#cloud-btn').disabled=false;poll();};
+$('#stop-btn').onclick=async()=>{if(!selectedJob)return;
+ $('#stop-btn').disabled=true;
+ await fetch('/api/jobs/'+selectedJob+'/voice/stop',{method:'POST'}).catch(()=>{});
+ $('#cloud-msg').textContent='Voice ရပ်ပြီ။';$('#cloud-btn').disabled=false;poll();};
+let chunksVisible=true;
+$('#toggle-chunks').onclick=()=>{chunksVisible=!chunksVisible;
+ document.querySelectorAll('.chunk-text').forEach(e=>e.style.display=chunksVisible?'block':'none');
+ $('#toggle-chunks').textContent=chunksVisible?'Chunks ဖျောက်မယ်':'Chunks ပြန်ဖော်မယ်';};
+$('#prompts-btn').onclick=async()=>{if(!selectedJob){$('#visual-msg').textContent='Project အရင် ရွေးပါ။';return;}
+ $('#visual-msg').textContent='ထုတ်နေသည်…';
+ const r=await fetch('/api/jobs/'+selectedJob+'/visual/prompts',{method:'POST'});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok){$('#visual-msg').textContent=d.detail||'မအောင်မြင်ပါ။';return;}
+ $('#visual-msg').textContent=d.items.length+' prompts';
+ $('#download-txt').disabled=false;
+ const box=$('#prompts-list');box.innerHTML='';
+ d.items.forEach(it=>{const div=document.createElement('div');div.className='prompt-card';
+  const badge=document.createElement('span');badge.className='serial';badge.textContent=it.serial;
+  const p=document.createElement('p');p.textContent=it.prompt;
+  const c=document.createElement('div');c.className='chunk-text';
+  c.textContent=it.chunk;c.style.display=chunksVisible?'block':'none';
+  const tm=document.createElement('div');tm.style.color='#137333';tm.style.fontWeight='600';tm.textContent=(it.start!=null?('⏱ '+fmt(it.start)+'–'+fmt(it.end)):'');div.append(badge,tm,p,c);box.appendChild(div);});};
+async function loadPrompts(){if(!selectedJob)return;$('#visual-msg').textContent='Prompts ဖွင့်နေသည်… (ပထမအကြိမ်ဆို Nara timing တိုင်းတာ ခဏကြာနိုင်ပါတယ်)';const d=await(await fetch('/api/jobs/'+selectedJob+'/visual/prompts')).json().catch(()=>({items:[]}));$('#visual-msg').textContent=d.items.length+' prompts'+(timingNote(d.timing)?' · '+timingNote(d.timing):'');$('#download-txt').disabled=!d.items.length;const box=$('#prompts-list');box.innerHTML='';d.items.forEach(it=>{const div=document.createElement('div');div.className='prompt-card';const badge=document.createElement('span');badge.className='serial';badge.textContent=it.serial;const p=document.createElement('p');p.textContent=it.prompt;const c=document.createElement('div');c.className='chunk-text';c.textContent=it.chunk;c.style.display=chunksVisible?'block':'none';const tm=document.createElement('div');tm.style.color='#137333';tm.style.fontWeight='600';tm.textContent=(it.start!=null?('⏱ '+fmt(it.start)+'–'+fmt(it.end)):'');div.append(badge,tm,p,c);box.appendChild(div);});}
+$('#download-txt').onclick=()=>{if(selectedJob)location.href='/api/jobs/'+selectedJob+'/visual/prompts.txt';};
+function fmt(s){if(s==null)return '—';const m=Math.floor(s/60),x=s-m*60;return m+':'+(x<10?'0':'')+x.toFixed(1);}
+function timingNote(t){if(!t)return '';if(t.warning)return '⚠️ '+t.warning;if(t.source==='nara')return '⏱ Nara timing နဲ့ အသံအမှန်အတိုင်း ပြင်ထားသောအချိန်'+(t.elapsed_seconds!=null?' (Nara '+t.elapsed_seconds+'s)':'');return '';}
+async function loadTimeline(){const box=$('#timeline');box.innerHTML='';box.textContent='Timeline ဖွင့်နေသည်… (ပထမအကြိမ်ဆို Nara timing တိုင်းတာ ခဏကြာနိုင်ပါတယ်)';
+ if(!selectedJob){box.textContent='Project အရင် ရွေးပါ။';return;}
+ try{const d=await(await fetch('/api/jobs/'+selectedJob+'/timeline')).json();box.innerHTML='';
+  const note=timingNote(d.timing);if(note){const n=document.createElement('p');n.textContent=note;n.style.color=(d.timing&&d.timing.warning)?'#b06000':'#137333';box.appendChild(n);}
+  if(!d.items.length){box.textContent='Voice ပြီးမှ timeline ပေါ်မယ်။';}
+  const rows=(d.beats&&d.beats.length)?d.beats:d.items;
+  rows.forEach(it=>{const div=document.createElement('div');div.className='prompt-card';
+   const badge=document.createElement('span');badge.className='serial';badge.textContent=it.serial;
+   const t=document.createElement('strong');t.textContent=fmt(it.start)+'–'+fmt(it.end)+' · ကြာချိန် '+((it.seconds!=null?it.seconds:(it.end-it.start))||0).toFixed(1)+'s  ';
+   const p=document.createElement('p');p.textContent=it.text||it.chunk||'';
+   div.append(badge,t);
+   if(it.image){const img=document.createElement('img');img.src='/api/jobs/'+selectedJob+'/images/'+it.image+'?t='+Date.now();img.style.width='320px';img.style.display='block';img.style.borderRadius='8px';div.appendChild(img);}
+   div.appendChild(p);
+   if(it.suggestion){const s=document.createElement('p');s.textContent='✂️ '+it.suggestion;s.style.color='#555';div.appendChild(s);}
+   box.appendChild(div);});
+  const vp=$('#video-player');
+  if(d.has_video){vp.src='/api/jobs/'+selectedJob+'/video?t='+Date.now();vp.style.display='block';}
+  else vp.style.display='none';}catch(e){}}
+$('#zip-input').onchange=async e=>{const f=e.target.files[0];if(!f)return;if(!selectedJob){$('#zip-msg').textContent='Project အရင် ရွေးပါ။';return;}
+ $('#zip-msg').textContent='Upload + unzip လုပ်နေသည်…';
+ const r=await fetch('/api/jobs/'+selectedJob+'/upload-images-zip',{method:'POST',body:await f.arrayBuffer()});
+ const d=await r.json().catch(()=>({}));
+ $('#zip-msg').textContent=r.ok?('ပုံ '+d.images+' ပုံ unzip ပြီးပါပြီ။'):(d.detail||'မအောင်မြင်ပါ။');if(r.ok)loadTimeline();};
+$('#suggest-btn').onclick=async()=>{if(!selectedJob)return;$('#suggest-msg').textContent='Gemini ကို မေးနေသည်…';
+ const r=await fetch('/api/jobs/'+selectedJob+'/edit-suggestions',{method:'POST'});
+ const d=await r.json().catch(()=>({}));
+ $('#suggest-msg').textContent=r.ok?('Suggestion '+d.count+' ခု ရပါပြီ။'):(d.detail||'မအောင်မြင်ပါ။');if(r.ok)loadTimeline();};
+let assembleDeleteArmed=false;$('#assemble-delete-btn').onclick=async e=>{if(!selectedJob)return;if(!assembleDeleteArmed){assembleDeleteArmed=true;e.target.textContent='သေချာလား။ ဖျက်မယ်';return;}const r=await fetch('/api/jobs/'+selectedJob,{method:'DELETE'});$('#assemble-delete-msg').textContent=r.ok?'ဖျက်ပြီးပါပြီ။':'မအောင်မြင်ပါ။';selectedJob=null;assembleDeleteArmed=false;e.target.textContent='🗑 Project ဖျက်မယ်';loadProjects();loadTimeline();};
+$('#assemble-btn').onclick=async()=>{if(!selectedJob){$('#assemble-msg').textContent='Project အရင် ရွေးပါ။';return;}
+ $('#assemble-btn').disabled=true;$('#assemble-msg').textContent='Assemble လုပ်နေသည်…';
+ const r=await fetch('/api/jobs/'+selectedJob+'/assemble-video',{method:'POST'});
+ const d=await r.json().catch(()=>({}));
+ $('#assemble-msg').textContent=r.ok?'စတင်ပြီ၊ ပြီးရင် video ပေါ်လာမယ်။':(d.detail||'မအောင်မြင်ပါ။');
+ $('#assemble-btn').disabled=false;
+ const iv=setInterval(async()=>{await loadTimeline();
+  if($('#video-player').style.display==='block')clearInterval(iv);},10000);};
+async function loadTracker(){try{const jobs=await(await fetch('/api/jobs')).json();
+ $('#project-list').innerHTML=jobs.length?'':'မရှိသေးပါ။';
+ jobs.forEach(j=>{const d=document.createElement('div');d.className='card';
+  const s=document.createElement('h3');s.textContent=j.display_title||'Project';
+  const st=document.createElement('p');
+  const voiceDone=j.voice_status==='completed'||j.voice_done>0;
+  st.textContent='Idea ✓ → Script ✓ → Voice '+(voiceDone?'✓':'…')+' → Visual … → Done';
+  const b=document.createElement('button');b.className='btn';b.textContent='Voice';
+  b.onclick=()=>{selectedJob=j.id;showView('voice');};
+  const del=document.createElement('button');del.className='btn red';del.textContent='🗑 Delete';
+  del.onclick=async()=>{if(del.textContent!=='သေချာလား။ ဖျက်မယ်'){del.textContent='သေချာလား။ ဖျက်မယ်';return;}
+   await fetch('/api/jobs/'+j.id,{method:'DELETE'});loadTracker();loadProjects();};
+  d.append(s,st,b,del);
+  $('#project-list').appendChild(d);});}catch(e){}
+ try{const items=await(await fetch('/api/trash')).json();
+  $('#trash-list').innerHTML=items.length?'':'မရှိသေးပါ။';
+  items.forEach(j=>{const d=document.createElement('div');d.className='row';
+   const s=document.createElement('span');s.textContent=j.display_title;
+   const rb=document.createElement('button');rb.className='btn';rb.textContent='Restore';
+   rb.onclick=async()=>{await fetch('/api/trash/'+j.id+'/restore',{method:'POST'});loadTracker();loadProjects();};
+   const db=document.createElement('button');db.className='btn red';db.textContent='Permanently delete';
+   db.onclick=async()=>{if(db.textContent!=='သေချာလား။ အပြီးဖျက်မယ်'){db.textContent='သေချာလား။ အပြီးဖျက်မယ်';return;}
+    await fetch('/api/trash/'+j.id,{method:'DELETE'});loadTracker();};
+   d.append(s,rb,db);$('#trash-list').appendChild(d);});}catch(e){}}
+$('#delete-projects').onclick=async()=>{
+ if(!confirm('Project အားလုံး ဖျက်မှာ သေချာလား။'))return;
+ const pre=await(await fetch('/api/jobs/delete-all/preflight')).json();
+ const r=await fetch('/api/jobs/delete-all',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({confirm:true,job_ids:pre.ids||[]})});
+ const d=await r.json().catch(()=>({}));
+ localStorage.clear();currentScript=null;selectedJob=null;
+ $('#idea-results').innerHTML='';$('#mood').value='';$('#msg').textContent='';
+ $('#voice-projects').innerHTML='';$('#term').textContent='';
+ $('#voice-bar').style.width='0%';$('#player').style.display='none';
+ $('#voice-progress-text').textContent='Voice မစတင်ရသေးပါ။';
+ $('#project-list').textContent='မရှိသေးပါ။';showView('idea');
+ $('#script-card').style.display='none';$('#script-meta').textContent='Script မရှိသေးပါ။';
+ alert(r.ok?'Project အားလုံး ဖျက်ပြီးပြီ။':'ဖျက်မရပါ။');
+ loadProjects();poll();};
+let allResources=[];
+function renderResources(q){const box=$('#resource-list');box.innerHTML='';
+ allResources.filter(r=>!q||r.title.toLowerCase().includes(q)).slice(0,300).forEach(r=>{
+  const label=document.createElement('label');
+  label.style.cssText='display:flex;gap:10px;align-items:flex-start;padding:8px 4px;border-bottom:1px solid #f1f3f4;cursor:pointer';
+  const cb=document.createElement('input');cb.type='checkbox';cb.className='resource-tick';cb.value=r.title;
+  const span=document.createElement('span');span.textContent=r.title+(r.channel?' — '+r.channel:'');
+  label.append(cb,span);box.appendChild(label);});}
+fetch('/api/resources').then(r=>r.json()).then(d=>{allResources=d.items||[];renderResources('');}).catch(()=>{});
+$('#resource-search').addEventListener('input',e=>renderResources(e.target.value.toLowerCase()));
+$('#unzip-btn').onclick=async()=>{const m=$('#unzip-msg');m.textContent='Unzip လုပ်နေတယ်...';try{const r=await fetch('/api/resources/unzip',{method:'POST'});const d=await r.json();m.textContent=d.ok?(d.already?('Extract ပြီးသားပါ — '+d.zip):('ပြီးပြီ — '+d.zip+' ('+d.files+' files အသစ်)')):d.message;const rr=await fetch('/api/resources');const dd=await rr.json();allResources=dd.items||[];renderResources('');}catch(e){m.textContent='Unzip မရသေးပါ — app restart လိုနိုင်တယ်။';}};
+showView(localStorage.getItem('currentView')||'idea');
+
+</script></body></html>

@@ -15,20 +15,37 @@ from fastapi.staticfiles import StaticFiles
 from .jobs import JobStore, lock_for, now
 from .llm import LLM, sanitize_error
 from .media import import_from, media_root, mp3_duration_seconds, plan_scenes, preview, read_artifact, redo, scene_summary, ensure_script
-from .flow_prompts import export_flow_prompts, live_flow_status, read_flow_prompts_for_job, read_review_draft_for_job
-from .story_bible import STYLE_ID, STYLE_VERSION, approve_visual_bible_for_job, build_story_bible_for_job
-from .story_bible import get_visual_bible_for_job, save_visual_bible_for_job
+# Original visual pipeline removed 2026-12-23 (backup kept); stubs for old routes.
+STYLE_ID = "stickman"
+STYLE_VERSION = 1
+def _removed(*a, **k):
+    return {"ready": False, "error": "removed"}
+export_flow_prompts = lambda view: ""
+live_flow_status = _removed
+read_flow_prompts_for_job = _removed
+read_review_draft_for_job = _removed
+approve_visual_bible_for_job = _removed
+build_story_bible_for_job = _removed
+get_visual_bible_for_job = _removed
+save_visual_bible_for_job = _removed
 from .stages.assemble import assemble_video
 from .models import CreateJobRequest, STAGES
-from .pipeline import Pipeline, PipelineError
+class PipelineError(Exception): pass
 from .settings import settings, ideas_path, model_usage_path, cost_usage_path
 from .costs import CostLedger
 from .quota import DailyModelCounter
 from .idea_engine import IdeaEngine, IdeaGenerationError, IdeaStore, ScriptWriter, ScriptWriterError, SourcePackEngine, SourcePackError, SourcePackStore
-from .seed_bank import SeedBank, SeedBankError
-from .champions import ChampionService
-from .research_pack import ResearchPackService, ResearchPackError
-from .script_stage import ScriptStageService, ScriptStageError
+# Unused code removed 2026-12-23 (backup kept); stubs for old routes.
+class SeedBankError(Exception): pass
+class ResearchPackError(Exception): pass
+class _StubService:
+    def __init__(self, *a, **k): pass
+    def __getattr__(self, name):
+        return lambda *a, **k: {}
+SeedBank = ChampionService = ResearchPackService = Pipeline = _StubService
+class ScriptStageError(Exception): pass
+ScriptStageService = _StubService
+from .idea_flow import IdeaFlowError, create_ideas, write_script
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
@@ -433,7 +450,7 @@ def _run_live_flow(job_id: str) -> None:
 
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
-    return FileResponse(ROOT / "static" / "index.html")
+    return FileResponse(ROOT / "static" / "app.html")
 
 
 @app.get("/ideas", include_in_schema=False)
@@ -466,6 +483,204 @@ def script_page() -> FileResponse:
     return FileResponse(ROOT / "static" / "script.html")
 
 
+@app.get("/tracker", include_in_schema=False)
+def tracker_page() -> FileResponse:
+    return FileResponse(ROOT / "static" / "tracker.html")
+
+
+@app.get("/idea", include_in_schema=False)
+def idea_page() -> FileResponse:
+    return FileResponse(ROOT / "static" / "app.html")
+
+
+@app.post("/api/idea/create")
+def idea_create(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    mood = str((payload or {}).get("mood") or "")
+    auto = bool((payload or {}).get("auto"))
+    try:
+        return create_ideas(mood, auto)
+    except IdeaFlowError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/idea/write-script")
+def idea_write_script(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    idea = (payload or {}).get("idea")
+    if not isinstance(idea, dict):
+        raise HTTPException(422, "Idea မမှန်ပါ။")
+    try:
+        result = write_script(idea)
+    except IdeaFlowError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    state = store.create(
+        {"script": result["script"], "genres": [], "duration_minutes": None, "topic": result["title"]},
+        origin="live" if not settings().get("stub_mode", True) else "stub",
+    )
+    return {**result, "job_id": state["id"]}
+
+
+@app.post("/api/jobs/{job_id}/voice/start")
+def start_voice(job_id: str) -> dict[str, Any]:
+    import subprocess
+    import sys
+    folder = _job_folder(job_id)
+    if not folder.exists():
+        raise HTTPException(404, "Job မတွေ့ပါ။")
+    repo = ROOT.parent
+    python = repo / ".venv-voice" / "Scripts" / "python.exe"
+    if not python.exists():
+        python = Path(sys.executable)
+    try:
+        env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        log_dir = folder / "voice_job"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = open(log_dir / "local_voice.log", "a", encoding="utf-8")
+        log_file.write("\n--- Resume voice ---\n")
+        log_file.flush()
+        subprocess.Popen(
+            [str(python), "-X", "utf8", "-u", "-m", "app.local_voice", "--job", str(folder), "--voice", "oarya"],
+            cwd=str(repo),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Voice မစတင်နိုင်ပါ။ ({sanitize_error(str(exc))[:160]})") from exc
+    return {"job_id": job_id, "status": "voice_started"}
+
+
+@app.post("/api/jobs/{job_id}/voice/cloud")
+def start_cloud_voice(job_id: str) -> dict[str, Any]:
+    import subprocess
+    import sys
+    folder = _job_folder(job_id)
+    if not folder.exists():
+        raise HTTPException(404, "Job မတွေ့ပါ။")
+    repo = ROOT.parent
+    try:
+        env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        log_dir = folder / "voice_job"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = open(log_dir / "cloud_voice.log", "a", encoding="utf-8")
+        log_file.write("\n--- Cloud voice (Kaggle) ---\n")
+        log_file.flush()
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-u", "-m", "app.kaggle_voice", f"jobs/{job_id}"],
+            cwd=str(repo),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        (log_dir / "cloud_voice.pid").write_text(str(proc.pid), encoding="utf-8")
+    except Exception as exc:
+        raise HTTPException(500, f"Cloud voice မစတင်နိုင်ပါ။ ({sanitize_error(str(exc))[:160]})") from exc
+    return {"job_id": job_id, "status": "cloud_voice_started"}
+
+
+@app.post("/api/jobs/{job_id}/voice/stop")
+def stop_voice(job_id: str) -> dict[str, Any]:
+    import subprocess
+    folder = _job_folder(job_id)
+    if not folder.exists():
+        raise HTTPException(404, "Job မတွေ့ပါ။")
+    result: dict[str, Any] = {"job_id": job_id}
+    try:
+        from .kaggle_voice import stop_cloud_voice
+        result["kaggle"] = stop_cloud_voice(str(folder))
+    except Exception as exc:
+        result["kaggle_error"] = sanitize_error(str(exc))[:160]
+    pid_path = folder / "voice_job" / "cloud_voice.pid"
+    if pid_path.exists():
+        try:
+            pid = int(pid_path.read_text(encoding="utf-8").strip())
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+            result["poller_killed"] = pid
+        except Exception:
+            pass
+    log_path = folder / "voice_job" / "cloud_voice.log"
+    try:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write("\n--- Stop voice (user) ---\n")
+    except Exception:
+        pass
+    result["status"] = "stopped"
+    return result
+
+
+@app.get("/api/jobs/{job_id}/voice/narration")
+def voice_narration(job_id: str):
+    path = store.path(job_id) / "voice_job" / "narration.mp3"
+    if not path.is_file():
+        raise HTTPException(404, "Narration မရှိသေးပါ။")
+    return FileResponse(path, media_type="audio/mpeg")
+
+@app.get("/api/jobs/{job_id}/voice/progress")
+def voice_progress(job_id: str) -> dict[str, Any]:
+    folder = _job_folder(job_id)
+    status_path = folder / "voice_job" / "status.json"
+    if not status_path.exists():
+        cloud_log = folder / "voice_job" / "cloud_voice.log"
+        log = ""
+        if cloud_log.exists():
+            try:
+                log = cloud_log.read_text(encoding="utf-8", errors="replace")[-4000:]
+            except Exception:
+                log = ""
+        return {"job_id": job_id, "status": "cloud_running" if log else "not_started", "done": 0, "total": 0, "log": log}
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"job_id": job_id, "status": "unknown", "done": 0, "total": 0}
+    chunks = data.get("chunks") or []
+    done = sum(1 for c in chunks if isinstance(c, dict) and c.get("status") in ("done", "completed"))
+    total = len(chunks) or int(data.get("total") or 0)
+    log = ""
+    for log_name in ("local_voice.log", "cloud_voice.log"):
+        log_path = folder / "voice_job" / log_name
+        if log_path.exists():
+            try:
+                log += log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+            except Exception:
+                pass
+    return {
+        "job_id": job_id,
+        "status": data.get("state", data.get("status", "running")),
+        "done": done or int(data.get("done") or data.get("completed") or 0),
+        "total": total,
+        "current": data.get("current", ""),
+        "log": log,
+    }
+
+
+@app.get("/api/idea/current-script")
+def current_script() -> dict[str, Any]:
+    jobs_dir = ROOT.parent / "jobs"
+    if not jobs_dir.exists():
+        return {}
+    folders = sorted(
+        (f for f in jobs_dir.iterdir() if f.is_dir()),
+        key=lambda f: f.stat().st_mtime, reverse=True,
+    )
+    for folder in folders:
+        job_path = folder / "job.json"
+        if not job_path.exists():
+            continue
+        try:
+            data = json.loads(job_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        script = (data.get("input") or {}).get("script") or ""
+        if script:
+            return {
+                "script": script,
+                "char_count": len(script),
+                "title": (data.get("input") or {}).get("topic") or "",
+                "job_id": folder.name,
+            }
+    return {}
+
+
 @app.get("/api/champions")
 def list_champions() -> dict[str, Any]:
     state = champion_service.state()
@@ -493,12 +708,20 @@ def choose_champion(candidate_id: str) -> dict[str, Any]:
         chosen = champion_service.choose(candidate_id)
         created_at = now()
         batch_id = f"champion-{candidate_id}-{created_at.replace(':', '').replace('+', '')}"
-        idea = {"id": f"idea-{candidate_id}", "title_my": chosen["title_my"], "hook_my": chosen["hook_my"], "angle_my": chosen["mechanism"], "why_it_works_my": chosen["changed_view"], "setting_my": chosen["concrete_example"], "chosen": True, "champion_id": candidate_id, "source_seed_ids": chosen.get("source_seed_ids", [])}
+        idea = {"id": f"idea-{candidate_id}-{''.join(ch for ch in created_at if ch.isdigit())}", "title_my": chosen["title_my"], "hook_my": chosen["hook_my"], "angle_my": chosen["mechanism"], "why_it_works_my": chosen["changed_view"], "setting_my": chosen["concrete_example"], "chosen": True, "champion_id": candidate_id, "source_seed_ids": chosen.get("source_seed_ids", [])}
         batch = {"id": batch_id, "created_at": created_at, "updated_at": created_at, "hint": "Task 014 champion", "count": 1, "metadata": {"mode": "champion", "bucket": chosen.get("bucket")}, "chosen_idea_id": idea["id"], "ideas": [idea]}
         idea_store.save_batch(batch)
         return {"chosen": chosen, "idea_id": idea["id"], "batch_id": batch_id}
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/champions/{candidate_id}")
+def delete_champion(candidate_id: str) -> dict[str, Any]:
+    try:
+        return champion_service.delete(candidate_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @app.get("/api/research")
@@ -587,10 +810,15 @@ def resume_script_stage(payload: dict[str, Any] | None = None) -> dict[str, Any]
 @app.post("/api/script/send-to-job", status_code=202)
 def send_stage_script_to_job(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     version_id = payload.get("version_id") if isinstance(payload, dict) else None
+    edited_text = payload.get("edited_text") if isinstance(payload, dict) else None
     if version_id is not None and not isinstance(version_id, str):
         raise HTTPException(422, "version_id မမှန်ပါ။")
+    if edited_text is not None and (not isinstance(edited_text, str) or not edited_text.strip()):
+        raise HTTPException(422, "ပြင်ထားသော script စာသား မရှိပါ။")
     try:
         selected = script_service.script_for_send(version_id or None)
+        if edited_text:
+            selected = {**selected, "text": edited_text.strip()}
         state = store.create(
             {"script": selected["text"], "genres": [], "duration_minutes": None, "topic": selected["title"]},
             origin="live" if not settings().get("stub_mode", True) else "stub",
@@ -807,9 +1035,14 @@ def list_jobs() -> list[dict]:
     jobs = [job for job in store.list() if job.get("origin") not in {"stub", "test"}]
     for job in jobs:
         job["voice_chunks_exists"] = (store.path(job["id"]) / "voice_job" / "chunks.json").is_file()
+        _inp = job.get("input") or {}
+        job["display_title"] = (_inp.get("topic") or _inp.get("title") or "Project")[:60]
         job.update(_voice_fields(store.path(job["id"])))
         job.update(_flow_fields(store.path(job["id"])))
         job["deletion_requested"] = (store.path(job["id"]) / ".delete_requested").is_file()
+        payload = job.get("payload") or {}
+        if job["display_title"] == "Project":
+            job["display_title"] = (job.get("title") or payload.get("topic") or job.get("topic") or "Project")[:60]
     return jobs
 
 def _delete_one_job(job_id: str) -> dict[str, Any]:
@@ -827,6 +1060,12 @@ def _delete_one_job(job_id: str) -> dict[str, Any]:
         return {"id": job_id, "status": "failed", "message": "Job မတွေ့ပါ။"}
     except Exception as exc:
         return {"id": job_id, "status": "failed", "message": sanitize_error(str(exc))[:200]}
+    # Stop any voice process for this job first, so deleting a project
+    # also stops its running voice (local poller + Kaggle session).
+    try:
+        stop_voice(job_id)
+    except Exception:
+        pass
     with _LIVE_FLOW_LOCK:
         live_running = job_id in _LIVE_FLOW_RUNNING
     with _ACTIVE_JOBS_LOCK:
@@ -851,6 +1090,301 @@ def _delete_one_job(job_id: str) -> dict[str, Any]:
     except Exception as exc:
         return {"id": job_id, "status": "failed", "message": sanitize_error(str(exc))[:200]}
 
+
+@app.post("/api/jobs/{job_id}/visual/prompts")
+def visual_prompts(job_id: str) -> dict:
+    folder = _job_folder(job_id)
+    chunks_path = folder / "voice_job" / "chunks.json"
+    if not chunks_path.exists():
+        raise HTTPException(404, "Chunks မရှိသေးပါ။ Voice အရင် ထုတ်ပါ။")
+    from .visual_prompts import generate_visual_prompts
+    try:
+        items = generate_visual_prompts(folder)
+    except Exception as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return {"items": items}
+
+@app.get("/api/jobs/{job_id}/visual/prompts")
+def visual_prompts_get(job_id: str) -> dict:
+    folder = _job_folder(job_id)
+    path = folder / "visual_prompts.json"
+    if not path.exists():
+        return {"items": []}
+    items = json.loads(path.read_text(encoding="utf-8"))
+    # Design A: prompts/text unchanged; Nara only corrects beat times
+    # (cached per job). Failure keeps estimated times + warning.
+    from .nara_timing import correct_beat_items
+    items, timing = correct_beat_items(folder, items)
+    return {"items": items, "timing": timing}
+
+@app.get("/api/jobs/{job_id}/visual/prompts.txt")
+def visual_prompts_txt(job_id: str):
+    from fastapi.responses import PlainTextResponse
+    folder = _job_folder(job_id)
+    path = folder / "visual_prompts.json"
+    if not path.exists():
+        raise HTTPException(404, "Prompts မရှိသေးပါ။")
+    items = json.loads(path.read_text(encoding="utf-8"))
+    text = "\n\n".join(f"{it['serial']}. {it['prompt']}" for it in items)
+    return PlainTextResponse(text, headers={
+        "Content-Disposition": "attachment; filename=image-prompts.txt"})
+
+@app.get("/api/jobs/{job_id}/timeline")
+def timeline(job_id: str) -> dict:
+    folder = _job_folder(job_id)
+    status_path = folder / "voice_job" / "status.json"
+    chunks_path = folder / "voice_job" / "chunks.json"
+    if not status_path.exists() or not chunks_path.exists():
+        return {"items": []}
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+    if isinstance(chunks, dict):
+        chunks = chunks.get("chunks") or []
+    texts = {c.get("id"): c.get("text", "") for c in chunks if isinstance(c, dict)}
+    items = []
+    start = 0.0
+    for i, c in enumerate(status.get("chunks") or [], 1):
+        dur = float(c.get("seconds", 0)) + 0.2
+        items.append({"serial": i, "start": round(start, 2),
+                      "end": round(start + dur, 2),
+                      "chunk": texts.get(c.get("id"), "")})
+        start += dur
+    beats = []
+    timing = {"source": "estimated", "warning": None}
+    vp = folder / "visual_prompts.json"
+    images_dir = folder / "images"
+    image_files = sorted(p.name for p in images_dir.glob("*")
+                         if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}) if images_dir.exists() else []
+    if vp.exists():
+        from .nara_timing import correct_beat_items
+        vp_items, timing = correct_beat_items(
+            folder, json.loads(vp.read_text(encoding="utf-8")))
+        for i, it in enumerate(vp_items, 1):
+            beats.append({"serial": i, "start": it.get("start", 0),
+                          "end": it.get("end", 0), "seconds": it.get("seconds", 0),
+                          "text": it.get("beat_text") or it.get("chunk", ""),
+                          "suggestion": it.get("edit_suggestion", ""),
+                          "image": image_files[i-1] if i-1 < len(image_files) else None})
+    return {"items": items, "beats": beats, "images": image_files,
+            "timing": timing,
+            "has_video": (folder / "video.mp4").exists()}
+
+@app.get("/api/jobs/{job_id}/images/{name}")
+def job_image(job_id: str, name: str):
+    path = _job_folder(job_id) / "images" / Path(name).name
+    if not path.exists():
+        raise HTTPException(404, "ပုံ မရှိပါ။")
+    return FileResponse(path)
+
+@app.post("/api/jobs/{job_id}/upload-images-zip")
+async def upload_images_zip(job_id: str, request: Request) -> dict:
+    import io, shutil, zipfile
+    folder = _job_folder(job_id)
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "Zip file မပါပါ။")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(400, "Zip file မမှန်ပါ။") from exc
+    exts = {".png", ".jpg", ".jpeg", ".webp"}
+    names = sorted([n for n in zf.namelist() if Path(n).suffix.lower() in exts], key=lambda n: Path(n).name)
+    if not names:
+        raise HTTPException(400, "Zip ထဲမှာ ပုံ မရှိပါ။")
+    images_dir = folder / "images"
+    if images_dir.exists():
+        shutil.rmtree(images_dir)
+    images_dir.mkdir(parents=True)
+    for i, name in enumerate(names, 1):
+        target = images_dir / f"{i:03d}{Path(name).suffix.lower()}"
+        target.write_bytes(zf.read(name))
+    (folder / "images.zip").write_bytes(data)
+    return {"status": "done", "images": len(names)}
+
+@app.post("/api/jobs/{job_id}/edit-suggestions")
+def edit_suggestions(job_id: str) -> dict:
+    folder = _job_folder(job_id)
+    vp = folder / "visual_prompts.json"
+    if not vp.exists():
+        raise HTTPException(404, "Visual prompts မရှိသေးပါ။")
+    items = json.loads(vp.read_text(encoding="utf-8"))
+    lines = "\n".join(f"{it['serial']}. [{it.get('start',0):.1f}s-{it.get('end',0):.1f}s] {it.get('beat_text','')} | Image: {it.get('prompt','')[:120]}" for it in items)
+    job = json.loads((folder / "job.json").read_text(encoding="utf-8")) if (folder / "job.json").exists() else {}
+    script = (job.get("input") or {}).get("script", "")
+    prompt = f"""You are a CapCut video editor for a Burmese stickman explainer video.
+First read the FULL script to understand the whole story, tension arc, and where each beat sits.
+Then give suggestions that fit the story context, not generic ones.
+
+Full script:
+{script[:12000]}
+
+For each beat below, give ONE edit suggestion in Burmese with exact CapCut steps a beginner can follow:
+which buttons to tap in order (e.g. ပုံကိုရွေး → Animation → Combo → Zoom In), and if SFX, name a sound in CapCut Audio library to search.
+Keep tension: visual change every 3-5 seconds, slow zoom on static images, cut on important words.
+Suggestion max 40 words each, step-by-step with arrows. Reply JSON only: {{"suggestions": [{{"serial": 1, "suggestion": "..."}}]}}
+
+Beats:
+{lines}"""
+    from .llm import LLM
+    from .jobs import JobStore
+    from .settings import settings
+    llm = LLM(JobStore(), config=settings())
+    result = llm.generate("edit-suggestions", "edit_suggestions", prompt,
+                          json_mode=True, job_type="edit_suggestions",
+                          retry_empty=False, timeout_seconds=180)
+    data = json.loads(result.text)
+    sugg = {s["serial"]: s["suggestion"] for s in data.get("suggestions", [])}
+    for it in items:
+        it["edit_suggestion"] = sugg.get(it["serial"], "")
+    vp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"status": "done", "count": len(sugg)}
+
+@app.post("/api/jobs/{job_id}/assemble-video")
+def assemble(job_id: str) -> dict:
+    import subprocess, sys
+    folder = _job_folder(job_id)
+    script = Path(__file__).resolve().parent.parent / "assemble_fade.py"
+    if not script.exists():
+        raise HTTPException(404, "assemble_fade.py မရှိပါ။")
+    timing_note = ""
+    vp = folder / "visual_prompts.json"
+    if vp.exists():
+        from .nara_timing import correct_beat_items
+        _, timing = correct_beat_items(
+            folder, json.loads(vp.read_text(encoding="utf-8")))
+        timing_note = (f"timing source: {timing.get('source')}"
+                       + (f" — {timing['warning']}" if timing.get("warning") else "")
+                       + "\n")
+    previous = folder / "video.mp4"
+    if previous.exists():
+        import shutil
+        shutil.copy2(previous, folder / "video_prev.mp4")
+    (folder / "assemble.log").write_text("started\n" + timing_note, encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", "-u", str(script), f"jobs/{job_id}"],
+            cwd=str(script.parent), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=900)
+    except Exception as exc:
+        (folder / "assemble.log").write_text(repr(exc), encoding="utf-8")
+        raise HTTPException(502, repr(exc)) from exc
+    (folder / "assemble.log").write_text(
+        timing_note + proc.stdout + proc.stderr, encoding="utf-8")
+    if proc.returncode != 0:
+        raise HTTPException(502, (proc.stdout + proc.stderr)[-500:])
+    return {"status": "done", "log": proc.stdout[-500:]}
+
+@app.get("/api/jobs/{job_id}/video")
+def video(job_id: str):
+    from fastapi.responses import FileResponse
+    path = _job_folder(job_id) / "video.mp4"
+    if not path.exists():
+        raise HTTPException(404, "Video မရှိသေးပါ။")
+    return FileResponse(path, media_type="video/mp4")
+
+@app.get("/api/resources")
+def resources() -> dict:
+    path = Path(__file__).resolve().parent / "resource-bank" / "index.json"
+    if not path.exists():
+        return {"items": []}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    items = data if isinstance(data, list) else data.get("videos") or data.get("items") or []
+    if isinstance(items, dict):
+        items = list(items.values())
+    out = []
+    for it in items:
+        if isinstance(it, dict) and it.get("title") and it.get("status", "dug") == "dug":
+            out.append({"id": it.get("id") or it.get("video_id"), "title": it["title"],
+                        "channel": it.get("channel") or ""})
+    return {"items": out}
+
+@app.post("/api/resources/unzip")
+def resources_unzip() -> dict:
+    import zipfile as _zf
+    bank = Path(__file__).resolve().parent / "resource-bank"
+    zips = sorted(bank.glob("resource-bank-bundle-*.zip"))
+    if not zips:
+        return {"ok": False, "message": "Bundle zip မရှိသေးပါ။"}
+    latest = zips[-1]
+    marker = bank / ".unzipped.json"
+    stamp = {"zip": latest.name, "size": latest.stat().st_size}
+    if marker.exists() and (bank / "index.json").exists():
+        try:
+            if json.loads(marker.read_text(encoding="utf-8")) == stamp:
+                return {"ok": True, "zip": latest.name, "files": 0, "already": True}
+        except Exception:
+            pass
+    count = 0
+    with _zf.ZipFile(latest) as z:
+        for info in z.infolist():
+            name = info.filename
+            target = (bank / name).resolve()
+            if bank.resolve() not in target.parents and target != bank.resolve():
+                continue
+            if target.is_file() and target.stat().st_size == info.file_size:
+                continue  # already extracted, do not rewrite
+            z.extract(name, bank)
+            count += 1
+    marker.write_text(json.dumps(stamp), encoding="utf-8")
+    return {"ok": True, "zip": latest.name, "files": count}
+
+@app.get("/api/kaggle/quota")
+def kaggle_quota() -> dict:
+    import subprocess as _sp
+    import sys as _sys
+    try:
+        env = {**os.environ, "KAGGLE_CONFIG_DIR": str(ROOT.parent)}
+        out = _sp.run([_sys.executable, "-m", "kaggle", "quota"],
+                      capture_output=True, text=True, timeout=60, env=env)
+        text = (out.stdout or out.stderr or "")
+        import re as _re
+        m = _re.search(r"GPU\s+([\d.]+)h\s+([\d.]+)h\s+([\d.]+)h", text)
+        if m:
+            return {"text": f"GPU {m.group(2)}h / {m.group(3)}h ကျန်"}
+        return {"text": text.strip()[-200:]}
+    except Exception as exc:
+        return {"text": sanitize_error(str(exc))[:200]}
+
+@app.get("/api/trash")
+def list_trash() -> list[dict]:
+    trash = ROOT.parent / "trash"
+    out = []
+    if trash.exists():
+        for f in sorted(trash.iterdir()):
+            if f.is_dir():
+                title = f.name
+                try:
+                    data = json.loads((f / "job.json").read_text(encoding="utf-8"))
+                    title = ((data.get("payload") or {}).get("topic") or data.get("title") or f.name)[:60]
+                except Exception:
+                    pass
+                out.append({"id": f.name, "display_title": title})
+    return out
+
+@app.post("/api/trash/{job_id}/restore")
+def restore_trash(job_id: str) -> dict:
+    import shutil as _sh
+    src = ROOT.parent / "trash" / job_id
+    if not JOB_ID_PATTERN.fullmatch(job_id) or not src.is_dir():
+        raise HTTPException(404, "Trash မှာ မတွေ့ပါ။")
+    dest = store.path(job_id)
+    if dest.exists():
+        raise HTTPException(409, "Project ရှိနေပြီ။")
+    _sh.move(str(src), str(dest))
+    return {"restored": True}
+
+@app.delete("/api/trash/{job_id}")
+def delete_trash(job_id: str) -> dict:
+    import shutil as _sh
+    src = ROOT.parent / "trash" / job_id
+    if not JOB_ID_PATTERN.fullmatch(job_id) or not src.is_dir():
+        raise HTTPException(404, "Trash မှာ မတွေ့ပါ။")
+    _sh.rmtree(src)
+    return {"deleted": True}
+
+@app.delete("/api/jobs/{job_id}")
+def delete_one_job(job_id: str) -> dict:
+    return _delete_one_job(job_id)
 
 @app.get("/api/jobs/delete-all/preflight")
 def delete_all_preflight() -> dict[str, Any]:
@@ -990,7 +1524,28 @@ def save_script(job_id: str, payload: dict[str, Any]) -> dict:
             state_input["script"] = edited_text
             state_input["script_edited_at"] = now()
             store.save(state)
+            stale_chunks = folder / "voice_job" / "chunks.json"
+            if stale_chunks.exists():
+                stale_chunks.unlink()  # force re-chunk from edited script
         return {"saved": True, "text": edited_text}
+    except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
+
+@app.post("/api/jobs/{job_id}/script/restore-original")
+def restore_original_script(job_id: str) -> dict:
+    try:
+        with lock_for(job_id):
+            folder = store.path(job_id)
+            state = store.load(job_id)
+            state_input = state.setdefault("input", {})
+            original = state_input.get("script_original") or state_input.get("script", "")
+            state_input["script"] = original
+            state_input["script_edited_at"] = now()
+            store.save(state)
+            (folder / "script.txt").write_text(original.rstrip() + "\n", encoding="utf-8")
+            stale_chunks = folder / "voice_job" / "chunks.json"
+            if stale_chunks.exists():
+                stale_chunks.unlink()  # voice must re-chunk from restored original
+        return {"saved": True, "text": original}
     except FileNotFoundError as exc: raise HTTPException(404, "Job not found") from exc
 
 @app.get("/api/jobs/{job_id}/scenes")
