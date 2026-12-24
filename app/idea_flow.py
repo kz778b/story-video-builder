@@ -54,7 +54,7 @@ def _load_index() -> dict[str, Any]:
     return videos
 
 
-def _transcript_text(video: dict[str, Any], limit_chars: int = 15000) -> str:
+def _transcript_text(video: dict[str, Any], limit_chars: int = 30000) -> str:
     rel = str(video.get("transcript") or "")
     name = Path(rel).name or f"{video.get('video_id', '')}.txt"
     path = TRANSCRIPTS_DIR / name
@@ -114,7 +114,7 @@ def create_ideas(mood: str, auto: bool) -> dict[str, Any]:
 
 {QUALITY_BAR}
 
-Below is the resource bank catalog (video_id, title, channel). Pick the 5 transcripts
+Below is the resource bank catalog (video_id, title, channel). Pick the 2 best transcripts
 whose facts together could build the strongest original idea(s). Prefer combinations
 that cross topics — the final script must be an original documentary, not a retelling
 of one video.
@@ -132,7 +132,7 @@ Catalog:
     except Exception as exc:
         raise IdeaFlowError(f"Idea ရွေးချယ်မှု မအောင်မြင်ပါ။ ({sanitize_error(str(exc))[:160]})") from exc
 
-    chosen_ids = [v for v in pick_data.get("video_ids", []) if v in videos][:5]
+    chosen_ids = [v for v in pick_data.get("video_ids", []) if v in videos][:2]
     if not chosen_ids:
         raise IdeaFlowError("ကိုက်ညီတဲ့ resource မတွေ့ပါ။ Mood ကို ပြောင်းရေးကြည့်ပါ။")
 
@@ -166,8 +166,15 @@ unused, take only the best material, and combine across sources where it makes t
 story stronger and more original. Never follow one source's structure.
 
 Build 1 or 2 ideas (2 only if both are genuinely strong; never pad with a weak one).
-Each idea needs: a Burmese title, and an outline in Burmese showing the layers —
-opening paradox, each layer's surprise, the root cause, and the changed view at the end.
+Each idea needs: a Burmese title, and an outline in Burmese that lists 4-5 layers in order.
+Every layer must state:
+1. exactly ONE genuine surprise the viewer did not expect, and
+2. which source fact (from the transcripts below) that layer uses.
+Format the outline with clear layer labels, for example:
+အလွှာ 1 — အံ့အားသင့်ဖွယ်: ... | သုံးတဲ့ source fact: ...
+အလွှာ 2 — အံ့အားသင့်ဖွယ်: ... | သုံးတဲ့ source fact: ...
+... (4-5 layers total; opening paradox, escalating cause-effect layers, root cause, changed view at the end)
+Do not add filler layers or repeat the same surprise.
 
 Return ONLY JSON:
 {{"ideas": [{{"title": "...", "outline": "...", "feeling": "...", "mechanism": "...", "changed_view": "..."}}]}}
@@ -201,7 +208,7 @@ def write_script(idea: dict[str, Any]) -> dict[str, Any]:
     """
     videos = _load_index()
     sources = []
-    for ref in idea.get("sources", [])[:5]:
+    for ref in idea.get("sources", [])[:2]:
         vid = ref.get("video_id") if isinstance(ref, dict) else None
         if vid and vid in videos:
             text = _transcript_text(videos[vid])
@@ -235,6 +242,8 @@ translation or retelling of any single source, never following a source's struct
 
 Rules:
 - Target about 11,000 Burmese characters (band 9,500-12,500).
+- Follow the outline's 4-5 layers in exact order. Each layer must deliver exactly one
+  genuine surprise and use the source fact named for that layer. Do not skip, merge, reorder, or repeat layers.
 - Opening: paradox and promise within the first 3 sentences, playful. A familiar
   opening scene only if it is the same object/feeling as the story.
 - Every layer carries one genuine surprise the viewer did not expect.

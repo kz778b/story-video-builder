@@ -69,6 +69,95 @@ def test_write_script_passes_single_attempt_budget_thinking_and_no_fallback(tmp_
     assert "do NOT pad or expand" in prompt
     assert "imitate the speaking voice" in prompt
     assert "never copy their topics" in prompt
+    assert "4-5 layers in exact order" in prompt
+    assert "exactly one" in prompt and "genuine surprise" in prompt
+    assert "source fact named for that layer" in prompt
+    assert "Do not skip, merge, reorder, or repeat layers" in prompt
+
+
+def test_create_ideas_prompt_requires_layers_with_surprise_and_source_fact(tmp_path, monkeypatch):
+    bank = tmp_path / "bank"
+    transcripts = bank / "transcripts"
+    transcripts.mkdir(parents=True)
+    index_path = bank / "index.json"
+    index_path.write_text(json.dumps({
+        "videos": {
+            "v1": {"title": "Source One", "channel": "Ch", "transcript": "transcripts/v1.txt"},
+            "v2": {"title": "Source Two", "channel": "Ch", "transcript": "transcripts/v2.txt"},
+            "v3": {"title": "Source Three", "channel": "Ch", "transcript": "transcripts/v3.txt"},
+        }
+    }), encoding="utf-8")
+    (transcripts / "v1.txt").write_text("FACT ONE " * 100, encoding="utf-8")
+    (transcripts / "v2.txt").write_text("FACT TWO " * 100, encoding="utf-8")
+    (transcripts / "v3.txt").write_text("FACT THREE " * 100, encoding="utf-8")
+    monkeypatch.setattr(idea_flow, "INDEX_PATH", index_path)
+    monkeypatch.setattr(idea_flow, "TRANSCRIPTS_DIR", transcripts)
+
+    prompts = []
+
+    class FakeLLM:
+        def generate(self, job_id, stage, prompt, **kwargs):
+            prompts.append((stage, prompt, kwargs))
+            if stage == "idea-pick":
+                return SimpleNamespace(text=json.dumps({"video_ids": ["v1", "v2", "v3"], "reason": "ok"}))
+            return SimpleNamespace(text=json.dumps({
+                "ideas": [{"title": "Idea", "outline": "4 layers", "feeling": "f",
+                           "mechanism": "m", "changed_view": "c"}],
+                "sources_used": [],
+            }, ensure_ascii=False))
+
+    monkeypatch.setattr(idea_flow, "_llm", lambda: FakeLLM())
+    result = idea_flow.create_ideas("", True)
+    assert result["ideas"][0]["title"] == "Idea"
+    assert len(result["sources_used"]) == 2
+    assert [item["video_id"] for item in result["sources_used"]] == ["v1", "v2"]
+    pick_prompt = next(prompt for stage, prompt, _ in prompts if stage == "idea-pick")
+    assert "Pick the 2 best transcripts" in pick_prompt
+    idea_prompt = next(prompt for stage, prompt, _ in prompts if stage == "idea-create")
+    assert "FACT ONE" in idea_prompt and "FACT TWO" in idea_prompt
+    assert "FACT THREE" not in idea_prompt
+    assert "4-5 layers in order" in idea_prompt
+    assert "exactly ONE genuine surprise" in idea_prompt
+    assert "which source fact" in idea_prompt
+    assert "သုံးတဲ့ source fact:" in idea_prompt
+    assert "Do not add filler layers or repeat the same surprise" in idea_prompt
+
+
+def test_transcript_cap_raised_to_30000_and_write_script_uses_only_two_sources(tmp_path, monkeypatch):
+    bank = tmp_path / "bank"
+    transcripts = bank / "transcripts"
+    transcripts.mkdir(parents=True)
+    index_path = bank / "index.json"
+    index_path.write_text(json.dumps({
+        "videos": {
+            "v1": {"title": "One", "transcript": "transcripts/v1.txt"},
+            "v2": {"title": "Two", "transcript": "transcripts/v2.txt"},
+            "v3": {"title": "Three", "transcript": "transcripts/v3.txt"},
+        }
+    }), encoding="utf-8")
+    (transcripts / "v1.txt").write_text("A" * 35000, encoding="utf-8")
+    (transcripts / "v2.txt").write_text("B" * 100, encoding="utf-8")
+    (transcripts / "v3.txt").write_text("C" * 100, encoding="utf-8")
+    monkeypatch.setattr(idea_flow, "INDEX_PATH", index_path)
+    monkeypatch.setattr(idea_flow, "TRANSCRIPTS_DIR", transcripts)
+    assert len(idea_flow._transcript_text({"transcript": "transcripts/v1.txt"})) == 30000
+
+    captured = {}
+
+    class FakeLLM:
+        def generate(self, *args, **kwargs):
+            captured["prompt"] = args[2]
+            return SimpleNamespace(text=" Burmese script " * 300)
+
+    monkeypatch.setattr(idea_flow, "_llm", lambda: FakeLLM())
+    idea_flow.write_script({
+        "title": "Test", "outline": "Outline",
+        "sources": [{"video_id": "v1"}, {"video_id": "v2"}, {"video_id": "v3"}],
+    })
+    assert "=== SOURCE 1: One ===" in captured["prompt"]
+    assert "=== SOURCE 2: Two ===" in captured["prompt"]
+    assert "=== SOURCE 3: Three ===" not in captured["prompt"]
+    assert "A" * 30000 in captured["prompt"]
 
 
 @pytest.mark.parametrize("failure", ["429 quota exceeded", "request timed out"])
