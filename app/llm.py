@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 import re
+import threading
 import time
 
 from .jobs import JobStore
@@ -27,7 +28,37 @@ def explain_provider_error(message: str) -> str:
         return "OpenRouter အကောင့် သို့မဟုတ် API key အတည်ပြုမှု မအောင်မြင်ပါ။ Model route ကို အစားထိုးမထားဘဲ ပြင်ဆင်ပါ။"
     if "OPENROUTER_API_KEY" in safe:
         return "OPENROUTER_API_KEY မတွေ့ပါ။ .env ထဲတွင် ထည့်ပါ။"
+    lower = safe.lower()
+    if "timeout" in lower or "timed out" in lower or "deadline" in lower:
+        return (
+            "Gemini API က သတ်မှတ်ချိန်အတွင်း အဖြေမပြန်ပါ (timeout)။ "
+            "ကွန်ရက်/VPN ကို စစ်ပြီး ထပ်စမ်းပါ။"
+        )
+    if any(marker in lower for marker in ("429", "quota", "resource_exhausted", "rate limit", "too many requests")):
+        return "Gemini API အသုံးပြုမှု ကန့်သတ်ချက် ပြည့်နေပါသည် (quota/rate limit)။ ခဏစောင့်ပြီး ထပ်စမ်းပါ။"
     return safe
+
+
+def _run_with_deadline(fn: Any, timeout_seconds: float | None) -> Any:
+    """Run a blocking provider call and return control at the wall-clock deadline."""
+    if not timeout_seconds or timeout_seconds <= 0:
+        return fn()
+    result: dict[str, Any] = {}
+
+    def runner() -> None:
+        try:
+            result["value"] = fn()
+        except BaseException as exc:  # re-raised in the caller thread
+            result["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True, name="llm-provider-deadline")
+    thread.start()
+    thread.join(timeout_seconds)
+    if thread.is_alive():
+        raise TimeoutError(f"provider call exceeded {timeout_seconds:g}s wall-clock deadline")
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
 
 
 def _diagnostic_suffix(payload: dict[str, Any]) -> str:
@@ -166,15 +197,20 @@ class GeminiProvider:
                 kwargs["thinkingConfig"] = types.ThinkingConfig(thinkingBudget=thinking_budget)
             except AttributeError:
                 pass
-        client = self._client(timeout_seconds)
-        try:
-            response = client.models.generate_content(
-                model=model or self.model, contents=contents, config=types.GenerateContentConfig(**kwargs)
-            )
-        finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+        seconds = self.timeout_seconds if timeout_seconds is None else float(timeout_seconds)
+        client = self._client(seconds)
+
+        def request():
+            try:
+                return client.models.generate_content(
+                    model=model or self.model, contents=contents, config=types.GenerateContentConfig(**kwargs)
+                )
+            finally:
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+
+        response = _run_with_deadline(request, seconds)
         input_tokens, output_tokens, thoughts_tokens = self._usage(response)
         candidates = getattr(response, "candidates", None) or []
         finish = getattr(candidates[0], "finish_reason", None) if candidates else None
@@ -319,7 +355,14 @@ class LLM:
             "error_message": result.error_message, "requested_model": result.requested_model,
             "fallback_used": result.fallback_used, "cost_usd": round(cost, 10), "cost_source": source,
             "estimated_cost": round(cost, 10)}
-        self.store.log_usage(job_id, record)
+        try:
+            self.store.log_usage(job_id, record)
+        except FileNotFoundError:
+            # Synthetic stages such as idea-flow have no job folder; the shared
+            # cost ledger below is still the source of truth.
+            pass
+        except Exception as exc:
+            print(f"WARNING: usage logging failed for stage={stage}: {sanitize_error(str(exc))}", flush=True)
         try:
             self.ledger.append({**record, "job_id": job_id})
         except Exception as exc:
@@ -346,14 +389,16 @@ class LLM:
                  thinking_budget: int | None = None, retry_empty: bool = False,
                  timeout_seconds: float | None = None, job_type: str | None = None,
                  model: str | None = None, video_url: str | None = None,
-                 reasoning_max_tokens: int | None = None) -> LLMResult:
+                 reasoning_max_tokens: int | None = None, max_attempts: int | None = None,
+                 allow_fallback: bool = True) -> LLMResult:
         retry = self.config.get("retry", {})
         primary_model = self.resolve_model(job_type, model)
         if isinstance(self.provider, StubProvider):
             primary_model = "stub"
-        fallback_model = self._fallback_model(primary_model)
+        fallback_model = self._fallback_model(primary_model) if allow_fallback else None
         budget = max_output_tokens
-        primary_attempts = min(2 if retry_empty else int(retry.get("max_attempts", 3)), 2 if retry_empty else 99)
+        primary_attempts = (max(1, int(max_attempts)) if max_attempts
+                            else min(2 if retry_empty else int(retry.get("max_attempts", 3)), 2 if retry_empty else 99))
         started = time.monotonic()
         last_error: Exception | None = None
         last_payload: dict[str, Any] = {}
@@ -419,7 +464,11 @@ class LLM:
                             budget = (budget or 8192) * 2
                             time.sleep(float(retry.get("backoff_seconds", 0.5)))
                             continue
-                        error = RuntimeError("IncompleteResponse: MAX_TOKENS after doubled output budget")
+                        error = RuntimeError(
+                            "IncompleteResponse: MAX_TOKENS (output limit reached)"
+                            if max_attempts <= 1 else
+                            "IncompleteResponse: MAX_TOKENS after doubled output budget"
+                        )
                         error.partial_text = text
                         error.payload = payload
                         raise error
@@ -498,14 +547,12 @@ class LLM:
                         if model_index == 0 and fallback_model:
                             fallback_used = True
                             break
-                        raise
+                        raise RuntimeError(explain_provider_error(str(exc))) from exc
                     if self._is_invalid_argument_error(exc):
                         abort_routing = True
                         break
                     if attempt < max_attempts:
                         budget = (budget or 8192) * 2
-                        if timeout_seconds:
-                            timeout_seconds = timeout_seconds * 2
                         time.sleep(float(retry.get("backoff_seconds", 0.5)) * attempt)
                     else:
                         abort_routing = True

@@ -45,6 +45,11 @@ textarea{width:100%;min-height:110px;font-size:16px;line-height:1.7;padding:16px
 <button class="btn" id="auto-btn">Auto</button>
 <button class="btn red" id="delete-ideas" style="margin-left:auto">Delete all ideas</button></div>
 <p id="msg"></p><div id="idea-results"></div></div>
+<div class="card"><h3 style="margin-top:0">📝 ကိုယ်ပိုင် script နဲ့ စမယ်</h3>
+<p class="hint" style="margin-bottom:12px">ကိုယ်တိုင်ရေးထားတဲ့ script ကို ဒီမှာ ထည့်ပါ။ AI မသုံးပါ၊ ပိုက်ဆံ မကုန်ပါ။</p>
+<input id="own-title" placeholder="ခေါင်းစဉ် (မရေးလည်းရသည်)" style="width:100%;padding:12px 16px;border:1px solid #dadce0;border-radius:24px;font-size:15px;margin-bottom:12px">
+<textarea id="own-script" placeholder="Script အပြည့်အစုံကို ဒီမှာ ရေးပါ / paste လုပ်ပါ..."></textarea>
+<div class="row"><button class="btn primary" id="own-script-btn">Script နဲ့ စမယ်</button><span id="own-msg"></span></div></div>
 <div class="card"><div style="display:flex;align-items:center;gap:12px"><h3 style="margin-top:0">Resources</h3><button class="btn" id="unzip-btn" style="margin-left:auto">📦 Bundle unzip လုပ်မယ်</button></div><p id="unzip-msg" class="hint"></p>
 <p class="hint" style="margin-bottom:12px">Tick လုပ်ထားတာတွေထဲက Create လုပ်မယ်။</p>
 <input id="resource-search" placeholder="ရှာပါ..." style="width:100%;padding:12px 16px;border:1px solid #dadce0;border-radius:24px;font-size:15px;margin-bottom:12px">
@@ -63,6 +68,7 @@ textarea{width:100%;min-height:110px;font-size:16px;line-height:1.7;padding:16px
 <p id="voice-progress-text">Voice မစတင်ရသေးပါ။</p>
 <div class="row"><button class="btn green" id="cloud-btn">Cloud voice (Kaggle)</button>
 <button class="btn red" id="stop-btn" disabled>Stop voice</button><span id="cloud-msg"></span></div>
+<div class="row"><button class="btn" id="voice-edit-script">📝 Script ပြင်မယ်</button><span class="hint">Script ပြင်ပြီး Confirm edit လုပ်ရင် အသံအဟောင်းက စာသားအသစ်နဲ့ မကိုက်တော့ပါ — Cloud voice ပြန်နှိပ်မှ အသံအသစ် ထွက်မယ်။</span></div>
 <audio id="player" controls style="width:100%;margin-top:16px;display:none"></audio>
 <div class="term" id="term"></div></div></section>
 
@@ -124,10 +130,12 @@ async function runIdea(auto){let mood=$('#mood').value.trim();
    c.innerHTML='<h3></h3><pre></pre>';c.querySelector('h3').textContent=idea.title||'';
    c.querySelector('pre').textContent=idea.outline||idea.summary||'';
    const b=document.createElement('button');b.className='btn primary';b.textContent='Writer script';
-   b.onclick=async()=>{b.disabled=true;b.textContent='ရေးနေသည်…';
-    const r2=await fetch('/api/idea/write-script',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idea})});
-    const d2=await r2.json();if(!r2.ok){alert(d2.detail||'မအောင်မြင်ပါ။');b.disabled=false;return;}
-    currentScript=d2;selectedJob=d2.job_id;localStorage.setItem('currentScript',JSON.stringify(d2));showScript();showView('script');};
+   b.onclick=async()=>{b.disabled=true;const t0=Date.now();const tick=()=>{b.textContent='ရေးနေသည်… '+Math.floor((Date.now()-t0)/60000)+':'+String(Math.floor((Date.now()-t0)/1000)%60).padStart(2,'0');};tick();const timer=setInterval(tick,1000);
+    try{const r2=await fetch('/api/idea/write-script',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idea})});
+     const d2=await r2.json().catch(()=>({}));if(!r2.ok){alert(d2.detail||'မအောင်မြင်ပါ။');b.disabled=false;b.textContent='Writer script';return;}
+     currentScript=d2;selectedJob=d2.job_id;localStorage.setItem('currentScript',JSON.stringify(d2));showScript();showView('script');
+    }catch(e){alert('Writer မအောင်မြင်ပါ။ '+(e.message||'ကွန်ရက် ပြန်စမ်းပါ။'));b.disabled=false;b.textContent='Writer script';}
+    finally{clearInterval(timer);b.disabled=false;b.textContent='Writer script';}};
    const del=document.createElement('button');del.className='btn red';del.textContent='Delete idea';
    del.onclick=()=>c.remove();const row=document.createElement('div');row.className='row';
    row.append(b,del);c.appendChild(row);box.appendChild(c);});
@@ -136,6 +144,15 @@ async function runIdea(auto){let mood=$('#mood').value.trim();
 $('#create-btn').onclick=()=>runIdea(false);
 $('#auto-btn').onclick=()=>runIdea(true);
 $('#delete-ideas').onclick=()=>{$('#idea-results').innerHTML='';};
+$('#own-script-btn').onclick=async()=>{const script=$('#own-script').value.trim();
+ if(!script){$('#own-msg').textContent='Script ရေးပါ။';return;}
+ $('#own-script-btn').disabled=true;$('#own-msg').textContent='ဖန်တီးနေသည်…';
+ try{const r=await fetch('/api/idea/own-script',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:$('#own-title').value.trim(),script})});
+  const d=await r.json();if(!r.ok)throw new Error(d.detail||'မအောင်မြင်ပါ။');
+  currentScript=d;selectedJob=d.job_id;localStorage.setItem('currentScript',JSON.stringify(d));
+  $('#own-msg').textContent='';showScript();showView('script');
+ }catch(e){$('#own-msg').textContent=e.message;}
+ $('#own-script-btn').disabled=false;};
 let editing=false,original='';
 $('#edit-btn').onclick=async()=>{const pre=$('#script-text');
  if(!editing){original=pre.textContent;pre.contentEditable=true;pre.focus();
@@ -144,7 +161,7 @@ $('#edit-btn').onclick=async()=>{const pre=$('#script-text');
  const r=await fetch('/api/jobs/'+currentScript.job_id+'/script',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:pre.textContent})});
  if(!r.ok){$('#edit-msg').textContent='Edit မသိမ်းနိုင်ပါ — ပြန်စမ်းပါ။';return;}
  currentScript.script=pre.textContent;localStorage.setItem('currentScript',JSON.stringify(currentScript));
- showScript();$('#edit-msg').textContent='Edit confirmed.';};
+ showScript();$('#edit-msg').textContent='Edit confirmed. အသံအဟောင်းရှိရင် စာသားအသစ်နဲ့ မကိုက်တော့ပါ — Voice မှာ Cloud voice ပြန်ထုတ်ရမယ်။';};
 
 $('#delete-edits').onclick=async()=>{if(!currentScript)return;const r=await fetch('/api/jobs/'+currentScript.job_id+'/script/restore-original',{method:'POST'});const d=await r.json().catch(()=>({}));if(r.ok&&d.text!==undefined){currentScript.script=d.text;localStorage.setItem('currentScript',JSON.stringify(currentScript));showScript();$('#edit-msg').textContent='မူရင်း script ပြန်ရောက်ပြီ။';}else{$('#edit-msg').textContent='မူရင်း ပြန်မယူနိုင်ပါ။';}};
 $('#voice-btn').onclick=async()=>{selectedJob=currentScript?currentScript.job_id:selectedJob;
@@ -153,6 +170,15 @@ $('#voice-btn').onclick=async()=>{selectedJob=currentScript?currentScript.job_id
  $('#script-meta').textContent='Script မရှိသေးပါ။';showView('voice');
  await fetch('/api/jobs/'+selectedJob+'/voice/cloud',{method:'POST'}).catch(()=>{});
  $('#cloud-msg').textContent='Cloud voice စတင်ပြီ။';poll();};
+async function openScript(jobId,title){try{const d=await(await fetch('/api/jobs/'+jobId+'/script')).json();
+ if(!d.text){alert('ဒီ project ရဲ့ script မတွေ့ပါ။');return;}
+ currentScript={script:d.text,title:title||'',job_id:jobId};selectedJob=jobId;
+ localStorage.setItem('currentScript',JSON.stringify(currentScript));
+ editing=false;$('#edit-btn').textContent='Edit';$('#edit-msg').textContent='';
+ showScript();showView('script');}catch(e){alert('Script ဖွင့်မရပါ — ပြန်စမ်းပါ။');}}
+$('#voice-edit-script').onclick=()=>{if(!selectedJob){$('#cloud-msg').textContent='Project အရင် ရွေးပါ။';return;}
+ const sel=document.querySelector('#voice-projects .proj.sel');
+ openScript(selectedJob,sel?sel.textContent:'');};
 async function loadProjects(){try{const jobs=await(await fetch('/api/jobs')).json();
  const box=$('#voice-projects');box.innerHTML='';
  const vbox=$('#visual-projects');if(vbox)vbox.innerHTML='';
@@ -237,7 +263,8 @@ async function loadTimeline(){const box=$('#timeline');box.innerHTML='';box.text
    if(it.suggestion){const s=document.createElement('p');s.textContent='✂️ '+it.suggestion;s.style.color='#555';div.appendChild(s);}
    box.appendChild(div);});
   const vp=$('#video-player');
-  if(d.has_video){vp.src='/api/jobs/'+selectedJob+'/video?t='+Date.now();vp.style.display='block';}
+  if(d.has_video){vp.src='/api/jobs/'+selectedJob+'/video?t='+Date.now();vp.style.display='block';
+   if(!$('#assemble-msg').textContent.includes('လုပ်နေသည်'))$('#assemble-msg').textContent='✅ Video ပြီးပြီ — အောက်မှာ ကြည့်နိုင်ပြီ။';}
   else vp.style.display='none';}catch(e){}}
 $('#zip-input').onchange=async e=>{const f=e.target.files[0];if(!f)return;if(!selectedJob){$('#zip-msg').textContent='Project အရင် ရွေးပါ။';return;}
  $('#zip-msg').textContent='Upload + unzip လုပ်နေသည်…';
@@ -256,7 +283,7 @@ $('#assemble-btn').onclick=async()=>{if(!selectedJob){$('#assemble-msg').textCon
  $('#assemble-msg').textContent=r.ok?'စတင်ပြီ၊ ပြီးရင် video ပေါ်လာမယ်။':(d.detail||'မအောင်မြင်ပါ။');
  $('#assemble-btn').disabled=false;
  const iv=setInterval(async()=>{await loadTimeline();
-  if($('#video-player').style.display==='block')clearInterval(iv);},10000);};
+  if($('#video-player').style.display==='block'){clearInterval(iv);$('#assemble-msg').textContent='✅ Video ပြီးပြီ — အောက်မှာ ကြည့်နိုင်ပြီ။';}},10000);};
 async function loadTracker(){try{const jobs=await(await fetch('/api/jobs')).json();
  $('#project-list').innerHTML=jobs.length?'':'မရှိသေးပါ။';
  jobs.forEach(j=>{const d=document.createElement('div');d.className='card';
@@ -266,10 +293,13 @@ async function loadTracker(){try{const jobs=await(await fetch('/api/jobs')).json
   st.textContent='Idea ✓ → Script ✓ → Voice '+(voiceDone?'✓':'…')+' → Visual … → Done';
   const b=document.createElement('button');b.className='btn';b.textContent='Voice';
   b.onclick=()=>{selectedJob=j.id;showView('voice');};
+  const sb=document.createElement('button');sb.className='btn';sb.textContent='📝 Script ပြင်မယ်';
+  sb.onclick=()=>openScript(j.id,j.display_title||'');
+  sb.style.marginLeft='8px';
   const del=document.createElement('button');del.className='btn red';del.textContent='🗑 Delete';
   del.onclick=async()=>{if(del.textContent!=='သေချာလား။ ဖျက်မယ်'){del.textContent='သေချာလား။ ဖျက်မယ်';return;}
    await fetch('/api/jobs/'+j.id,{method:'DELETE'});loadTracker();loadProjects();};
-  d.append(s,st,b,del);
+  d.append(s,st,b,sb,del);
   $('#project-list').appendChild(d);});}catch(e){}
  try{const items=await(await fetch('/api/trash')).json();
   $('#trash-list').innerHTML=items.length?'':'မရှိသေးပါ။';

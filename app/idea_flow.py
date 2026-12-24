@@ -17,6 +17,8 @@ from typing import Any
 from .jobs import JobStore
 from .llm import LLM, sanitize_error
 from .settings import settings
+from .voice_examples import BOOKISH_BAN_LIST, VOICE_EXAMPLES
+from .voice_rules import VOICE_RULES
 
 ROOT = Path(__file__).resolve().parent
 BANK_DIR = ROOT / "resource-bank"
@@ -52,7 +54,7 @@ def _load_index() -> dict[str, Any]:
     return videos
 
 
-def _transcript_text(video: dict[str, Any], limit_chars: int = 60000) -> str:
+def _transcript_text(video: dict[str, Any], limit_chars: int = 15000) -> str:
     rel = str(video.get("transcript") or "")
     name = Path(rel).name or f"{video.get('video_id', '')}.txt"
     path = TRANSCRIPTS_DIR / name
@@ -112,7 +114,7 @@ def create_ideas(mood: str, auto: bool) -> dict[str, Any]:
 
 {QUALITY_BAR}
 
-Below is the resource bank catalog (video_id, title, channel). Pick the 5-8 transcripts
+Below is the resource bank catalog (video_id, title, channel). Pick the 5 transcripts
 whose facts together could build the strongest original idea(s). Prefer combinations
 that cross topics — the final script must be an original documentary, not a retelling
 of one video.
@@ -130,7 +132,7 @@ Catalog:
     except Exception as exc:
         raise IdeaFlowError(f"Idea ရွေးချယ်မှု မအောင်မြင်ပါ။ ({sanitize_error(str(exc))[:160]})") from exc
 
-    chosen_ids = [v for v in pick_data.get("video_ids", []) if v in videos][:8]
+    chosen_ids = [v for v in pick_data.get("video_ids", []) if v in videos][:5]
     if not chosen_ids:
         raise IdeaFlowError("ကိုက်ညီတဲ့ resource မတွေ့ပါ။ Mood ကို ပြောင်းရေးကြည့်ပါ။")
 
@@ -194,14 +196,12 @@ Sources:
 def write_script(idea: dict[str, Any]) -> dict[str, Any]:
     """Write the Burmese script from the chosen idea + full transcripts.
 
-    Reuses the existing VOICE_RULES from script_stage — the owner's
+    Reuses the existing VOICE_RULES from voice_rules — the owner's
     internal writing rules do not change.
     """
-    from .script_stage import VOICE_RULES
-
     videos = _load_index()
     sources = []
-    for ref in idea.get("sources", []):
+    for ref in idea.get("sources", [])[:5]:
         vid = ref.get("video_id") if isinstance(ref, dict) else None
         if vid and vid in videos:
             text = _transcript_text(videos[vid])
@@ -212,6 +212,12 @@ def write_script(idea: dict[str, Any]) -> dict[str, Any]:
 
     source_block = "\n\n".join(
         f"=== SOURCE {i + 1}: {title} ===\n{text}" for i, (title, text) in enumerate(sources)
+    )
+    voice_examples_block = "\n\n".join(
+        f"--- {example['label']} ---\n{example['text']}" for example in VOICE_EXAMPLES
+    )
+    bookish_ban_block = "\n".join(
+        f"- {word} → {replacement}" for word, replacement in BOOKISH_BAN_LIST
     )
 
     prompt = f"""Write a Burmese (Myanmar Unicode) narrated documentary script.
@@ -237,8 +243,16 @@ Rules:
   Honest limits before the final lift, never as the last word.
 - Metaphors must map onto how the thing physically works. No invented framing systems.
 - Do not force humour; the owner adds their own edits.
+- Short and tight is fine if it hits the point: do NOT pad or expand just to reach a target length.
 
 {VOICE_RULES}
+
+Bookish / AI words BANNED in this script — never output these phrases; replace them with the spoken everyday words beside them:
+{bookish_ban_block}
+Also avoid formal essay wording and nominalizations (e.g. ဤ, ထိုအခါ, ဤသို့, သို့သော်လည်း, လုပ်ဆောင်ခြင်း, ဖြစ်ပေါ်လာခြင်း). If a word sounds like a report or AI explanation instead of a friend talking, say it in ordinary spoken Burmese.
+
+Voice examples from the owner's liked scripts — imitate the speaking voice, rhythm and naturalness ONLY; never copy their topics, facts, names or sentences. Your script must use only the current idea and current source transcripts:
+{voice_examples_block}
 
 Return ONLY the script text, no JSON, no headings, no notes.
 
@@ -247,9 +261,16 @@ Sources:
 
     llm = _llm()
     try:
-        result = llm.generate("idea-flow", "idea-script", prompt, max_output_tokens=16000)
+        result = llm.generate(
+            "idea-flow", "idea-script", prompt,
+            max_output_tokens=24000,
+            timeout_seconds=300,
+            thinking_budget=int(settings().get("script_thinking_budget", 512)),
+            max_attempts=1,
+            allow_fallback=False,
+        )
     except Exception as exc:
-        raise IdeaFlowError(f"Script ရေးမှု မအောင်မြင်ပါ။ ({sanitize_error(str(exc))[:160]})") from exc
+        raise IdeaFlowError(f"Script ရေးမှု မအောင်မြင်ပါ။ ({sanitize_error(str(exc))[:240]})") from exc
     text = (result.text or "").strip()
     if len(text) < 2000:
         raise IdeaFlowError("Script တိုလွန်းနေသည်။ ထပ်ကြိုးစားကြည့်ပါ။")
