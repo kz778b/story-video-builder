@@ -2,6 +2,7 @@
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -92,6 +93,7 @@ def test_create_ideas_prompt_requires_layers_with_surprise_and_source_fact(tmp_p
     (transcripts / "v3.txt").write_text("FACT THREE " * 100, encoding="utf-8")
     monkeypatch.setattr(idea_flow, "INDEX_PATH", index_path)
     monkeypatch.setattr(idea_flow, "TRANSCRIPTS_DIR", transcripts)
+    monkeypatch.setattr(idea_flow, "USED_TOPICS_PATH", tmp_path / "used_topics.json")
 
     prompts = []
 
@@ -123,7 +125,121 @@ def test_create_ideas_prompt_requires_layers_with_surprise_and_source_fact(tmp_p
     assert "Do not add filler layers or repeat the same surprise" in idea_prompt
 
 
-def test_transcript_cap_raised_to_30000_and_write_script_uses_only_two_sources(tmp_path, monkeypatch):
+def test_used_topics_are_listed_and_forbid_repeats_in_create_ideas_prompt(tmp_path, monkeypatch):
+    bank = tmp_path / "bank"
+    transcripts = bank / "transcripts"
+    transcripts.mkdir(parents=True)
+    index_path = bank / "index.json"
+    index_path.write_text(json.dumps({
+        "videos": {
+            "v1": {"title": "Unused Source", "channel": "Ch", "transcript": "transcripts/v1.txt"},
+            "v2": {"title": "Used Source", "channel": "Ch", "transcript": "transcripts/v2.txt"},
+        }
+    }), encoding="utf-8")
+    (transcripts / "v1.txt").write_text("FACT ONE", encoding="utf-8")
+    (transcripts / "v2.txt").write_text("FACT TWO", encoding="utf-8")
+    used_path = tmp_path / "used_topics.json"
+    monkeypatch.setattr(idea_flow, "INDEX_PATH", index_path)
+    monkeypatch.setattr(idea_flow, "TRANSCRIPTS_DIR", transcripts)
+    monkeypatch.setattr(idea_flow, "USED_TOPICS_PATH", used_path)
+    recorded = idea_flow.record_used_topic("old-job", "Old 11pm Topic", ["v2", "v2"])
+    assert recorded["source_video_ids"] == ["v2"]
+    assert idea_flow.load_used_topics()[0]["title"] == "Old 11pm Topic"
+
+    prompts = []
+
+    class FakeLLM:
+        def generate(self, job_id, stage, prompt, **kwargs):
+            prompts.append((stage, prompt))
+            if stage == "idea-pick":
+                return SimpleNamespace(text=json.dumps({"video_ids": ["v1"], "reason": "ok"}))
+            return SimpleNamespace(text=json.dumps({"ideas": [{
+                "title": "New Title", "outline": "layers", "feeling": "f",
+                "mechanism": "m", "changed_view": "c",
+            }]}, ensure_ascii=False))
+
+    monkeypatch.setattr(idea_flow, "_llm", lambda: FakeLLM())
+    result = idea_flow.create_ideas("", True)
+    assert result["ideas"][0]["title"] == "New Title"
+    pick_prompt = next(prompt for stage, prompt in prompts if stage == "idea-pick")
+    idea_prompt = next(prompt for stage, prompt in prompts if stage == "idea-create")
+    for prompt in (pick_prompt, idea_prompt):
+        assert "Old 11pm Topic" in prompt
+        assert "NEVER generate the same topic or angle" in prompt
+        assert "same underlying phenomenon or angle" in prompt
+        assert "even if the title is worded differently" in prompt
+        assert "Prefer source videos that have not been used before" in prompt
+    assert '"video_id": "v1", "title": "Unused Source", "channel": "Ch", "used_before": false' in pick_prompt
+    assert '"video_id": "v2", "title": "Used Source", "channel": "Ch", "used_before": true' in pick_prompt
+    assert idea_flow.remove_used_topic("old-job") is True
+    assert idea_flow.load_used_topics() == []
+
+
+def test_backfill_used_topics_extracts_phenomenon_keywords_offline(tmp_path, monkeypatch):
+    jobs = tmp_path / "jobs"
+    for job_id, title, script in (
+        ("job-door", "မှတ်ဉာဏ် မေ့တဲ့ အကြောင်းရင်း",
+         "Doorway Effect ကို Gabriel Radvansky က စမ်းသပ်ခဲ့တယ်။ Event Boundary ကြောင့် မေ့သွားတာ။"),
+        ("job-night", "ညဘက် စိုးရိမ်စိတ်",
+         "Hermann Ebbinghaus ရဲ့ စမ်းသပ်ချက်နဲ့ Executive Function ကျဆင်းမှု။"),
+    ):
+        folder = jobs / job_id
+        folder.mkdir(parents=True)
+        (folder / "job.json").write_text(json.dumps({
+            "id": job_id, "origin": "live",
+            "input": {"topic": title, "script": script},
+        }, ensure_ascii=False), encoding="utf-8")
+    used_path = jobs / "used_topics.json"
+    monkeypatch.setattr(idea_flow, "USED_TOPICS_PATH", used_path)
+    used_path.write_text(json.dumps({"used_topics": [{
+        "job_id": "job-door", "title": "မှတ်ဉာဏ် မေ့တဲ့ အကြောင်းရင်း",
+        "source_video_ids": ["v2"], "used_at": "2026-12-24T00:00:00+00:00",
+    }]}, ensure_ascii=False), encoding="utf-8")
+
+    entries = idea_flow.backfill_used_topics(jobs)
+    by_id = {entry["job_id"]: entry for entry in entries}
+    assert set(by_id) == {"job-door", "job-night"}
+    door = by_id["job-door"]
+    assert "Doorway Effect" in door["angle_keywords"]
+    assert "Event Boundary" in door["phenomenon"]
+    assert door["source_video_ids"] == ["v2"]
+    assert "Hermann Ebbinghaus" in by_id["job-night"]["angle_keywords"]
+    saved = json.loads(used_path.read_text(encoding="utf-8"))
+    assert len(saved["used_topics"]) == 2
+
+
+def test_writer_success_records_used_topic_and_deleting_job_frees_it(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+
+    store = JobStore(tmp_path / "jobs")
+    used_path = tmp_path / "jobs" / "used_topics.json"
+    monkeypatch.setattr(app_main, "store", store)
+    monkeypatch.setattr(idea_flow, "USED_TOPICS_PATH", used_path)
+    monkeypatch.setattr(app_main, "write_script", lambda idea: {
+        "script": " Burmese script " * 200,
+        "char_count": 3000,
+        "title": idea["title"],
+    })
+    client = TestClient(app_main.app)
+    response = client.post("/api/idea/write-script", json={"idea": {
+        "title": "Used Topic Title",
+        "sources": [{"video_id": "v1"}, {"video_id": "v2"}],
+    }})
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    entries = idea_flow.load_used_topics()
+    assert len(entries) == 1
+    assert entries[0]["job_id"] == job_id
+    assert entries[0]["title"] == "Used Topic Title"
+    assert entries[0]["source_video_ids"] == ["v1", "v2"]
+
+    deleted = client.delete(f"/api/jobs/{job_id}")
+    assert deleted.status_code == 200
+    assert idea_flow.load_used_topics() == []
+
+
+def test_transcript_cap_raised_to_30000_and_write_script_uses_all_selected_sources(tmp_path, monkeypatch):
     bank = tmp_path / "bank"
     transcripts = bank / "transcripts"
     transcripts.mkdir(parents=True)
@@ -156,8 +272,131 @@ def test_transcript_cap_raised_to_30000_and_write_script_uses_only_two_sources(t
     })
     assert "=== SOURCE 1: One ===" in captured["prompt"]
     assert "=== SOURCE 2: Two ===" in captured["prompt"]
-    assert "=== SOURCE 3: Three ===" not in captured["prompt"]
+    assert "=== SOURCE 3: Three ===" in captured["prompt"]
     assert "A" * 30000 in captured["prompt"]
+
+
+def test_create_ideas_with_ticked_ids_skips_pick_and_uses_exact_three_sources(tmp_path, monkeypatch):
+    bank = tmp_path / "bank"
+    transcripts = bank / "transcripts"
+    transcripts.mkdir(parents=True)
+    index_path = bank / "index.json"
+    videos = {}
+    for vid in ("v1", "v2", "v3", "v4"):
+        videos[vid] = {"title": f"Title {vid}", "channel": "Ch", "transcript": f"transcripts/{vid}.txt"}
+        (transcripts / f"{vid}.txt").write_text(f"FACT {vid}", encoding="utf-8")
+    index_path.write_text(json.dumps({"videos": videos}), encoding="utf-8")
+    used_path = tmp_path / "used_topics.json"
+    monkeypatch.setattr(idea_flow, "INDEX_PATH", index_path)
+    monkeypatch.setattr(idea_flow, "TRANSCRIPTS_DIR", transcripts)
+    monkeypatch.setattr(idea_flow, "USED_TOPICS_PATH", used_path)
+
+    calls = []
+
+    class FakeLLM:
+        def generate(self, job_id, stage, prompt, **kwargs):
+            calls.append((stage, prompt))
+            return SimpleNamespace(text=json.dumps({"ideas": [
+                {"title": "First", "outline": "layers1", "feeling": "f", "mechanism": "m", "changed_view": "c"},
+                {"title": "Second", "outline": "layers2", "feeling": "f", "mechanism": "m", "changed_view": "c"},
+            ]}, ensure_ascii=False))
+
+    monkeypatch.setattr(idea_flow, "_llm", lambda: FakeLLM())
+    result = idea_flow.create_ideas("", False, video_ids=["v3", "v1", "v2"])
+    assert [stage for stage, _ in calls] == ["idea-create"]
+    prompt = calls[0][1]
+    assert "=== SOURCE 1: Title v3" in prompt
+    assert "=== SOURCE 2: Title v1" in prompt
+    assert "=== SOURCE 3: Title v2" in prompt
+    assert "Title v4" not in prompt
+    assert "exactly ONE idea" in prompt
+    assert "ONLY these transcripts" in prompt
+    assert "every layer must cite which ticked source" in prompt
+    assert "FACT v3" in prompt and "FACT v1" in prompt and "FACT v2" in prompt
+    assert len(result["ideas"]) == 1
+    assert result["ideas"][0]["title"] == "First"
+    assert [ref["video_id"] for ref in result["sources_used"]] == ["v3", "v1", "v2"]
+    assert [ref["video_id"] for ref in result["ideas"][0]["sources"]] == ["v3", "v1", "v2"]
+
+
+def test_create_ideas_auto_ignores_ticks_and_keeps_two_source_pick(tmp_path, monkeypatch):
+    bank = tmp_path / "bank"
+    transcripts = bank / "transcripts"
+    transcripts.mkdir(parents=True)
+    index_path = bank / "index.json"
+    videos = {}
+    for vid in ("v1", "v2", "v3"):
+        videos[vid] = {"title": f"Title {vid}", "channel": "Ch", "transcript": f"transcripts/{vid}.txt"}
+        (transcripts / f"{vid}.txt").write_text(f"FACT {vid}", encoding="utf-8")
+    index_path.write_text(json.dumps({"videos": videos}), encoding="utf-8")
+    monkeypatch.setattr(idea_flow, "INDEX_PATH", index_path)
+    monkeypatch.setattr(idea_flow, "TRANSCRIPTS_DIR", transcripts)
+    monkeypatch.setattr(idea_flow, "USED_TOPICS_PATH", tmp_path / "used_topics.json")
+    calls = []
+
+    class FakeLLM:
+        def generate(self, job_id, stage, prompt, **kwargs):
+            calls.append(stage)
+            if stage == "idea-pick":
+                return SimpleNamespace(text=json.dumps({"video_ids": ["v1", "v2", "v3"]}))
+            return SimpleNamespace(text=json.dumps({"ideas": [{
+                "title": "Idea", "outline": "layers", "feeling": "f", "mechanism": "m", "changed_view": "c",
+            }]}, ensure_ascii=False))
+
+    monkeypatch.setattr(idea_flow, "_llm", lambda: FakeLLM())
+    result = idea_flow.create_ideas("", True, video_ids=[])
+    assert calls == ["idea-pick", "idea-create"]
+    assert [ref["video_id"] for ref in result["sources_used"]] == ["v1", "v2"]
+
+
+def test_create_ideas_ticked_missing_transcript_raises_without_llm_call(tmp_path, monkeypatch):
+    bank = tmp_path / "bank"
+    transcripts = bank / "transcripts"
+    transcripts.mkdir(parents=True)
+    index_path = bank / "index.json"
+    index_path.write_text(json.dumps({"videos": {
+        "v1": {"title": "One", "transcript": "transcripts/v1.txt"},
+        "v2": {"title": "Two", "transcript": "transcripts/missing.txt"},
+    }}), encoding="utf-8")
+    (transcripts / "v1.txt").write_text("FACT ONE", encoding="utf-8")
+    monkeypatch.setattr(idea_flow, "INDEX_PATH", index_path)
+    monkeypatch.setattr(idea_flow, "TRANSCRIPTS_DIR", transcripts)
+    monkeypatch.setattr(idea_flow, "USED_TOPICS_PATH", tmp_path / "used_topics.json")
+    calls = []
+
+    class FakeLLM:
+        def generate(self, *args, **kwargs):
+            calls.append(args)
+            raise AssertionError("must not call Gemini")
+
+    monkeypatch.setattr(idea_flow, "_llm", lambda: FakeLLM())
+    try:
+        idea_flow.create_ideas("", False, video_ids=["v1", "v2"])
+    except idea_flow.IdeaFlowError as exc:
+        assert "transcript" in str(exc) and "v2" in str(exc)
+    else:
+        raise AssertionError("expected missing transcript error")
+    assert calls == []
+
+
+def test_idea_create_endpoint_passes_explicit_ticked_video_ids(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main as app_main
+    seen = {}
+
+    def fake_create(mood, auto, video_ids=None):
+        seen.update({"mood": mood, "auto": auto, "video_ids": video_ids})
+        return {"ideas": [], "sources_used": []}
+
+    monkeypatch.setattr(app_main, "create_ideas", fake_create)
+    client = TestClient(app_main.app)
+    response = client.post("/api/idea/create", json={"mood": "", "auto": False, "video_ids": ["v3", "v1", "v2"]})
+    assert response.status_code == 200
+    assert seen["video_ids"] == ["v3", "v1", "v2"]
+    html = (Path(__file__).resolve().parents[1] / "app" / "static" / "app.html").read_text(encoding="utf-8")
+    assert "cb.value=r.id" in html
+    assert "video_ids:ticked" in html
+    assert "const ticked=auto?[]:" in html
 
 
 @pytest.mark.parametrize("failure", ["429 quota exceeded", "request timed out"])

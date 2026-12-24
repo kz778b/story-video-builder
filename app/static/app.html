@@ -119,11 +119,10 @@ showScript();
    $('#script-card').style.display='none';
    $('#script-meta').textContent='Script မရှိသေးပါ။';}}catch(e){}})();
 async function runIdea(auto){let mood=$('#mood').value.trim();
- const ticked=[...document.querySelectorAll('.resource-tick:checked')].map(c=>c.value);
- if(ticked.length)mood=(mood?mood+'\n':'')+'ဒီ resource တွေကို အခြေခံပါ: '+ticked.join('; ');
- if(!auto&&!mood){$('#msg').textContent='တစ်ခုခု ရေးပါ။';return;}
+ const ticked=auto?[]:[...document.querySelectorAll('.resource-tick:checked')].map(c=>c.value).filter(Boolean);
+ if(!auto&&!mood&&!ticked.length){$('#msg').textContent='တစ်ခုခု ရေးပါ သို့မဟုတ် resource ရွေးပါ။';return;}
  $('#create-btn').disabled=$('#auto-btn').disabled=true;$('#msg').textContent='ရှာနေသည်…';
- try{const r=await fetch('/api/idea/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mood:auto?'':mood,auto})});
+ try{const r=await fetch('/api/idea/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mood:auto?'':mood,auto,video_ids:ticked})});
   const d=await r.json();if(!r.ok)throw new Error(d.detail||'မအောင်မြင်ပါ။');
   $('#msg').textContent='';const box=$('#idea-results');box.innerHTML='';
   (d.ideas||[]).forEach(idea=>{const c=document.createElement('div');c.className='card';
@@ -331,7 +330,7 @@ function renderResources(q){const box=$('#resource-list');box.innerHTML='';
  allResources.filter(r=>!q||r.title.toLowerCase().includes(q)).slice(0,300).forEach(r=>{
   const label=document.createElement('label');
   label.style.cssText='display:flex;gap:10px;align-items:flex-start;padding:8px 4px;border-bottom:1px solid #f1f3f4;cursor:pointer';
-  const cb=document.createElement('input');cb.type='checkbox';cb.className='resource-tick';cb.value=r.title;
+  const cb=document.createElement('input');cb.type='checkbox';cb.className='resource-tick';cb.value=r.id;
   const span=document.createElement('span');span.textContent=r.title+(r.channel?' — '+r.channel:'');
   label.append(cb,span);box.appendChild(label);});}
 fetch('/api/resources').then(r=>r.json()).then(d=>{allResources=d.items||[];renderResources('');}).catch(()=>{});

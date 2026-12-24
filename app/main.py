@@ -45,7 +45,7 @@ class _StubService:
 SeedBank = ChampionService = ResearchPackService = Pipeline = _StubService
 class ScriptStageError(Exception): pass
 ScriptStageService = _StubService
-from .idea_flow import IdeaFlowError, create_ideas, write_script
+from .idea_flow import IdeaFlowError, create_ideas, write_script, record_used_topic, remove_used_topic
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="Story Video Builder")
@@ -323,7 +323,8 @@ def _finish_owned_job(job_id: str) -> None:
     with _ACTIVE_JOBS_LOCK:
         _ACTIVE_JOBS.discard(job_id)
     try:
-        store.finish_deletion(job_id)
+        if store.finish_deletion(job_id):
+            remove_used_topic(job_id)
     except FileNotFoundError:
         pass
 
@@ -334,7 +335,8 @@ def run_job(job_id: str) -> None:
             return
         if store.deletion_requested(job_id):
             try:
-                store.finish_deletion(job_id)
+                if store.finish_deletion(job_id):
+                    remove_used_topic(job_id)
             except FileNotFoundError:
                 pass
             return
@@ -443,7 +445,8 @@ def _run_live_flow(job_id: str) -> None:
             current["updated_at"] = now()
             _LIVE_FLOW_STATUS[job_id] = current
         try:
-            store.finish_deletion(job_id)
+            if store.finish_deletion(job_id):
+                remove_used_topic(job_id)
         except Exception:
             pass
 
@@ -497,8 +500,13 @@ def idea_page() -> FileResponse:
 def idea_create(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     mood = str((payload or {}).get("mood") or "")
     auto = bool((payload or {}).get("auto"))
+    raw_ids = (payload or {}).get("video_ids")
+    if raw_ids is None:
+        raw_ids = (payload or {}).get("ticked_video_ids")
+    video_ids = [str(item) for item in raw_ids if isinstance(item, str) and item.strip()] \
+        if isinstance(raw_ids, list) else []
     try:
-        return create_ideas(mood, auto)
+        return create_ideas(mood, auto, video_ids=video_ids)
     except IdeaFlowError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -516,7 +524,30 @@ def idea_write_script(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         {"script": result["script"], "genres": [], "duration_minutes": None, "topic": result["title"]},
         origin="live" if not settings().get("stub_mode", True) else "stub",
     )
+    source_video_ids = [
+        str(ref.get("video_id"))
+        for ref in (idea.get("sources") or [])
+        if isinstance(ref, dict) and ref.get("video_id")
+    ]
+    record_used_topic(state["id"], result.get("title") or idea.get("title") or "", source_video_ids,
+                      script=result.get("script") or "")
     return {**result, "job_id": state["id"]}
+
+
+@app.post("/api/idea/own-script")
+def idea_own_script(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    # Owner's own script path: never removed. No LLM call, no cost.
+    script = str((payload or {}).get("script") or "").strip()
+    title = str((payload or {}).get("title") or "").strip()
+    if not script:
+        raise HTTPException(422, "Script ရေးပါ။")
+    if not title:
+        title = script.splitlines()[0].strip()[:60] or "ကိုယ်ပိုင် script"
+    state = store.create(
+        {"script": script, "genres": [], "duration_minutes": None, "topic": title},
+        origin="live" if not settings().get("stub_mode", True) else "stub",
+    )
+    return {"script": script, "char_count": len(script), "title": title, "job_id": state["id"]}
 
 
 @app.post("/api/jobs/{job_id}/voice/start")
@@ -572,6 +603,21 @@ def start_cloud_voice(job_id: str) -> dict[str, Any]:
             stderr=subprocess.STDOUT,
         )
         (log_dir / "cloud_voice.pid").write_text(str(proc.pid), encoding="utf-8")
+        # Nara auto-start: when the Kaggle watcher exits and narration is
+        # back, measure beat times in the background so it overlaps Flow
+        # image generation. Local/offline only, no quota.
+        import threading
+
+        def _nara_after_voice() -> None:
+            try:
+                proc.wait()
+                from .nara_timing import start_prewarm
+                start_prewarm(folder)
+            except Exception:
+                pass
+
+        threading.Thread(target=_nara_after_voice, daemon=True,
+                         name=f"nara-after-voice-{job_id}").start()
     except Exception as exc:
         raise HTTPException(500, f"Cloud voice မစတင်နိုင်ပါ။ ({sanitize_error(str(exc))[:160]})") from exc
     return {"job_id": job_id, "status": "cloud_voice_started"}
@@ -643,9 +689,18 @@ def voice_progress(job_id: str) -> dict[str, Any]:
                 log += log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
             except Exception:
                 pass
+    # Nara auto-start safety net: voice finished while app was closed or
+    # watcher thread was lost -> first progress poll starts timing.
+    done_count = done or int(data.get("done") or data.get("completed") or 0)
+    if total and done_count >= total:
+        try:
+            from .nara_timing import start_prewarm
+            start_prewarm(folder)
+        except Exception:
+            pass
     return {
         "job_id": job_id,
-        "status": data.get("state", data.get("status", "running")),
+        "status": data.get("state", data.get("status", "running")), 
         "done": done or int(data.get("done") or data.get("completed") or 0),
         "total": total,
         "current": data.get("current", ""),
@@ -1084,6 +1139,7 @@ def _delete_one_job(job_id: str) -> dict[str, Any]:
                 current["error"] = "stale status cleared for deletion (no active worker)"
                 store.save(current)
         store.delete(job_id)
+        remove_used_topic(job_id)
         return {"id": job_id, "status": "deleted", "message": "ဖျက်ပြီးပါပြီ။"}
     except FileNotFoundError:
         return {"id": job_id, "status": "failed", "message": "Job မတွေ့ပါ။"}
@@ -1498,9 +1554,19 @@ def get_script(job_id: str) -> dict:
     try:
         result = store.stage_result(job_id, "script")
     except FileNotFoundError:
-        return {"text": "", "path": None, "exists": False}
-    data = result.get("data", {})
-    return {"text": data.get("narration", ""), "path": None, "exists": "narration" in data}
+        result = None
+    if result is not None:
+        data = result.get("data", {})
+        if data.get("narration"):
+            return {"text": data["narration"], "path": None, "exists": True}
+    # Writer-script jobs keep the script in job input, not script.txt,
+    # until the first edit. Fall back so reopening a script works.
+    try:
+        state_input = store.load(job_id).get("input") or {}
+    except FileNotFoundError:
+        state_input = {}
+    text = state_input.get("script") or ""
+    return {"text": text, "path": None, "exists": bool(text)}
 
 @app.put("/api/jobs/{job_id}/script")
 def save_script(job_id: str, payload: dict[str, Any]) -> dict:
