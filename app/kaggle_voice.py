@@ -12,8 +12,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+
+OUTPUT_DOWNLOAD_TIMEOUT_SECONDS = int(os.environ.get("KAGGLE_OUTPUT_TIMEOUT_SECONDS", "1800"))
+OUTPUT_DOWNLOAD_ATTEMPTS = int(os.environ.get("KAGGLE_OUTPUT_ATTEMPTS", "2"))
+OUTPUT_PROGRESS_INTERVAL_SECONDS = float(os.environ.get("KAGGLE_OUTPUT_PROGRESS_SECONDS", "10"))
+OUTPUT_RETRY_BACKOFF_SECONDS = float(os.environ.get("KAGGLE_OUTPUT_RETRY_BACKOFF_SECONDS", "5"))
 
 ROOT = Path(__file__).resolve().parent.parent
 USERNAME = "oyworkspace"
@@ -123,14 +129,173 @@ def _env() -> dict:
     return env
 
 
-def _run(args: list[str], log) -> subprocess.CompletedProcess:
+def _run(args: list[str], log, timeout_seconds: float = 900) -> subprocess.CompletedProcess:
+    cmd = [sys.executable, "-m", "kaggle", *args]
     log("$ kaggle " + " ".join(args))
-    result = subprocess.run([sys.executable, "-m", "kaggle", *args],
-                            capture_output=True, text=True, env=_env(),
-                            encoding="utf-8", errors="replace")
-    for line in (result.stdout + result.stderr).strip().splitlines():
+    started = time.monotonic()
+    last_heartbeat = started
+    timed_out = False
+    with tempfile.TemporaryFile() as handle:
+        proc = subprocess.Popen(cmd, stdout=handle, stderr=subprocess.STDOUT, env=_env())
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if timeout_seconds and now - started >= timeout_seconds:
+                    timed_out = True
+                    log(f"Kaggle CLI timeout ({int(timeout_seconds)}s) — process ကို ရပ်လိုက်တယ်။")
+                    proc.kill()
+                    break
+                if now - last_heartbeat >= 10:
+                    log(f"Kaggle CLI လုပ်ဆောင်နေဆဲ… ({int(now - started)}s)")
+                    last_heartbeat = now
+                time.sleep(0.2)
+        finally:
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        handle.seek(0)
+        output = handle.read().decode("utf-8", "replace")
+    for line in output.strip().splitlines():
         log(line)
-    return result
+    if timed_out:
+        raise RuntimeError(f"Kaggle CLI timeout ({int(timeout_seconds)}s)")
+    return subprocess.CompletedProcess(cmd, proc.returncode, output, "")
+
+
+def _format_bytes(value: int) -> str:
+    size = float(value or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def _output_snapshot(out_dir: Path) -> tuple[int, tuple[str, int] | None]:
+    total = 0
+    largest: tuple[str, int] | None = None
+    try:
+        files = [path for path in out_dir.rglob("*") if path.is_file()]
+    except OSError:
+        files = []
+    for path in files:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        total += size
+        if largest is None or size > largest[1]:
+            largest = (path.name, size)
+    return total, largest
+
+
+def _run_output_download(kernel: str, out_dir: Path, log, *,
+                         timeout_seconds: float | None = None,
+                         attempts: int | None = None,
+                         progress_interval: float | None = None) -> None:
+    """Download Kaggle kernel output with timeout, retry, and visible progress."""
+    timeout = float(OUTPUT_DOWNLOAD_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds)
+    max_attempts = max(1, int(OUTPUT_DOWNLOAD_ATTEMPTS if attempts is None else attempts))
+    interval = max(0.05, float(OUTPUT_PROGRESS_INTERVAL_SECONDS if progress_interval is None else progress_interval))
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    last_error = "unknown"
+    for attempt in range(1, max_attempts + 1):
+        log(f"$ kaggle kernels output {kernel} -p {out_dir} -o")
+        log(f"Output ယူနေတယ်… (attempt {attempt}/{max_attempts}, timeout {int(timeout)}s)")
+        log_path = out_dir.parent / f"output_download_{attempt}.log"
+        started = time.monotonic()
+        last_report = started
+        last_total = -1
+        timed_out = False
+        try:
+            handle = log_path.open("wb")
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "kaggle", "kernels", "output", kernel,
+                     "-p", str(out_dir), "-o"],
+                    stdout=handle, stderr=subprocess.STDOUT, env=_env(),
+                )
+            except Exception:
+                handle.close()
+                raise
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            log(f"Output download attempt {attempt} မစနိုင်ပါ: {last_error}")
+            if attempt < max_attempts:
+                time.sleep(max(0.0, OUTPUT_RETRY_BACKOFF_SECONDS))
+                continue
+            raise RuntimeError(f"Output ယူတာ {max_attempts} ကြိမ်ကြိုးစားပြီးလည်း မအောင်မြင်ပါ ({last_error})။ Log ကြည့်ပါ။")
+        returncode = None
+        try:
+            while True:
+                returncode = proc.poll()
+                if returncode is not None:
+                    break
+                now = time.monotonic()
+                if now - started >= timeout:
+                    timed_out = True
+                    last_error = f"timeout after {int(timeout)}s"
+                    log(f"Output download timeout ({int(timeout)}s) — process ကို ရပ်လိုက်တယ်။")
+                    proc.kill()
+                    break
+                if now - last_report >= interval:
+                    total, largest = _output_snapshot(out_dir)
+                    largest_text = f"{largest[0]} {_format_bytes(largest[1])}" if largest else "no file yet"
+                    log(
+                        f"Output download {int(now - started)}s: {_format_bytes(total)} downloaded "
+                        f"({largest_text}); timeout {int(timeout)}s"
+                    )
+                    last_report = now
+                    last_total = total
+                remaining = max(0.0, timeout - (now - started))
+                time.sleep(min(0.5, interval, remaining) if remaining > 0 else 0.05)
+        finally:
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            try:
+                handle.close()
+            except Exception:
+                pass
+        tail_lines: list[str] = []
+        try:
+            raw_tail = log_path.read_text(encoding="utf-8", errors="replace")
+            tail_lines = [
+                " ".join(line.split())[:300]
+                for line in raw_tail.replace("\r", "\n").splitlines()
+                if line.strip()
+            ]
+        except OSError:
+            pass
+        if returncode == 0 and not timed_out:
+            total, _ = _output_snapshot(out_dir)
+            log(f"Output download ပြီးပါပြီ: {_format_bytes(total)} downloaded in {int(time.monotonic() - started)}s")
+            for line in tail_lines[-6:]:
+                log(line)
+            return
+        if not timed_out:
+            last_error = f"exit code {returncode}"
+            if tail_lines:
+                last_error += f": {tail_lines[-1]}"
+        log(f"Output download attempt {attempt} မအောင်မြင်ပါ ({last_error})")
+        if attempt < max_attempts:
+            log(f"Output download ကို နောက်တစ်ကြိမ် ပြန်ယူမယ်… (retry {attempt + 1}/{max_attempts})")
+            time.sleep(max(0.0, OUTPUT_RETRY_BACKOFF_SECONDS))
+    raise RuntimeError(f"Output ယူတာ {max_attempts} ကြိမ်ကြိုးစားပြီးလည်း မအောင်မြင်ပါ ({last_error})။ Log ကြည့်ပါ။")
 
 
 def run_cloud_voice(job_folder: str, log=print) -> dict:
@@ -210,9 +375,7 @@ def run_cloud_voice(job_folder: str, log=print) -> dict:
     log("Narration ပြန်ယူနေတယ်...")
     out_dir = staging / "output"
     out_dir.mkdir(exist_ok=True)
-    result = _run(["kernels", "output", kernel, "-p", str(out_dir), "-o"], log)
-    if result.returncode != 0:
-        raise RuntimeError("Output ယူတာ ပျက်တယ်။ Log ကြည့်ပါ။")
+    _run_output_download(kernel, out_dir, log)
     for name in ("narration.mp3", "narration.wav", "status.json"):
         src = out_dir / name
         if src.exists():

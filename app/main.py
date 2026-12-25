@@ -1,16 +1,22 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import html as html_lib
+import io
 import json
 import math
 import os
 import re
 import tempfile
+import time
+import zipfile
 from threading import Lock
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+
+from .network import FIREWALL_HELP_MY, server_info as lan_server_info
 
 from .jobs import JobStore, lock_for, now
 from .llm import LLM, sanitize_error
@@ -61,6 +67,8 @@ pipeline = Pipeline(store)
 WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="story-job")
 _ACTIVE_JOBS: set[str] = set()
 _ACTIVE_JOBS_LOCK = Lock()
+_ASSEMBLE_ACTIVE: set[str] = set()
+_ASSEMBLE_ACTIVE_LOCK = Lock()
 _LIVE_FLOW_RUNNING: set[str] = set()
 _LIVE_FLOW_STATUS: dict[str, dict[str, Any]] = {}
 _LIVE_FLOW_LOCK = Lock()
@@ -91,6 +99,361 @@ def _job_folder(job_id: str) -> Path:
     if not JOB_ID_PATTERN.fullmatch(job_id):
         raise FileNotFoundError(job_id)
     return store.path(job_id)
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _image_serial_from_name(name: str) -> int | None:
+    """Parse a leading serial prefix like 001_photo.jpg or 35.jpg."""
+    match = re.match(r"^(\d+)(?:[_\-\s.]|$)", Path(name).name)
+    if not match:
+        return None
+    try:
+        serial = int(match.group(1))
+    except ValueError:
+        return None
+    return serial if serial > 0 else None
+
+
+def _expected_image_count(folder: Path) -> int | None:
+    vp = folder / "visual_prompts.json"
+    if not vp.exists():
+        return None
+    try:
+        data = json.loads(vp.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return len(data) if isinstance(data, list) and data else None
+
+
+def _serial_error(kind: str, details: str, expected_total: int | None = None) -> HTTPException:
+    suffix = ""
+    if expected_total:
+        suffix = f" လိုအပ်တာ serial 001–{expected_total:03d} ပဲဖြစ်ပါတယ်။"
+    return HTTPException(
+        400,
+        f"{kind}: {details}။{suffix} လက်ရှိပုံများနဲ့ mapping ကို မပြောင်းထားပါ။ "
+        "Zip ကို ပြင်ပြီး ပြန် upload လုပ်ပါ။",
+    )
+
+
+def _validate_zip_images(zf: zipfile.ZipFile, expected_total: int | None) -> list[tuple[int, str]]:
+    names = [n for n in zf.namelist()
+             if not n.endswith("/") and Path(n).suffix.lower() in IMAGE_EXTS]
+    if not names:
+        raise HTTPException(400, "Zip ထဲမှာ ပုံ မရှိပါ။")
+    descriptive: list[str] = []
+    by_serial: dict[int, list[str]] = {}
+    for name in names:
+        serial = _image_serial_from_name(name)
+        if serial is None:
+            descriptive.append(Path(name).name)
+        else:
+            by_serial.setdefault(serial, []).append(name)
+    if descriptive:
+        shown = ", ".join(descriptive[:6])
+        more = " စသဖြင့်" if len(descriptive) > 6 else ""
+        raise _serial_error(
+            f"Serial နံပါတ် မပါသော ပုံ {len(descriptive)} ပုံ တွေ့ပါတယ်",
+            f"{shown}{more} — filename ကို 001_... ပုံစံ serial prefix နဲ့ ပြန်ပေးပါ",
+            expected_total,
+        )
+    duplicates = {serial: entries for serial, entries in by_serial.items() if len(entries) > 1}
+    if duplicates:
+        details = ", ".join(
+            f"{serial:03d} ({', '.join(Path(n).name for n in entries[:3])})"
+            for serial, entries in sorted(duplicates.items())
+        )
+        raise _serial_error("Serial ထပ်နေသော ပုံများရှိပါတယ်", details, expected_total)
+    present = set(by_serial)
+    if expected_total is None or expected_total <= 0:
+        expected_total = max(present) if present else 0
+    expected = set(range(1, expected_total + 1))
+    missing = sorted(expected - present)
+    extra = sorted(present - expected)
+    if missing:
+        missing_text = ", ".join(f"{serial:03d}" for serial in missing)
+        raise _serial_error(
+            f"ပုံ serial ပျောက်နေပါတယ် ({len(missing)} ပုံ)",
+            missing_text,
+            expected_total,
+        )
+    if extra:
+        extra_text = ", ".join(f"{serial:03d}" for serial in extra)
+        raise _serial_error("မျှော်လင့်မထားသော serial များ တွေ့ပါတယ်", extra_text, expected_total)
+    return [(serial, by_serial[serial][0]) for serial in sorted(present)]
+
+
+def _validated_job_images(folder: Path, expected_total: int | None = None) -> list[tuple[int, Path]]:
+    expected = _expected_image_count(folder) if expected_total is None else expected_total
+    images_dir = folder / "images"
+    files = sorted(p for p in images_dir.glob("*")
+                   if p.is_file() and p.suffix.lower() in IMAGE_EXTS) if images_dir.exists() else []
+    if not files:
+        raise HTTPException(400, "ပုံ မရှိသေးပါ။ Assemble မလုပ်ခင် ပုံ zip upload လုပ်ပါ။")
+    descriptive: list[str] = []
+    by_serial: dict[int, list[Path]] = {}
+    for path in files:
+        serial = _image_serial_from_name(path.name)
+        if serial is None:
+            descriptive.append(path.name)
+        else:
+            by_serial.setdefault(serial, []).append(path)
+    if descriptive:
+        raise _serial_error(
+            f"Serial နံပါတ် မပါသော ပုံ {len(descriptive)} ပုံ တွေ့ပါတယ်",
+            ", ".join(descriptive[:6]),
+            expected,
+        )
+    duplicates = {serial: paths for serial, paths in by_serial.items() if len(paths) > 1}
+    if duplicates:
+        details = ", ".join(
+            f"{serial:03d} ({', '.join(p.name for p in paths[:3])})"
+            for serial, paths in sorted(duplicates.items())
+        )
+        raise _serial_error("Serial ထပ်နေသော ပုံများရှိပါတယ်", details, expected)
+    present = set(by_serial)
+    if expected is None or expected <= 0:
+        expected = max(present) if present else 0
+    missing = sorted(set(range(1, expected + 1)) - present)
+    extra = sorted(present - set(range(1, expected + 1)))
+    if missing:
+        raise _serial_error(
+            f"ပုံ serial ပျောက်နေပါတယ် ({len(missing)} ပုံ)",
+            ", ".join(f"{serial:03d}" for serial in missing),
+            expected,
+        )
+    if extra:
+        raise _serial_error(
+            "မျှော်လင့်မထားသော serial များ တွေ့ပါတယ်",
+            ", ".join(f"{serial:03d}" for serial in extra),
+            expected,
+        )
+    return [(serial, by_serial[serial][0]) for serial in sorted(present)]
+
+
+def _music_guide() -> dict[str, Any]:
+    music_dir = ROOT.parent / "assets" / "music"
+    tracks: list[str] = []
+    if music_dir.exists():
+        tracks = sorted(p.name for p in music_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in {".mp3", ".wav", ".m4a", ".ogg"})
+    return {
+        "bundled": bool(tracks),
+        "tracks": tracks,
+        "title": "နောက်ခံဂီတ (Background music)",
+        "message_my": (
+            "ဒီ app မှာ copyright-free ဂီတဖိုင် မပါသေးပါ။ ဟန်ပြုအသံ မထုတ်ပါ။ "
+            "CapCut ရဲ့ Audio library ထဲက သီချင်းကို ရွေးပြီး ထည့်ပါ။"
+        ),
+        "capcut_searches": [
+            "Gentle Piano", "Soft Cinematic", "Documentary Tension",
+            "Hopeful Piano", "Ambient Suspense", "Warm Storytelling",
+        ],
+        "steps_my": [
+            "CapCut ထဲမှာ Audio → Sounds → CapCut library ကို ဖွင့်ပါ။",
+            "အပေါ်က search စကားလုံးတစ်ခုခုနဲ့ ရှာပြီး track ကို နားထောင်ပါ။",
+            "Narration ထက် 12–18 dB နည်းအောင် Volume လျှော့ပါ။",
+            "Intro/Outro မှာ Fade in / Fade out 1–2s ထည့်ပါ။",
+            "Track အမည်နဲ့ license ကို CapCut ထဲက ကူးထားပါ။",
+        ],
+    }
+
+
+def _music_guide_text(guide: dict[str, Any]) -> str:
+    lines = [guide["title"], "=" * len(guide["title"]), guide["message_my"], ""]
+    if guide.get("bundled"):
+        lines.append("Bundled copyright-free tracks: " + ", ".join(guide.get("tracks") or []))
+    else:
+        lines.append("Bundled track: none (CapCut library guidance)")
+    lines.append("")
+    lines.append("CapCut library search terms:")
+    lines.extend(f"- {term}" for term in guide["capcut_searches"])
+    lines.append("")
+    lines.append("အသုံးပြုနည်း:")
+    lines.extend(f"{i}. {step}" for i, step in enumerate(guide["steps_my"], 1))
+    return "\n".join(lines) + "\n"
+
+
+def _clock_label(seconds: Any) -> str:
+    try:
+        value = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        return "-"
+    minutes = int(value // 60)
+    remain = value - minutes * 60
+    return f"{minutes}:{remain:04.1f}"
+
+
+def _edit_suggestions_html(folder: Path) -> str:
+    vp = folder / "visual_prompts.json"
+    items: list[dict[str, Any]] = []
+    if vp.exists():
+        try:
+            raw = json.loads(vp.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                items = [it for it in raw if isinstance(it, dict)]
+        except (OSError, ValueError, UnicodeDecodeError):
+            items = []
+    title = folder.name
+    job_path = folder / "job.json"
+    if job_path.exists():
+        try:
+            job = json.loads(job_path.read_text(encoding="utf-8"))
+            inp = job.get("input") or {}
+            title = str(inp.get("topic") or inp.get("title") or job.get("title") or folder.name)
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
+    guide = _music_guide()
+    escape = lambda value: html_lib.escape(str(value or ""), quote=True)
+    cards: list[str] = []
+    for index, item in enumerate(items, 1):
+        serial = item.get("serial") or index
+        start = item.get("start")
+        end = item.get("end")
+        if end is None and start is not None and item.get("seconds") is not None:
+            try:
+                end = float(start) + float(item["seconds"])
+            except (TypeError, ValueError):
+                end = None
+        time_label = f"{_clock_label(start)} – {_clock_label(end)}" if start is not None else ""
+        narration = item.get("beat_text") or item.get("chunk") or ""
+        suggestion = item.get("edit_suggestion") or "Edit suggestion မရှိသေးပါ။"
+        cards.append(
+            '<article class="card beat">'
+            f'<div class="beat-head"><span class="serial">{escape(serial)}</span>'
+            f'<span class="time">⏱ {escape(time_label)}</span></div>'
+            f'<div class="narration">{escape(narration)}</div>'
+            f'<div class="suggestion">✂️ {escape(suggestion)}</div>'
+            '</article>'
+        )
+    if not cards:
+        cards.append('<p class="card">Edit suggestion မရှိသေးပါ။ Assemble စာမျက်နှာမှာ "Edit suggestion ထုတ်မယ်" ကို အရင်နှိပ်ပါ။</p>')
+    searches = "".join(f"<li>{escape(term)}</li>" for term in guide["capcut_searches"])
+    steps = "".join(f"<li>{escape(step)}</li>" for step in guide["steps_my"])
+    beats_count = len(items)
+    return (
+        '<!doctype html><html lang="my"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<title>{escape(title)} — Edit Suggestions</title><style>'
+        '*{box-sizing:border-box}body{margin:0;background:#f7f9fc;color:#202124;'
+        "font-family:'Segoe UI',system-ui,sans-serif;line-height:1.8}"
+        'main{max-width:820px;margin:0 auto;padding:20px 14px 48px}'
+        'h1{font-size:24px;margin:0 0 4px;overflow-wrap:anywhere}'
+        'h2{font-size:18px;margin:22px 0 8px}'
+        '.meta{color:#5f6368;font-size:14px;margin:0 0 14px}'
+        '.card{background:#fff;border:1px solid #dadce0;border-radius:12px;padding:14px 16px;margin:12px 0}'
+        '.music{background:#fff8e1;border-color:#f9d56e}'
+        '.beat-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-weight:700}'
+        '.serial{display:inline-flex;width:30px;height:30px;border-radius:50%;background:#20beff;color:#fff;'
+        'align-items:center;justify-content:center;font-weight:700}'
+        '.time{color:#137333;font-size:13px;font-weight:600}'
+        '.narration{background:#f1f3f4;border-radius:8px;padding:10px 12px;margin:10px 0;overflow-wrap:anywhere}'
+        '.suggestion{overflow-wrap:anywhere}ul{padding-left:20px;margin:6px 0}li{overflow-wrap:anywhere}'
+        '@media(max-width:600px){main{padding:14px 10px 36px}.card{padding:12px}h1{font-size:21px}}'
+        '</style></head><body><main>'
+        f'<h1>{escape(title)}</h1>'
+        f'<p class="meta">Thalika Studio · Edit suggestions · Beat {beats_count} ခု</p>'
+        '<section class="card music"><h2 style="margin-top:0">🎵 Background music — CapCut library လမ်းညွှန်</h2>'
+        f'<p>{escape(guide["message_my"])}</p>'
+        f'<p><strong>CapCut search စကားလုံးများ:</strong></p><ul>{searches}</ul>'
+        f'<p><strong>အသုံးပြုနည်း:</strong></p><ol>{steps}</ol></section>'
+        + "".join(cards) +
+        '</main></body></html>'
+    )
+
+
+def _thumbnail_jpeg(folder: Path) -> bytes:
+    images = _validated_job_images(folder)
+    source = images[0][1] if images else None
+    if source is None:
+        raise HTTPException(404, "ပုံ မရှိသေးပါ။")
+    try:
+        from PIL import Image, ImageOps
+    except Exception as exc:
+        raise HTTPException(503, "Thumbnail ထုတ်ရန် Pillow လိုအပ်ပါတယ်။") from exc
+    try:
+        with Image.open(source) as opened:
+            frame = ImageOps.exif_transpose(opened).convert("RGB")
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+            frame = ImageOps.fit(frame, (1280, 720), method=resample)
+            out = io.BytesIO()
+            frame.save(out, format="JPEG", quality=90, optimize=True)
+            return out.getvalue()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"Thumbnail မထုတ်နိုင်ပါ။ ({sanitize_error(str(exc))[:120]})") from exc
+
+
+def _build_export_package(folder: Path, out_path: Path) -> dict[str, Any]:
+    images = _validated_job_images(folder)
+    narration = folder / "voice_job" / "narration.mp3"
+    if not narration.is_file():
+        raise HTTPException(400, "narration.mp3 မရှိသေးပါ။ Voice အရင်ထုတ်ပါ။")
+    temp_path = out_path.with_name(out_path.name + ".tmp")
+    try:
+        if temp_path.exists():
+            temp_path.unlink()
+    except OSError:
+        pass
+    guide = _music_guide()
+    html_bytes = _edit_suggestions_html(folder).encode("utf-8")
+    thumb_bytes = _thumbnail_jpeg(folder)
+    written: list[str] = []
+    try:
+        with zipfile.ZipFile(temp_path, "w", allowZip64=True) as zf:
+            for serial, path in images:
+                name = f"images/{serial:03d}{path.suffix.lower()}"
+                zf.write(path, name, compress_type=zipfile.ZIP_STORED)
+                written.append(name)
+            zf.write(narration, "narration.mp3", compress_type=zipfile.ZIP_STORED)
+            written.append("narration.mp3")
+            zf.writestr("edit-suggestions.html", html_bytes, compress_type=zipfile.ZIP_DEFLATED)
+            written.append("edit-suggestions.html")
+            zf.writestr("thumbnail.jpg", thumb_bytes, compress_type=zipfile.ZIP_STORED)
+            written.append("thumbnail.jpg")
+            if guide.get("bundled"):
+                music_dir = ROOT.parent / "assets" / "music"
+                for track in guide.get("tracks") or []:
+                    src = music_dir / track
+                    if src.is_file():
+                        name = f"music/{track}"
+                        zf.write(src, name, compress_type=zipfile.ZIP_STORED)
+                        written.append(name)
+            else:
+                zf.writestr("music-guide.txt", _music_guide_text(guide).encode("utf-8"),
+                            compress_type=zipfile.ZIP_DEFLATED)
+                written.append("music-guide.txt")
+        temp_path.replace(out_path)
+    except Exception:
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return {
+        "status": "ready",
+        "images": len(images),
+        "files": written,
+        "size": out_path.stat().st_size,
+        "music_bundled": bool(guide.get("bundled")),
+    }
+
+
+def _assemble_status_path(folder: Path) -> Path:
+    return folder / "assemble_status.json"
+
+
+def _write_assemble_status(folder: Path, payload: dict[str, Any]) -> None:
+    payload = {**payload, "updated_at": time.time()}
+    try:
+        _atomic_write_bytes(_assemble_status_path(folder),
+                            json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+    except OSError:
+        pass
 
 
 _MP3_DURATION_CACHE: dict[tuple[str, int, int], float | None] = {}
@@ -595,6 +958,11 @@ def start_cloud_voice(job_id: str) -> dict[str, Any]:
         log_file = open(log_dir / "cloud_voice.log", "a", encoding="utf-8")
         log_file.write("\n--- Cloud voice (Kaggle) ---\n")
         log_file.flush()
+        try:
+            (log_dir / "cloud_voice_start.json").write_text(
+                json.dumps({"started_at": time.time()}), encoding="utf-8")
+        except OSError:
+            pass
         proc = subprocess.Popen(
             [sys.executable, "-X", "utf8", "-u", "-m", "app.kaggle_voice", f"jobs/{job_id}"],
             cwd=str(repo),
@@ -661,51 +1029,245 @@ def voice_narration(job_id: str):
         raise HTTPException(404, "Narration မရှိသေးပါ။")
     return FileResponse(path, media_type="audio/mpeg")
 
-@app.get("/api/jobs/{job_id}/voice/progress")
-def voice_progress(job_id: str) -> dict[str, Any]:
-    folder = _job_folder(job_id)
-    status_path = folder / "voice_job" / "status.json"
-    if not status_path.exists():
-        cloud_log = folder / "voice_job" / "cloud_voice.log"
-        log = ""
-        if cloud_log.exists():
-            try:
-                log = cloud_log.read_text(encoding="utf-8", errors="replace")[-4000:]
-            except Exception:
-                log = ""
-        return {"job_id": job_id, "status": "cloud_running" if log else "not_started", "done": 0, "total": 0, "log": log}
+def _voice_total_chunks(folder: Path) -> int:
+    chunks_path = folder / "voice_job" / "chunks.json"
+    if not chunks_path.exists():
+        return 0
     try:
-        data = json.loads(status_path.read_text(encoding="utf-8"))
-    except Exception:
-        return {"job_id": job_id, "status": "unknown", "done": 0, "total": 0}
-    chunks = data.get("chunks") or []
-    done = sum(1 for c in chunks if isinstance(c, dict) and c.get("status") in ("done", "completed"))
-    total = len(chunks) or int(data.get("total") or 0)
+        data = json.loads(chunks_path.read_text(encoding="utf-8"))
+        chunks = data.get("chunks") if isinstance(data, dict) else data
+        return len(chunks) if isinstance(chunks, list) else 0
+    except (OSError, ValueError, UnicodeDecodeError):
+        return 0
+
+
+def _voice_run_segment(log_text: str) -> str:
+    marker = "--- Cloud voice (Kaggle) ---"
+    index = log_text.rfind(marker)
+    return log_text[index + len(marker):] if index >= 0 else log_text
+
+
+def _read_voice_progress(folder: Path) -> dict[str, Any]:
+    voice_dir = folder / "voice_job"
+    status_path = voice_dir / "status.json"
+    cloud_log_path = voice_dir / "cloud_voice.log"
     log = ""
     for log_name in ("local_voice.log", "cloud_voice.log"):
-        log_path = folder / "voice_job" / log_name
+        log_path = voice_dir / log_name
         if log_path.exists():
             try:
                 log += log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
-            except Exception:
+            except OSError:
                 pass
+    cloud_text = ""
+    if cloud_log_path.exists():
+        try:
+            cloud_text = cloud_log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            cloud_text = ""
+    segment = _voice_run_segment(cloud_text) if cloud_text else log
+    lines = [line.strip() for line in segment.replace("\r", "\n").splitlines() if line.strip()]
+    total = _voice_total_chunks(folder)
+    now = time.time()
+    explicit_start: float | None = None
+    start_path = voice_dir / "cloud_voice_start.json"
+    if start_path.exists():
+        try:
+            explicit_start = float(json.loads(start_path.read_text(encoding="utf-8")).get("started_at"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            explicit_start = None
+    log_mtime = cloud_log_path.stat().st_mtime if cloud_log_path.exists() else now
+    birth_time = log_mtime
+    if cloud_log_path.exists():
+        try:
+            stat = cloud_log_path.stat()
+            birth_time = float(getattr(stat, "st_birthtime", None) or stat.st_ctime or stat.st_mtime)
+        except OSError:
+            birth_time = log_mtime
+    start_ts = explicit_start if explicit_start is not None else birth_time
+    status_data: dict[str, Any] | None = None
+    status_mtime = 0.0
+    if status_path.exists():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                status_data = loaded
+                status_mtime = status_path.stat().st_mtime
+        except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            status_data = None
+    fresh_status = status_data is not None and (explicit_start is None or status_mtime >= explicit_start - 2.0)
+    status_chunks = (status_data.get("chunks") or []) if status_data else []
+    status_done = sum(1 for c in status_chunks
+                      if isinstance(c, dict) and c.get("status") in ("done", "completed"))
+    status_state = str((status_data or {}).get("state") or (status_data or {}).get("status") or "").lower()
+    status_total = (len(status_chunks) or int((status_data or {}).get("total") or 0)) if status_data else 0
+    if status_total:
+        total = status_total
+    has_stop_marker = "--- Stop voice (user) ---" in segment
+    traceback_index = segment.rfind("Traceback (most recent call last):")
+    has_error = traceback_index >= 0
+    completed_marker = ("ရပြီ: voice_job/narration.mp3" in segment
+                        or "{'state': 'completed'" in segment)
+    kernel_statuses = re.findall(r"KernelWorkerStatus\.([A-Za-z_]+)", segment)
+    last_kernel_status = kernel_statuses[-1].upper() if kernel_statuses else ""
+    has_push_done = ("Kernel version" in segment or "successfully pushed" in segment
+                     or "$ kaggle kernels status" in segment)
+    downloading = any(marker in segment for marker in (
+        "$ kaggle kernels output", "kaggle kernels output", "Output download",
+        "Narration ပြန်ယူနေတယ်"))
+    download_match = None
+    for match in re.finditer(
+            r"Output download (\d+)s: ([^;]+?) downloaded \(([^)]+)\); timeout (\d+)s", segment):
+        download_match = match
+    download_info = None
+    if download_match:
+        download_info = {
+            "elapsed_seconds": int(download_match.group(1)),
+            "downloaded": download_match.group(2).strip(),
+            "largest": download_match.group(3).strip(),
+            "timeout_seconds": int(download_match.group(4)),
+        }
+
+    error_text = ""
+    stage = "not_started"
+    status_value = "not_started"
+    message = ""
+    if has_error:
+        tail = [line for line in segment[traceback_index:].replace("\r", "\n").splitlines() if line.strip()]
+        error_text = (tail[-1] if tail else "Voice error — log ကြည့်ပါ။")[:300]
+
+    if fresh_status and (status_state in ("completed", "done") or (total and status_done >= total)):
+        stage = "done"
+        status_value = "completed"
+        done = status_done or int((status_data or {}).get("done") or (status_data or {}).get("completed") or 0)
+        message = "Done — narration ရပါပြီ။"
+    elif fresh_status and status_state in ("failed", "error"):
+        stage = "error"
+        status_value = "failed"
+        error_text = str((status_data or {}).get("error") or error_text or "Voice error — log ကြည့်ပါ။")[:300]
+        message = error_text
+        done = status_done
+    elif has_stop_marker and not completed_marker:
+        stage = "stopped"
+        status_value = "stopped"
+        done = status_done
+        message = "Voice ရပ်ထားပါတယ် — user stop"
+    elif has_error:
+        stage = "error"
+        status_value = "failed"
+        done = status_done
+        message = error_text
+    elif downloading:
+        stage = "downloading"
+        status_value = "downloading_output"
+        done = total
+        if download_match:
+            message = download_match.group(0)[:300]
+        else:
+            detail = [line for line in lines
+                      if "Output" in line or "Narration" in line or "kaggle kernels output" in line]
+            message = (detail[-1] if detail else "Narration download စတင်နေသည်…")[:300]
+    elif completed_marker and not has_error:
+        stage = "done"
+        status_value = "completed"
+        done = total or status_done
+        message = "Done — narration ရပါပြီ။"
+    elif "$ kaggle kernels push" in segment or "Kaggle GPU kernel" in segment or kernel_statuses:
+        if not has_push_done:
+            stage = "uploading"
+            status_value = "cloud_running"
+            done = 0
+            push_lines = [line for line in lines
+                          if "push" in line or "Kaggle GPU kernel" in line]
+            message = (push_lines[-1] if push_lines else "Kaggle kernel တင်နေသည်…")[:300]
+        elif last_kernel_status == "QUEUED":
+            stage = "queued"
+            status_value = "cloud_running"
+            done = 0
+            queued_lines = [line for line in lines if "KernelWorkerStatus.QUEUED" in line]
+            message = (queued_lines[-1] if queued_lines else "Kaggle GPU queue စောင့်နေသည်…")[:300]
+        elif last_kernel_status == "RUNNING" or "စောင့်နေတယ်" in segment:
+            stage = "generating"
+            status_value = "cloud_running"
+            done = status_done
+            wait_lines = [line for line in lines if "စောင့်နေတယ်" in line]
+            message = (wait_lines[-1] if wait_lines else "Kaggle GPU မှာ အသံထုတ်နေသည်…")[:300]
+        else:
+            stage = "queued"
+            status_value = "cloud_running"
+            done = 0
+            message = "Kaggle GPU queue စောင့်နေသည်…"
+    elif ("$ kaggle datasets" in segment or "Kaggle private dataset" in segment
+          or "Chunks " in segment or segment.strip()):
+        stage = "uploading"
+        status_value = "cloud_running"
+        done = 0
+        upload_lines = [line for line in lines
+                        if any(key in line for key in ("Starting upload", "Upload successful",
+                                                       "private dataset", "datasets", "Chunks "))]
+        message = (upload_lines[-1] if upload_lines else (lines[-1] if lines else "Cloud voice စတင်နေသည်…"))[:300]
+    else:
+        stage = "not_started"
+        status_value = "not_started"
+        done = status_done
+        message = "Voice မစတင်ရသေးပါ။"
+
+    if stage == "done":
+        done = done or total
+    if stage in ("uploading", "queued", "generating", "downloading"):
+        done = min(done, total) if total else done
+    updated_source = max(log_mtime, status_mtime if fresh_status else 0.0)
+    updated_seconds = max(0.0, now - updated_source)
+    running = stage in ("uploading", "queued", "generating", "downloading")
+    stale = bool(running and updated_seconds > 60)
+    if stage == "not_started":
+        elapsed = 0.0
+    elif stage == "done":
+        if explicit_start is not None:
+            end_time = max(log_mtime, status_mtime if fresh_status else 0.0, explicit_start)
+            elapsed = max(0.0, end_time - explicit_start)
+        else:
+            seconds_match = re.search(r"\{'state':\s*'completed',\s*'seconds':\s*(\d+)", cloud_text)
+            if seconds_match:
+                elapsed = float(seconds_match.group(1))
+            else:
+                elapsed = max(0.0, updated_source - birth_time)
+    elif running:
+        elapsed = max(0.0, now - start_ts)
+    else:
+        elapsed = max(0.0, log_mtime - start_ts)
+    if stale:
+        message = f"နောက်ဆုံး log update မှာ {int(updated_seconds)}s ကြာပြီ — process ရပ်နေသလား စစ်ပါ / Stop နှိပ်နိုင်ပါသည်။ ({message})"[:360]
+    return {
+        "job_id": folder.name,
+        "status": status_value,
+        "stage": stage,
+        "done": int(done or 0),
+        "total": int(total or 0),
+        "current": str((status_data or {}).get("current") or "") if fresh_status else "",
+        "log": log,
+        "message": message,
+        "error": error_text,
+        "elapsed_seconds": round(elapsed, 1),
+        "updated_seconds": round(updated_seconds, 1),
+        "stale": stale,
+        "download": download_info,
+    }
+
+
+@app.get("/api/jobs/{job_id}/voice/progress")
+def voice_progress(job_id: str) -> dict[str, Any]:
+    folder = _job_folder(job_id)
+    data = _read_voice_progress(folder)
     # Nara auto-start safety net: voice finished while app was closed or
     # watcher thread was lost -> first progress poll starts timing.
-    done_count = done or int(data.get("done") or data.get("completed") or 0)
-    if total and done_count >= total:
+    if data.get("stage") == "done" and data.get("total") and data.get("done", 0) >= data["total"]:
         try:
             from .nara_timing import start_prewarm
             start_prewarm(folder)
         except Exception:
             pass
-    return {
-        "job_id": job_id,
-        "status": data.get("state", data.get("status", "running")), 
-        "done": done or int(data.get("done") or data.get("completed") or 0),
-        "total": total,
-        "current": data.get("current", ""),
-        "log": log,
-    }
+    return data
 
 
 @app.get("/api/idea/current-script")
@@ -1067,6 +1629,18 @@ def send_idea_script_to_job(idea_id: str) -> dict[str, Any]:
 def health() -> dict[str, str]:
     return {"status": "ok", "mode": "local"}
 
+
+@app.get("/api/server-info")
+def server_info() -> dict[str, Any]:
+    info = lan_server_info(8000)
+    info["firewall_help_my"] = FIREWALL_HELP_MY
+    return info
+
+
+@app.get("/api/music-options")
+def music_options() -> dict[str, Any]:
+    return _music_guide()
+
 @app.post("/api/jobs", status_code=202)
 def create_job(request: CreateJobRequest) -> dict:
     payload = request.model_dump()
@@ -1234,7 +1808,7 @@ def job_image(job_id: str, name: str):
 
 @app.post("/api/jobs/{job_id}/upload-images-zip")
 async def upload_images_zip(job_id: str, request: Request) -> dict:
-    import io, shutil, zipfile
+    import shutil
     folder = _job_folder(job_id)
     data = await request.body()
     if not data:
@@ -1243,19 +1817,32 @@ async def upload_images_zip(job_id: str, request: Request) -> dict:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
         raise HTTPException(400, "Zip file မမှန်ပါ။") from exc
-    exts = {".png", ".jpg", ".jpeg", ".webp"}
-    names = sorted([n for n in zf.namelist() if Path(n).suffix.lower() in exts], key=lambda n: Path(n).name)
-    if not names:
-        raise HTTPException(400, "Zip ထဲမှာ ပုံ မရှိပါ။")
+    expected_total = _expected_image_count(folder)
+    with zf:
+        ordered = _validate_zip_images(zf, expected_total)
+        staging_dir = folder / ".images_upload_tmp"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        staging_dir.mkdir(parents=True)
+        try:
+            for serial, name in ordered:
+                target = staging_dir / f"{serial:03d}{Path(name).suffix.lower()}"
+                target.write_bytes(zf.read(name))
+        except Exception as exc:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise HTTPException(400, f"Zip ထဲက ပုံကို ဖတ်၍ မရပါ။ ({sanitize_error(str(exc))[:120]})") from exc
     images_dir = folder / "images"
+    old_dir = folder / ".images_upload_old"
+    if old_dir.exists():
+        shutil.rmtree(old_dir)
     if images_dir.exists():
-        shutil.rmtree(images_dir)
-    images_dir.mkdir(parents=True)
-    for i, name in enumerate(names, 1):
-        target = images_dir / f"{i:03d}{Path(name).suffix.lower()}"
-        target.write_bytes(zf.read(name))
+        images_dir.rename(old_dir)
+    staging_dir.rename(images_dir)
+    if old_dir.exists():
+        shutil.rmtree(old_dir, ignore_errors=True)
     (folder / "images.zip").write_bytes(data)
-    return {"status": "done", "images": len(names)}
+    return {"status": "done", "images": len(ordered),
+            "serials": [serial for serial, _ in ordered]}
 
 @app.post("/api/jobs/{job_id}/edit-suggestions")
 def edit_suggestions(job_id: str) -> dict:
@@ -1297,11 +1884,12 @@ Beats:
 
 @app.post("/api/jobs/{job_id}/assemble-video")
 def assemble(job_id: str) -> dict:
-    import subprocess, sys
+    import shutil, subprocess, sys
     folder = _job_folder(job_id)
     script = Path(__file__).resolve().parent.parent / "assemble_fade.py"
     if not script.exists():
         raise HTTPException(404, "assemble_fade.py မရှိပါ။")
+    images = _validated_job_images(folder)
     timing_note = ""
     vp = folder / "visual_prompts.json"
     if vp.exists():
@@ -1313,26 +1901,167 @@ def assemble(job_id: str) -> dict:
                        + "\n")
     previous = folder / "video.mp4"
     if previous.exists():
-        import shutil
         shutil.copy2(previous, folder / "video_prev.mp4")
-    (folder / "assemble.log").write_text("started\n" + timing_note, encoding="utf-8")
+    log_path = folder / "assemble.log"
+    started = time.time()
+    base_status = {
+        "state": "running", "started_at": started, "elapsed_seconds": 0,
+        "images": len(images), "message": "Assemble လုပ်နေသည်…",
+    }
+    _write_assemble_status(folder, base_status)
+    with _ASSEMBLE_ACTIVE_LOCK:
+        _ASSEMBLE_ACTIVE.add(job_id)
+    returncode = 0
+    stdout_tail = ""
     try:
-        proc = subprocess.run(
-            [sys.executable, "-X", "utf8", "-u", str(script), f"jobs/{job_id}"],
-            cwd=str(script.parent), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=900)
+        with log_path.open("w", encoding="utf-8") as log_handle:
+            log_handle.write("started\n" + timing_note + f"images: {len(images)}\n")
+            log_handle.flush()
+            proc = subprocess.Popen(
+                [sys.executable, "-X", "utf8", "-u", str(script), f"jobs/{job_id}"],
+                cwd=str(script.parent), stdout=log_handle, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace")
+            last_write = started
+            timeout_seconds = float(os.environ.get("ASSEMBLE_TIMEOUT_SECONDS", "900"))
+            while proc.poll() is None:
+                now_ts = time.time()
+                elapsed_now = now_ts - started
+                if elapsed_now > timeout_seconds:
+                    proc.kill()
+                    message = f"Assemble timeout ({int(timeout_seconds)}s) — log ကြည့်ပါ။"
+                    _write_assemble_status(folder, {
+                        **base_status, "state": "error", "elapsed_seconds": round(elapsed_now, 1),
+                        "error": message, "message": message,
+                    })
+                    raise HTTPException(504, message)
+                if now_ts - last_write >= 1.0:
+                    _write_assemble_status(folder, {
+                        **base_status, "state": "running",
+                        "elapsed_seconds": round(elapsed_now, 1),
+                        "message": f"Assemble လုပ်နေသည်… {int(elapsed_now)}s",
+                    })
+                    last_write = now_ts
+                time.sleep(0.5)
+            returncode = proc.returncode
+    except HTTPException:
+        raise
     except Exception as exc:
-        (folder / "assemble.log").write_text(repr(exc), encoding="utf-8")
-        raise HTTPException(502, repr(exc)) from exc
-    (folder / "assemble.log").write_text(
-        timing_note + proc.stdout + proc.stderr, encoding="utf-8")
-    if proc.returncode != 0:
-        raise HTTPException(502, (proc.stdout + proc.stderr)[-500:])
-    return {"status": "done", "log": proc.stdout[-500:]}
+        message = f"Assemble မစနိုင်ပါ။ ({sanitize_error(str(exc))[:200]})"
+        _write_assemble_status(folder, {
+            **base_status, "state": "error", "elapsed_seconds": round(time.time() - started, 1),
+            "error": message, "message": message,
+        })
+        raise HTTPException(502, message) from exc
+    finally:
+        with _ASSEMBLE_ACTIVE_LOCK:
+            _ASSEMBLE_ACTIVE.discard(job_id)
+    elapsed = time.time() - started
+    try:
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        log_text = ""
+    stdout_tail = log_text[-800:]
+    if returncode != 0:
+        log_lines = [line.strip() for line in log_text.splitlines() if line.strip()]
+        error_line = (log_lines[-1] if log_lines else f"ffmpeg exit code {returncode}")[:400]
+        message = f"Assemble error: {error_line}"
+        _write_assemble_status(folder, {
+            **base_status, "state": "error", "elapsed_seconds": round(elapsed, 1),
+            "error": error_line, "message": message, "returncode": returncode,
+        })
+        raise HTTPException(502, error_line)
+    video_path = folder / "video.mp4"
+    size = video_path.stat().st_size if video_path.exists() else 0
+    done_message = f"Video ပြီးပါပြီ — {size / (1024 * 1024):.1f} MB, {int(elapsed)}s"
+    _write_assemble_status(folder, {
+        **base_status, "state": "done", "elapsed_seconds": round(elapsed, 1),
+        "video_size": size, "video_exists": video_path.exists(), "message": done_message,
+    })
+    return {"status": "done", "elapsed_seconds": round(elapsed, 1),
+            "video_size": size, "images": len(images), "log": stdout_tail[-500:]}
+
+
+@app.get("/api/jobs/{job_id}/assemble-status")
+def assemble_status(job_id: str) -> dict[str, Any]:
+    folder = _job_folder(job_id)
+    path = _assemble_status_path(folder)
+    data: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            data = {}
+    video_path = folder / "video.mp4"
+    has_video = video_path.exists()
+    if not data:
+        data = {"state": "done" if has_video else "idle",
+                "message": "Video ပြီးပါပြီ။" if has_video else "Assemble မလုပ်ရသေးပါ။"}
+    if has_video:
+        data.setdefault("video_size", video_path.stat().st_size)
+    with _ASSEMBLE_ACTIVE_LOCK:
+        active = job_id in _ASSEMBLE_ACTIVE
+    if data.get("state") == "running" and not active:
+        data["state"] = "error"
+        data["error"] = "Assemble ရပ်သွားသလို ရှိသည် — log ကြည့်ပါ။"
+        data["message"] = data["error"]
+    data["active"] = active
+    data["has_video"] = has_video
+    data["job_id"] = job_id
+    try:
+        log_path = folder / "assemble.log"
+        if log_path.exists():
+            data["log_tail"] = log_path.read_text(encoding="utf-8", errors="replace")[-600:]
+    except OSError:
+        pass
+    return data
+
+
+@app.get("/api/jobs/{job_id}/edit-suggestions.html")
+def edit_suggestions_html(job_id: str, download: int = 0):
+    folder = _job_folder(job_id)
+    content = _edit_suggestions_html(folder).encode("utf-8")
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="edit-suggestions-{job_id}.html"'
+    return Response(content=content, media_type="text/html; charset=utf-8", headers=headers)
+
+
+@app.get("/api/jobs/{job_id}/thumbnail.jpg")
+def job_thumbnail(job_id: str, download: int = 0):
+    folder = _job_folder(job_id)
+    content = _thumbnail_jpeg(folder)
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="thumbnail-{job_id}.jpg"'
+    return Response(content=content, media_type="image/jpeg", headers=headers)
+
+
+@app.post("/api/jobs/{job_id}/export-package")
+def export_package_prepare(job_id: str) -> dict[str, Any]:
+    folder = _job_folder(job_id)
+    package_path = folder / "export_package.zip"
+    info = _build_export_package(folder, package_path)
+    info["download_url"] = f"/api/jobs/{job_id}/export-package"
+    return info
+
+
+@app.get("/api/jobs/{job_id}/export-package")
+def export_package(job_id: str):
+    folder = _job_folder(job_id)
+    package_path = folder / "export_package.zip"
+    if not package_path.exists():
+        _build_export_package(folder, package_path)
+    return FileResponse(
+        package_path, media_type="application/zip",
+        filename=f"thalika-{job_id}-capcut-package.zip",
+        content_disposition_type="attachment",
+    )
+
 
 @app.get("/api/jobs/{job_id}/video")
 def video(job_id: str):
-    from fastapi.responses import FileResponse
     path = _job_folder(job_id) / "video.mp4"
     if not path.exists():
         raise HTTPException(404, "Video မရှိသေးပါ။")
