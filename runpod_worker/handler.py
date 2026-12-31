@@ -137,9 +137,24 @@ def _validate_chunks(raw: Any) -> list[dict[str, str]]:
     return chunks
 
 
+def _check_torch_compat() -> str:
+    """VoxCPM 2.0.3 uses @torch.jit.script; torch >= 2.16 removed it."""
+    import torch
+
+    version = str(getattr(torch, "__version__", "unknown"))
+    if not hasattr(getattr(torch, "jit", None), "script"):
+        raise RuntimeError(
+            f"Incompatible torch {version}: torch.jit.script is missing. "
+            "voxcpm 2.0.3 needs torch==2.5.1 (TorchScript was removed in newer torch). "
+            "Rebuild the RunPod worker image from runpod_worker/Dockerfile."
+        )
+    return version
+
+
 def _load_model():
     global _MODEL
     if _MODEL is None:
+        _check_torch_compat()
         from voxcpm import VoxCPM  # imported lazily so pure helpers stay testable
 
         source = MODEL_DIR if MODEL_DIR and Path(MODEL_DIR).exists() else DEFAULT_MODEL

@@ -1,3 +1,8 @@
 runpod>=1.7,<2
 voxcpm==2.0.3
 numpy>=1.26,<3
+# voxcpm 2.0.3 uses @torch.jit.script at import time. TorchScript was removed
+# in newer torch releases (2.16+ on PyPI), so keep the last known-good 2.5.1.
+torch==2.5.1
+torchaudio==2.5.1
+torchcodec==0.1.0
